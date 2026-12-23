@@ -43,7 +43,7 @@
 
 #### FR-1.1: Floating Glassmorphism Dockbar
 - Anchored at bottom-center of the **primary monitor** (`PerMonitorV2` DPI-aware, resilient to `WM_DPICHANGED` and `WM_DISPLAYCHANGE`).
-- Real frosted/acrylic glass backdrop using native Windows 11 composition (`Windows.UI.Composition` `HostBackdropBrush` / DWM Acrylic) with rounded pill geometry (`r = 20 DIP`), subtle specular top-rim highlight, and 1px translucent hairline border.
+- Real, clear frosted glass using native Windows 11 composition (`Windows.UI.Composition` backdrop brush with a light blur, so that text and shapes behind the dock stay recognizable) with rounded pill geometry (`r = 20 DIP`), subtle specular top-rim highlight, and 1px translucent hairline border.
 - **Zero click hijacking:** Transparent area outside the painted dock pill MUST pass cross-process clicks and Explorer drags cleanly to underlying windows (kernel-level tight `SetWindowRgn` / exact-fit window geometry, never same-thread-only `WM_NCHITTEST` `HTTRANSPARENT`).
 - **No focus stealing:** Hovering the dock never steals focus (`WS_EX_NOACTIVATE`); clicking an app icon activates, restores, or minimizes that app cleanly (matching macOS/Windows taskbar muscle memory).
 
@@ -66,13 +66,13 @@
 #### FR-1.5: Smart Auto-Hide & Rock-Solid Fullscreen Detection
 - Supports three configurable dock visibility modes in `config.toml`:
   1. `always_visible` (hides only in true fullscreen)
-  2. `dodge_active` (**Default Recommended** — stays visible over desktop and non-overlapping windows; slides smoothly off-screen when a maximized or overlapping window reaches the bottom dock zone, and peeks back smoothly when the cursor touches the bottom screen edge `y >= monitor_bottom - 2`)
+  2. `dodge_active` (**Default Recommended** — stays visible over desktop and non-overlapping windows; slides smoothly off-screen when a maximized or overlapping window reaches the bottom dock zone, and peeks back smoothly when the cursor touches the bottom screen edge `y >= monitor_bottom - 2`, or the 10 DIP gap above a taskbar that is always visible)
   3. `auto_hide` (hidden until cursor touches bottom edge)
 - **True Primary-Monitor Fullscreen Auto-Hide:** MUST reliably hide for Brave/Chrome/Edge `F11` and YouTube fullscreen, games, and slide presentations — even when Chromium retains `WS_CAPTION`/`IsZoomed` — while NEVER falsely hiding for desktop shell windows (`Progman`/`WorkerW`).
 
 #### FR-1.6: Crash-Safe Windows Taskbar Hiding (Opt-In)
 - Default mode (`hide_windows_taskbar = false`): User can simply enable Windows 11's built-in "Automatically hide the taskbar" setting — zero risk of taskbar lockouts.
-- Opt-in mode (`hide_windows_taskbar = true`): Hides `Shell_TrayWnd` (`SW_HIDE`) ONLY when backed by a **crash-safe recovery guard** (restores taskbar on clean exit, tray exit, `WM_CLOSE`, `WM_ENDSESSION`, panic hook, AND a tiny Job-Object / parent-PID watchdog process that immediately executes `ShowWindow(Shell_TrayWnd, SW_SHOW)` if `rust-dock.exe` is ever terminated forcefully via Task Manager!).
+- Opt-in mode (`hide_windows_taskbar = true`): Hides `Shell_TrayWnd` (`SW_HIDE`) ONLY when backed by a **crash-safe recovery guard** (restores taskbar on clean exit, tray exit, `WM_CLOSE`, `WM_ENDSESSION`, panic hook, AND a tiny detached parent-PID watchdog process that immediately executes `ShowWindow(Shell_TrayWnd, SW_SHOW)` if `rust-dock.exe` is ever terminated forcefully via Task Manager!).
 
 #### FR-1.7: System Tray & Configuration
 - Win32 `Shell_NotifyIconW` tray icon with context menu: `Show / Hide Dock`, `Visibility Mode (Dodge / Auto-Hide / Always)`, `Hide Windows Taskbar`, `Start with Windows` (`HKCU\...\Run`), `Open Config`, `Reload Config`, `Exit`.
@@ -113,7 +113,7 @@ Every Phase 2 module can be enabled/disabled in `config.toml`; disabled modules 
 - Displays a frosted glass popup card beneath the top-right wing showing **Left**, **Right**, and **Case** circular battery rings when AirPods connect or case opens. Gracefully disabled if Bluetooth radio is off.
 
 #### FR-3.2: Optional Optical "Liquid Glass" Specular Rim & Refraction Mode
-- Optional toggle (`glass_style = "acrylic" | "liquid"`) adding subtle specular directional edge shading over the `HostBackdropBrush` glass pill without breaking `< 35 MB` RAM or `0%` idle CPU.
+- Optional toggle (`glass_style = "acrylic" | "liquid"`) adding subtle specular directional edge shading over the glass pill without breaking `< 35 MB` RAM or `0%` idle CPU.
 
 ---
 

@@ -12,33 +12,34 @@
 ### Task 1: Crate Scaffold, `config.rs` & Atomic `dock_store.rs`
 - **Files:** `Cargo.toml`, `src/lib.rs`, `src/main.rs` (stub), `src/config.rs`, `src/dock_store.rs`
 - **Requirements:**
-  - Configure `windows = "0.62"`, `windows-core = "0.62"`, `windows-future = "0.3"`, `taffy = "0.7"`, `serde`, `serde_json`, `toml`, `tracing`, `tracing-subscriber`, dev-dep `tempfile`.
-  - `config.rs`: `%APPDATA%\rust-dock\config.toml` (`scale`, `visibility_mode` (`"dodge_active"` | `"auto_hide"` | `"always_visible"`), `magnification_enabled`, `magnification_scale`, `glass_opacity`, `hide_windows_taskbar` default `false`, `nusa_center_gap_dip` default `340.0`, `debug_log` default `false`). Never overwrite corrupted user `config.toml`; clamp numeric bounds.
-  - `dock_store.rs`: Atomic `%APPDATA%\rust-dock\dock.json` (`.tmp` + `sync_all` + `rename`) storing pinned app entries (`id`, `exe_path`, `aumid`, `display_name`), deduplicated case-insensitively, supporting `pin`, `unpin`, and `reorder(from, to)`.
+  - Configure `windows = "0.62"`, `windows-core = "0.62"`, `windows-numerics = "0.3"`, `taffy = "0.7"`, `serde`, `serde_json`, `toml = "0.8"`, `tracing`, `tracing-subscriber`, dev-dep `tempfile`. *(`windows-future` is added only in Phase 2/3, when WinRT async calls are first used.)*
+  - `config.rs`: `%APPDATA%\rust-dock\config.toml` (`scale`, `visibility_mode` (`"dodge_active"` | `"auto_hide"` | `"always_visible"`), `magnification_enabled`, `magnification_scale`, `glass_opacity` (`0.0..=0.85`, default `0.10`), `hide_windows_taskbar` default `false`, `nusa_center_gap_dip` default `340.0`, `debug_log` default `false`). Never overwrite corrupted user `config.toml`; clamp numeric bounds.
+  - `dock_store.rs`: Atomic `%APPDATA%\rust-dock\dock.json` (`.tmp` + `sync_all` + `rename`) storing pinned app entries (`id`, `exe_path`, `aumid`, `display_name`, optional `launch_path` of a shortcut with arguments), deduplicated case-insensitively, supporting `pin`, `unpin`, and `reorder(from, to)`.
 - **TDD Tests:** Missing/corrupted `config.toml` fallback without clobber; clamping; `dock.json` atomic save/load, corrupted JSON fallback, case-insensitive dedup, and `reorder` bounds.
 
 ### Task 2: Magnification Math, Spring Physics & Dock State Machine (`src/core/*`)
-- **Files:** `src/core/{mod,events,animation,dock_state}.rs`
+- **Files:** `src/core/{mod,geometry,events,animation,dock_state}.rs`
 - **Requirements:**
+  - `geometry.rs`: `RectF` (DIPs) and `RectPx` (physical pixels) with one shared rounding rule (`RectF::to_px`), so that window regions, glass panes and shadows agree at 100%, 125% and 150%.
   - `Spring1D` critically damped spring with substepping & `is_settled()`.
   - Pure `compute_magnified_sizes(icon_count, cursor_x_opt, base_size, max_size, gap, radius) -> Vec<f32>` using smooth cosine falloff across `±2` neighbors.
-  - `DockState`: Reconciles `pinned_apps` + `running_windows` (grouped by app key into pinned items with running window lists + unpinned running section separated by divider), manages visibility phase (`Visible`, `AutoHidden`, `FullscreenHidden`), hover tooltip target, live-preview popover open state, drag-reorder state, and `raw_input_should_be_active()` (strictly when popover/menu open) + `needs_animation_tick()`.
+  - `DockState`: Reconciles `pinned_apps` + `running_windows` (grouped by app key into pinned items with running window lists + unpinned running section separated by divider), manages visibility phase (`Visible`, `AutoHidden`, `FullscreenHidden`, `UserHidden` from the tray), hover tooltip target, live-preview popover open state, drag-reorder state, and `raw_input_should_be_active()` (strictly when popover/menu open) + `needs_animation_tick()`.
 - **TDD Tests:** Spring convergence; cosine magnification symmetry & boundary behavior; pinned+running reconciliation (focused dot vs background running dot, closing unpinned app removes it, closing pinned app keeps it un-dotted); fullscreen & dodge-active transitions; zero idle tick when settled.
 
 ### Task 3: Glassmorphism Theme Tokens & `taffy` Dock Layout (`src/ui/{theme,dock_layout}.rs`)
 - **Files:** `src/ui/{mod,theme,dock_layout}.rs`
 - **Requirements:**
   - Exact color/DIP tokens from `DESIGN_SYSTEM.md` (straight sRGB `ColorRgba`).
-  - `compute_dock_layout(state, viewport_w, viewport_h, scale) -> DockLayoutSnapshot`: computes pill rect (`height = 62 * scale`, centered at bottom with `10 * scale` margin), per-icon rects rising upward cleanly when magnified (bottom-aligned inside the pill so peaks float smoothly above `pill.y`), separator rect, active dot centers, hover tooltip pill rect (clamped inside monitor width), and tight `outer_bounds_px(dpi)` for `SetWindowRgn`.
+  - `compute_dock_layout(state, viewport_w, viewport_h, scale) -> DockLayoutSnapshot`: computes pill rect (`height = 62 * scale`, centered at bottom with `10 * scale` margin), per-icon rects rising upward cleanly when magnified (bottom-aligned inside the pill so peaks float smoothly above `pill.y`), separator rect, active dot centers, hover tooltip pill rect (clamped inside monitor width), and tight `region_rects_px(dpi_scale, engaged)` / `edge_strip_px(dpi_scale)` for `SetWindowRgn`.
 - **TDD Tests:** Zero icon overlap across 1..25 icons at `scale = 0.85..=1.5`; tooltip clamped inside viewport; magnified icon tops exceed `pill.y` while staying inside canvas `y >= 0`; hit-testing accuracy.
 
 ### Task 4: Win32 Overlay Window, `SetWindowRgn`, Raw Input & Crash-Safe Taskbar Watchdog (`src/platform/{window,taskbar,fullscreen}.rs`)
-- **Files:** `src/platform/{mod,window,taskbar,fullscreen}.rs`
+- **Files:** `src/platform/{mod,window,taskbar,fullscreen}.rs`, `tests/watchdog.rs`
 - **Requirements:**
-  - `window.rs`: `PerMonitorV2`, `WS_POPUP`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`, bottom-center primary monitor positioning, tight `SetWindowRgn` (proper `HRGN` ownership), `WM_CLOSE` interception + `try_state()` safety, expanded-only `RIDEV_INPUTSINK`, edge-peek detection when auto-hidden (2px bottom strip `SetWindowRgn` so hovering bottom edge wakes the dock without `WH_MOUSE_LL`!).
+  - `window.rs`: `PerMonitorV2`, `WS_POPUP`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`, bottom-center primary monitor positioning (10 DIP above an always-visible taskbar, otherwise above the screen edge), tight `SetWindowRgn` (proper `HRGN` ownership), `WM_CLOSE` interception + `try_state()` safety, expanded-only `RIDEV_INPUTSINK`, edge-peek detection when auto-hidden (`SetWindowRgn` strip that wakes the dock without `WH_MOUSE_LL`: 2px at the screen edge, the 10 DIP gap below the dock above an always-visible taskbar, where a moving pointer would jump over 2px).
   - `fullscreen.rs`: Implements **Rule 2 from `ARCHITECTURE.md`** — compares `DWMWA_EXTENDED_FRAME_BOUNDS` against BOTH `rcMonitor` and `rcWork` FIRST so Brave/Chrome/Electron `F11` & YouTube fullscreen always hide the dock, plus `dodge_active` overlap detection against bottom dock rect!
-  - `taskbar.rs`: Implements **Rule 3 from `ARCHITECTURE.md`** — `TaskbarGuard` hiding `Shell_TrayWnd` ONLY after spawning `rust-dock.exe --taskbar-watchdog <parent_pid>` using `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject`, plus `run_taskbar_watchdog(parent_pid)` entrypoint restoring `SW_SHOW` immediately when parent terminates.
-- **TDD Tests:** Bottom-edge monitor centering across DPI; Chromium/Brave `F11` fullscreen detection with `IsZoomed && WS_CAPTION` when `DwmRect` covers `rcMonitor > rcWork`; maximized window with visible taskbar NOT treated as fullscreen; taskbar-autohide maximized (`-8px` overhang) vs flush fullscreen (`0px`) discrimination; dodge-active bottom overlap math.
+  - `taskbar.rs`: Implements **Rule 3 from `ARCHITECTURE.md`** — `TaskbarGuard` hiding `Shell_TrayWnd` ONLY after `Watchdog::start` confirms a running watchdog. A trampoline (`--taskbar-watchdog-spawn <dock_pid>`) starts the detached copy `rust-dock-watchdog.exe --taskbar-watchdog <dock_pid>` and exits, so that `taskkill /T` misses it. The watchdog holds `OpenProcess(SYNCHRONIZE)`, signals `Ready`, waits for the `Stop` event or the end of the dock (`WaitForMultipleObjects`) and restores `SW_SHOW`. `TaskbarGuard::drop` waits up to 500 ms for it. `run_watchdog(command)` is the entrypoint of both modes.
+- **TDD Tests:** Bottom-edge monitor centering across DPI; Chromium/Brave `F11` fullscreen detection with `IsZoomed && WS_CAPTION` when `DwmRect` covers `rcMonitor > rcWork`; maximized window with visible taskbar NOT treated as fullscreen; taskbar-autohide maximized (`-8px` overhang) vs flush fullscreen (`0px`) discrimination; dodge-active bottom overlap math; the real trampoline and watchdog against a stand-in process (`tests/watchdog.rs`, never touches the real taskbar).
 
 ### Task 5: Live Window Tracker (`SetWinEventHook`) & Lazy High-Res App Icon Extractor (`src/platform/{win_tracker,icons}.rs`)
 - **Files:** `src/platform/{win_tracker,icons}.rs`
@@ -47,30 +48,33 @@
   - `icons.rs`: Background STA COM worker with `Arc<AtomicBool>` stop flag, extracting `64×64` premultiplied top-down BGRA via `IShellItemImageFactory` (and `SHGetFileInfoW` / UWP fallback) with `noalias`-safe DIB handling (`ptr::write_bytes` -> `DrawIconEx` -> `GdiFlush` -> scoped slice read).
 - **TDD Tests:** Window eligibility filter (cloaked, toolwindow, owned, `nusa.exe`, normal Chrome/Explorer); app grouping & focus ordering; BGRA premultiplication & legacy opaque fallback; prompt stop flag on worker loop.
 
-### Task 6: Native Glassmorphism Compositor & Direct2D/DirectWrite Renderer (`src/ui/compositor.rs`)
-- **Files:** `src/ui/compositor.rs`
+### Task 6: Native Glassmorphism Compositor & Direct2D/DirectWrite Renderer (`src/ui/{compositor,glass_effect,shadow}.rs`)
+- **Files:** `src/ui/{compositor,glass_effect,shadow}.rs`
 - **Requirements:**
-  - `Windows.UI.Composition` `Compositor` (`CreateDesktopWindowTarget`) + `HostBackdropBrush` clipped to animated `CompositionRoundedRectangleGeometry` matching the exact glass dock pill (fallback to DWM Acrylic if `HostBackdropBrush` unavailable).
+  - `Windows.UI.Composition` `Compositor` (`CreateDesktopWindowTarget`) with one backdrop visual per pane, clipped to an animated `CompositionRoundedRectangleGeometry` matching the exact glass dock pill.
+  - `glass_effect.rs`: **Clear Frosted Glass** — `CreateBackdropBrush` -> Gaussian blur (`3.5 DIP`, scaled by the DPI) -> saturation (`1.25`), described through `IGraphicsEffectD2D1Interop` and run by `dwm.exe`. No dimming, no grain. (`CreateHostBackdropBrush` is blurred by DWM beyond recognition already; see `ARCHITECTURE.md` Section 1.) Opaque fallback (`0.96`) without a live blur.
+  - `shadow.rs`: neutral `DropShadow` in its own click-through window with a rounded hole, clipped at the top of a visible taskbar.
   - Foreground Direct3D11 + DXGI `SwapChainForComposition` (`B8G8R8A8_UNORM`, `PREMULTIPLIED`, `FLIP_SEQUENTIAL`) + Direct2D/DirectWrite (`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`, `Segoe UI Variable`, ellipsis trimmer) rendering:
     - Specular top-rim highlight & 1px glass hairline stroke.
-    - Magnified app icon bitmaps (byte-budgeted `<= 8 MiB` LRU cache with `remove_bitmap`).
+    - A thin dark shadow around text, the `×` and dots, which keeps them readable on white without darker glass.
+    - Magnified app icon bitmaps (byte-budgeted `<= 8 MiB` LRU cache).
     - Separator hairline, active/running dots, floating glass hover tooltip, and drag-reorder drop indicator.
   - Device-lost recovery (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`, `D2DERR_RECREATE_TARGET`).
-- **TDD Tests:** BitmapCache count + byte budget + removal; live D3D11/Composition/D2D smoke render across idle, magnified hover, and resize (serialized via test `Mutex`).
+- **TDD Tests:** BitmapCache count + byte budget + removal; effect graph and blur per DPI; `glass_opacity = 0.0` is valid, and no blur always means opaque; closed dark outline of light marks at 96/120/144 DPI; shadow reach and clipping; live D3D11/Composition/D2D smoke render across idle, magnified hover, and resize (serialized via test `Mutex`).
 
 ### Task 7: Live Window Preview Popover (`DwmRegisterThumbnail`), Drop-to-Pin & System Tray (`src/ui/preview_popover.rs`, `src/platform/{drag_drop,tray}.rs`)
 - **Files:** `src/ui/preview_popover.rs`, `src/platform/{drag_drop,tray}.rs`
 - **Requirements:**
-  - `preview_popover.rs`: Borderless glass popover window anchored cleanly above a hovered/clicked running app icon, registering live `DwmRegisterThumbnail` for each window in that app group (aspect-ratio preserving destination rects, hover highlight, window title ellipsis, crisp vector `×` close button, automatic `DwmUnregisterThumbnail` on close/hide).
+  - `preview_popover.rs`: Borderless glass popover window anchored cleanly above a hovered/clicked running app icon, registering live `DwmRegisterThumbnail` for each window in that app group (aspect-ratio preserving destination rects, hover highlight, window title ellipsis, crisp vector `×` close button, automatic `DwmUnregisterThumbnail` on close/hide). It never grows into Nusa's zone (`y < 240 DIP`), however many windows an app has, and stays above the dock in the z-order.
   - `drag_drop.rs`: `IDropTarget` accepting `.exe`/`.lnk` drops from Explorer onto the dock to pin them (`DROPEFFECT_COPY`/`LINK` respecting incoming mask).
-  - `tray.rs`: `Shell_NotifyIconW` tray menu (`Show/Hide Dock`, `Visibility Mode`, `Hide Windows Taskbar`, `Start with Windows`, `Open Config`, `Exit`) with `SetForegroundWindow` + `TrackPopupMenu` + `WM_NULL` dismiss fix and `HKCU\...\Run\RustDock` autostart.
-- **TDD Tests:** Thumbnail aspect-fit rect math; `.exe`/`.lnk` drop validation; tray menu ID mapping & autostart path quoting (never mutating real Registry in tests).
+  - `tray.rs`: `Shell_NotifyIconW` tray menu (`Show/Hide Dock`, `Visibility Mode`, `Hide Windows Taskbar`, `Start with Windows`, `Open Config`, `Reload Config`, `Exit`) with `SetForegroundWindow` + `TrackPopupMenu` + `WM_NULL` dismiss fix and `HKCU\...\Run\RustDock` autostart.
+- **TDD Tests:** Thumbnail aspect-fit rect math; dozens of windows stay below `y = 240 DIP`; z-order after the dock is raised; `.exe`/`.lnk` drop validation; tray menu ID mapping & autostart path quoting (never mutating real Registry in tests).
 
 ### Task 8: End-to-End Wiring (`src/main.rs`), Release Profile & Live Coexistence Verification
 - **Files:** `src/main.rs`, `Cargo.toml` (`[profile.release]`)
 - **Requirements:**
-  - Handle `--taskbar-watchdog <pid>` CLI branch BEFORE GUI init.
-  - Wire full LIFO startup & teardown order (`_instance_guard` -> `_ole_guard` -> `_taskbar_guard` -> `dock_window` -> `preview_popover` -> `compositor` -> `tray` -> `_drop_target` -> workers).
+  - Handle the `--taskbar-watchdog-spawn <pid>` and `--taskbar-watchdog <pid>` CLI branches BEFORE GUI init.
+  - Wire full LIFO startup & teardown order (`_instance_guard` -> `_ole_guard` -> `taskbar_guard` -> `window` -> `popover` -> `renderer` -> `shadow` -> `surface` -> `tray` -> `_drop_target` -> `hooks` -> `icon_worker`; dropped in reverse, see `ARCHITECTURE.md` Rule 5).
   - Throttled 30s idle `SetProcessWorkingSetSize(-1, -1)` trim on settled idle.
   - Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`.
   - **Live Verification alongside `nusa.exe`:** Measure idle RAM (`< 30 MB`), idle CPU (`0%`), 0 WebView2 children, inspect cropped desktop screenshots (resting dock, magnified hover + tooltip, live preview popover, Nusa top-center + `rust-dock` bottom coexistence), test Brave `F11` fullscreen hide/restore, and test taskbar watchdog recovery on forced kill!

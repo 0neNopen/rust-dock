@@ -6,7 +6,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 ## 1. Mission & Context
 
-You are building **`rust-dock`**, a pure-native **Windows 11 Glassmorphism Dockbar & macOS-inspired Shell Companion** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `HostBackdropBrush` + Direct2D/DirectWrite + `taffy`).
+You are building **`rust-dock`**, a pure-native **Windows 11 Glassmorphism Dockbar & macOS-inspired Shell Companion** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` backdrop effects + Direct2D/DirectWrite + `taffy`).
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Nusa coexistence contract, Phase 1–3 requirements, acceptance criteria.
@@ -39,7 +39,7 @@ Read these project specs **before writing any code**:
    - Pure native Rust + Windows SDK only. Idle Working Set MUST stay `< 30 MB` (use throttled `SetProcessWorkingSetSize(-1, -1)` after idle settle to release cold Intel `igc64.dll` pages), idle CPU `0.0%`, zero child browser processes.
 3. **Never Repeat Known Win32 Bugs (See `ARCHITECTURE.md` Section 2):**
    - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return).
-   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks — use bottom 2px edge-peek region + popover-only `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey`.
+   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks — use bottom edge-peek region (2px at the screen edge) + popover-only `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey`.
    - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first!
    - Never hide `Shell_TrayWnd` without spawning the `--taskbar-watchdog <parent_pid>` process first.
    - Never hold `&mut [u8]` slices across Win32 `DrawIconEx` GDI calls (`noalias` UB).
