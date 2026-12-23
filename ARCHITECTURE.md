@@ -1,8 +1,8 @@
 # System Architecture — `rust-dock`
 
 **Target Stack:**
-- **Phase 1 (Shipped):** Rust (stable `x86_64-pc-windows-msvc`), `windows` (`0.62`), `windows-core` (`0.62`), `windows-numerics` (`0.3`), `taffy` (`0.7`), `serde` + `serde_json` + `toml` (`0.8`), `tracing` + `tracing-subscriber`; `tempfile` for tests.
-- **Phase 2 Additions:** `windows-future` (`0.3`) for bounded WinRT async calls (`Windows.Devices.Radios.Radio`, optional SMTC), plus Win32/COM features (`Win32_Media_Audio`, `Win32_Media_Audio_Endpoints`, `Win32_System_Wmi`, `Win32_System_Power`, `Win32_System_Shutdown`, `Devices_Radios`). **Zero WebView2, zero Electron, zero Windhawk.**
+- **Phase 1 & 2A (Shipped on `main` @ `b51c555`):** Rust (stable `x86_64-pc-windows-msvc`), `windows` (`0.62`), `windows-core` (`0.62`), `windows-future` (`0.3`), `windows-collections` (`0.3`), `windows-numerics` (`0.3`), `taffy` (`0.7`), `serde` + `serde_json` + `toml` (`0.8`), `tracing` + `tracing-subscriber`; `tempfile` for tests.
+- **Phase 2B Additions:** `Win32_Devices_Display` (`QueryDisplayConfig` / `SetDisplayConfig` for Glass Display Projection `Alt+P`) + WIC/AppX unplated icon resolution (already enabled via `Win32_Graphics_Imaging` & `Win32_Storage_Packaging_Appx`). **Zero WebView2, zero Electron, zero Windhawk.**
 
 ---
 
@@ -53,8 +53,8 @@ Clear glass needs a backdrop that still contains the text and colors behind it. 
    - In Phase 2, the Dock window expands from 2 panes (`pill`, `tooltip`) to 3 panes (`main_pill`, `control_island_pill`, `tooltip`) — sharing ONE swapchain and ONE `OverlayWindow` when `control_pill_style = "detached"`!
    - The **Modular Liquid-Glass Control Center** (`ui/control_center.rs`) uses `N` independent `GlassPane`s (one per floating pill/squircle card: utility pills, connectivity pills, quick toggles, optional media card, brightness slider pill, volume slider pill, footer pill) inside ONE `OverlayWindow` + ONE `GlassSurface`, so empty gaps between cards are 100% transparent to the sharp desktop behind!
 2. **Lazy GPU Lifecycle (0 MB Idle GPU for Popovers):**
-   - `PreviewPopover`, `ControlCenterPopover`, and `LauncherPopover` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
-   - Only one top-level popover (`Preview`, `ControlCenter`, or `Launcher`) may be open at a time (opening one automatically closes the others cleanly).
+   - `PreviewPopover`, `ControlCenterPopover`, `CalendarPopover`, `GlassMenu`, `ProjectPopover`, and `LauncherPopover` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
+   - Only one top-level popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, or `Launcher`) may be open at a time (opening one automatically closes the others cleanly).
 3. **On-Demand Native Settings GUI (`ui/settings_window.rs` — 0 MB Idle RAM):**
    - Regular movable Win32 window (`WS_OVERLAPPEDWINDOW` or custom DWM-framed dark/light glass window) drawn with Direct2D/DirectWrite — **ZERO WebView2**.
    - Created lazily on user request (`Settings` button / tray menu) and **completely destroyed (`DestroyWindow` + all state dropped)** on `WM_CLOSE` → `+0.0 MB` RAM when closed, `+4..8 MB` temporary while open.
@@ -74,12 +74,14 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **NEVER rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through.** Use tight kernel `SetWindowRgn` (`CreateRectRgn` / `CombineRgn`, freeing `HRGN` ONLY on `0` return; never passing invalid/null `HRGN`).
 - **Detached Mini Control Island:** Its rect is included in `DockLayoutSnapshot::region_rects_px()`, leaving the `8–10 DIP` gap between Main Dock Pill and Mini Control Island completely click-through!
 - **Per-Card Shadows (`ui/shadow.rs`):** Every floating glass card casts its own crisp, tight shadow (`blur = 8 DIP`, `offset_y = 2 DIP`, `opacity = 0.20` for modular tiled cards; `blur = 18 DIP`, `offset_y = 6 DIP`, `opacity = 0.30` for single large panes like Dock/Launcher) with rounded interior holes cut per pane (`set_region_around`). **NEVER** substitute a single hollow outer bounding-box border stroke for tiled panels, as that leaves outer fog while stripping shadows from inner tiles.
-- **Popover Vertical Anchoring:** Dock item `PreviewPopover` anchors above `icon_top` (clearing magnified icons), whereas `ControlCenter`, `CalendarPopover`, and `GlassMenu` anchor tightly **`10 DIP` above `layout.pill.y`** (since clicking buttons/island does not magnify icons) and clamp strictly to `y >= 240 DIP` (Nusa safe zone).
-- **Post-Close Working-Set Trim:** Closing any heavyweight overlay (`ControlCenter`, `Calendar`, `GlassMenu`, `Launcher`, or `SettingsWindow`) schedules a fast post-close Working Set trim after `3s` idle settle (5s post-close cooldown rather than the general 30s idle cooldown) so RAM drops immediately back below `< 10 MB` instead of lingering at 30–40 MB.
+- **Popover Vertical Anchoring:** Dock item `PreviewPopover` anchors above `icon_top` (clearing magnified icons), whereas `ControlCenter`, `CalendarPopover`, `GlassMenu`, and `ProjectPopover` anchor tightly **`10 DIP` above `layout.pill.y`** (since clicking buttons/island does not magnify icons) and clamp strictly to `y >= 240 DIP` (Nusa safe zone).
+- **Post-Close Working-Set Trim:** Closing any heavyweight overlay (`ControlCenter`, `Calendar`, `GlassMenu`, `Project`, `Launcher`, or `SettingsWindow`) schedules a fast post-close Working Set trim after `3s` idle settle (5s post-close cooldown rather than the general 30s idle cooldown) so RAM drops immediately back below `< 10 MB` instead of lingering at 30–40 MB.
+- **Display Projection (`Win+P` -> `Alt+P` / Control Center `Project`):** `Win+P` is reserved by `explorer.exe`. `platform/display_project.rs` uses native Win32 `QueryDisplayConfig` + `SetDisplayConfig` (`SDC_APPLY | SDC_TOPOLOGY_*`) triggered from Control Center's `Project` pill or `Alt+P` (`RegisterHotKey`), handling single-monitor errors gracefully without disrupting the primary panel.
+- **Unplated UWP App Icons (`platform/icons.rs`):** For `shell:AppsFolder\<AUMID>` packages, attempt to resolve `altform-unplated` PNG icon assets from the installed AppX package path (decoded via WIC `IWICImagingFactory` into premultiplied BGRA) before falling back to `IShellItemImageFactory::GetImage`, removing opaque dark square UWP tile plates cleanly.
 - **Notifications Reality (Windows 11):** Unpackaged `.exe` processes cannot access `UserNotificationListener` without Sparse MSIX Package Identity. Phase 2 provides a 1-click `Notifications` (`Win+N`) trigger inside `CalendarPopover`; full native Glass Notification interception is explicitly scoped to optional Phase 3 Sparse MSIX packaging.
-- **Win+X / Power Menu Reality:** `Win+X` is reserved by `explorer.exe` (`RegisterHotKey` fails without `WH_KEYBOARD_LL`, which is banned). Phase 2 delivers a 100% Clear Liquid Glass Power Menu triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock AND via configurable **`Alt+X`** (`RegisterHotKey`), sharing a unified `ui/glass_menu.rs` component with Dock App right-click context menus.
-- **Z-order from top to bottom:** Active overlay (`Launcher` / `ControlCenter` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
-- **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`) strictly while a non-activating popover (`Preview` or `ControlCenter`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search), use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL` or `WH_KEYBOARD_LL`.**
+- **Win+X / Power Menu Reality:** `Win+X` is reserved by `explorer.exe` (`RegisterHotKey` fails without `WH_KEYBOARD_LL`, which is banned). Phase 2 delivers a 100% Clear Liquid Glass Power Menu triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock AND via configurable **`Alt+X`** (`RegisterHotKey`), sharing a unified `ui/glass_menu.rs` component with Dock App right-click context menus. Destructive `Restart` and `Shut down` actions require a 2-click inline confirmation.
+- **Z-order from top to bottom:** Active overlay (`Launcher` / `ControlCenter` / `Calendar` / `GlassMenu` / `Project` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
+- **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`, mouse only — NEVER global keyboard Raw Input!) strictly while a non-activating popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search), use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL` or `WH_KEYBOARD_LL`.**
 
 ### Rule 2: Bulletproof Primary-Monitor Fullscreen Detection (Chromium/Brave Safe)
 - Always compare `DWMWA_EXTENDED_FRAME_BOUNDS` against BOTH `rcMonitor` and `rcWork` BEFORE checking `IsZoomed && WS_CAPTION` (`platform/fullscreen.rs`).
@@ -128,33 +130,44 @@ D:\rust-dock\
     │   ├── events.rs                   # Unified AppEvent, UiAction & Phase 2 system/settings events
     │   ├── animation.rs                # Spring1D & cosine wave magnification math
     │   ├── dock_state.rs               # Pinned + running reconciliation, hover, auto-hide, popovers
-    │   ├── control_state.rs            # (Phase 2A) Control Center state (Wi-Fi/BT/Vol/Bright/Battery/Media)
+    │   ├── calendar.rs                 # Pure-Rust monthly calendar grid math (zero date crates)
+    │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Battery/Media)
     │   └── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid/search state
     ├── ui/
     │   ├── mod.rs
     │   ├── theme.rs                    # Clear Liquid Glass palette, adaptive ink & DIP tokens
-    │   ├── icons_vec.rs                # (Phase 2A) Crisp Direct2D vector geometry chrome icons (zero emoji)
-    │   ├── dock_layout.rs              # taffy Flexbox Main Dock Pill + Detached/Attached Control Island
+    │   ├── icons_vec.rs                # Crisp Direct2D vector geometry chrome icons (zero emoji)
+    │   ├── painter.rs                  # Shared Direct2D glass/text/symbol drawing helpers
+    │   ├── popover.rs                  # Shared lazy PopoverWindow + Placement clamping (y >= 240 DIP)
+    │   ├── dock_layout.rs              # taffy Flexbox Main Dock Pill + 3-Zone Control Island
     │   ├── glass_effect.rs             # CreateBackdropBrush -> Blur(blur_dip*DPI) -> Saturation(1.25)
     │   ├── compositor.rs               # Multi-pane Composition + D3D11/D2D1/DWrite renderer
-    │   ├── shadow.rs                   # Click-through hollow PaneShadow window
+    │   ├── shadow.rs                   # Click-through hollow PaneShadow (single & per-card tile)
     │   ├── preview_popover.rs          # DwmRegisterThumbnail live-preview popover
-    │   ├── control_center.rs           # (Phase 2A) Modular Liquid-Glass Control Center popover
-    │   ├── calendar_popover.rs         # (Phase 2A) Clear Liquid-Glass monthly Calendar + Notifications trigger
-    │   ├── glass_menu.rs               # (Phase 2A) Reusable Clear Glass Power Menu (Win+X style) & Dock Context Menu
+    │   ├── control_center.rs           # Modular Liquid-Glass Control Center popover
+    │   ├── calendar_popover.rs         # Clear Liquid-Glass monthly Calendar + Notifications trigger
+    │   ├── glass_menu.rs               # Clear Glass Power Menu (2-click Restart/Shut down) & App Menu
+    │   ├── project_popover.rs          # (Phase 2B) Clear Glass Display Projection (Win+P / Alt+P)
     │   ├── launcher_popover.rs         # (Phase 2B) Centered Glass App Launcher / Spotlight popover
-    │   └── settings_window.rs          # (Phase 2C) On-demand pure-native Visual Settings GUI (0 MB closed)
+    │   ├── settings_window.rs          # (Phase 2B) On-demand pure-native Visual Settings GUI (0 MB closed)
+    │   └── hud_osd.rs                  # (Phase 3) Event-driven Clear Glass Volume/Mic/Brightness/Radio HUD
     └── platform/
         ├── mod.rs
-        ├── window.rs                   # PerMonitorV2 overlay HWND, SetWindowRgn, Raw Input, RegisterHotKey
+        ├── clock.rs                    # Minute-aligned local clock & date formatter (0% idle CPU)
+        ├── hotkeys.rs                  # RegisterHotKey (Alt+Space, Alt+X, Alt+P) & popover KeyWatch
+        ├── worker.rs                   # Lightweight dedicated background thread helper
+        ├── window.rs                   # PerMonitorV2 overlay HWND, SetWindowRgn, mouse Raw Input
         ├── win_tracker.rs              # SetWinEventHook + EnumWindows + DWMWA_CLOAKED + AUMID
         ├── taskbar.rs                  # Crash-safe Shell_TrayWnd hide/restore + detached watchdog
-        ├── icons.rs                    # Background high-res app icon extractor (Shell + UWP)
+        ├── icons.rs                    # Background high-res icon extractor (Shell + unplated UWP)
         ├── fullscreen.rs               # Chromium/Electron-safe fullscreen + dodge-active detector
         ├── drag_drop.rs                # Explorer drop-to-pin (IDropTarget)
         ├── tray.rs                     # Shell_NotifyIconW menu + HKCU\...\Run autostart
-        ├── system_controls.rs          # (Phase 2A) Core Audio, WMI Brightness, WinRT Radio, Power, Screenshot
-        ├── media.rs                    # (Phase 2A opt) WinRT SMTC (FNV-1a artwork refresh, clean titles)
+        ├── system_controls.rs          # Core Audio, WMI Brightness, WinRT Radio, Power, Keep Awake
+        ├── media.rs                    # Optional WinRT SMTC (FNV-1a artwork refresh, clean titles)
+        ├── display_project.rs          # (Phase 2B) Native QueryDisplayConfig / SetDisplayConfig wrapper
         ├── launcher_index.rs           # (Phase 2B) Async Start Menu .lnk + UWP/MSIX app indexer
+        ├── audio_wave.rs               # (Phase 3 opt-in) WASAPI Loopback + auto-sleep liquid wave DSP
+        ├── clipboard.rs                # (Phase 3 opt-in) AddClipboardFormatListener ring buffer
         └── airpods_ble.rs              # (Phase 3) Passive Apple Continuity 0x004C BLE battery parser
 ```

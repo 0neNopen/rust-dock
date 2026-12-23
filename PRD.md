@@ -1,6 +1,6 @@
 # Product Requirements Document (PRD) — `rust-dock`
 
-**Version:** 2.0 (Phase 1 Shipped · Phase 2 Unified Center-Axis Liquid Glass Blueprint)  
+**Version:** 2.1 (Phase 1 & Phase 2A Shipped on `main` · Phase 2B & Phase 3 Blueprint)  
 **Date:** 2026-12-23  
 **Platform:** Windows 11 x86_64 (Primary target: Windows 11 Home 26H2)  
 **Author / Owner:** `0neNopen`  
@@ -41,8 +41,10 @@
          │  On-Demand Centered Liquid Glass Overlays        │   <- strictly y >= 240 DIP
          │  • Window Preview Popover (Phase 1)              │      lazy GPU surface (0 MB closed)
          │  • Modular Liquid-Glass Control Center (Phase 2A)│
+         │  • Glass Calendar & Power Menu (Phase 2A)        │
+         │  • Glass Display Projection `Alt+P` (Phase 2B)   │
          │  • Glass App Launcher / Spotlight (Phase 2B)     │
-         │  • Native Visual Settings GUI (Phase 2C)         │
+         │  • Native Visual Settings GUI (Phase 2B)         │
          ╰──────────────────────────────────────────────────╯
 
     ╭─────────┬────────────────────────┬────────╮  ╭────┬──────────┬─────────────╮
@@ -85,7 +87,7 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
 - Support seamless replacement of the default Windows Taskbar via `hide_windows_taskbar = true` (paired cleanly with Windows' native "Automatically hide the taskbar" so maximized windows reclaim full 1920×1200 screen height with zero 48px empty strip, while `TaskbarGuard` prevents the Windows taskbar from popping up accidentally on bottom hover).
 - Provide a **dedicated `^` (System Tray Overflow) button directly on the Mini Control & Status Island** so background tray icons are one direct click away without opening the Control Center first.
 
-#### FR-2.1 (Phase 2A): 3-Zone Mini Control & Status Island, Modular Liquid-Glass Control Center, Glass Calendar & Glass Power/Context Menus
+#### FR-2.1 (Phase 2A — Shipped on `main` @ `b51c555`): 3-Zone Mini Control & Status Island, Modular Liquid-Glass Control Center, Glass Calendar & Glass Power/Context Menus
 - **3-Zone Mini Control & Status Island (Bottom-Center, Right of Main Dock Pill):**
   - Configurable `control_pill_style = "detached" | "attached"` (default **`"detached"`**, floating `10 DIP` right of the Main Dock Pill with zero wobble during app hover magnification).
   - Cleanly divided into up to 3 independent clickable zones separated by thin engraved glass dividers (each individually toggleable in Settings):
@@ -94,7 +96,7 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
     3. **Clock & Date (`20:42` / `23 Des` in tabular figures `tnum`):** Wakes only once per minute on the minute boundary (`0.0%` idle CPU); clicking toggles the **Clear Liquid-Glass Calendar Popover** directly above the dock.
 - **Modular Liquid-Glass Control Center Popover (True Clear Glass + Per-Card Shadows):**
   - Rendered as **individual floating rounded glass pill/squircle cards** (`radius = 18 DIP`, `8 DIP` gaps) with **tight, subtle per-card shadows** (NEVER a single hollow outer-frame shadow box!) and **true clear glass optics** (default `glass_opacity = 0.06`, no forced `+0.04` dark-smoke darkening on cards, softer outer edge hairline so white & pastel backgrounds stay luminous instead of turning muddy gray). All GPU resources drop immediately on close (`0 MB` idle GPU) with a fast 3s post-close Working Set trim.
-  - **Top Utility Pills:** `Screenshot` (`ms-screenclip:`), `Settings` (opens the built-in Phase 2C Visual Settings GUI).
+  - **Top Utility Pills:** `Screenshot` (`ms-screenclip:`), `Project` (opens the Phase 2B Glass Display Projection popover), `Settings` (opens the built-in Phase 2B Visual Settings GUI).
   - **Connectivity & Quick Toggle Pills:**
     - `Wi-Fi` pill (live SSID + active badge + WinRT `Radio` toggle + `>` `ms-availablenetworks:`).
     - `Bluetooth` pill (`On`/`Off` + WinRT `Radio` toggle + `>` `ms-settings:bluetooth`).
@@ -106,39 +108,68 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
   - Opens centered `10 DIP` above the dock pill (`y >= 240 DIP`, lazy GPU surface dropped on close): full local date + live clock header, `<` / `>` month navigation, `Today` jump button, 7-column monthly grid with `#0A84FF` today highlight, and a quick `Notifications` trigger (`Win+N`) at the bottom.
 - **Clear Liquid-Glass Power Menu (`Win+X` Replacement) & Dock Context Menus:**
   - Reusable pure-Rust `GlassMenu` popover replacing opaque Win32 menus everywhere in `rust-dock`:
-    1. **Glass Power Menu:** Triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock OR pressing configurable hotkey **`Alt+X`** (`RegisterHotKey`, zero `WH_KEYBOARD_LL`; `Win+X` itself is reserved by Windows `explorer.exe`). Provides direct access to: *Installed apps, Power Options, Event Viewer, System, Device Manager, Network Connections, Disk Management, Computer Management, Terminal, Terminal (Admin), Task Manager, Settings, File Explorer, Search (opens Glass Launcher), Run, Shut down / Restart / Sleep / Lock / Sign out, and Show Desktop*.
+    1. **Glass Power Menu:** Triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock OR pressing configurable hotkey **`Alt+X`** (`RegisterHotKey`, zero `WH_KEYBOARD_LL`; `Win+X` itself is reserved by Windows `explorer.exe`). Provides direct access to: *Installed apps, Power Options, Event Viewer, System, Device Manager, Network Connections, Disk Management, Computer Management, Terminal, Terminal (Admin), Task Manager, Settings, File Explorer, Search (opens Glass Launcher), Run, Shut down / Restart / Sleep / Lock / Sign out, and Show Desktop*. Destructive power actions (**`Restart`** and **`Shut down`**) require a **2-click inline confirmation** (1st click highlights `#FF453A` with `"Click again to Restart/Shut down"`; 2nd click executes; leaving/closing disarms).
     2. **Glass App Context Menu:** Right-clicking any app icon on the Dock opens a Clear Liquid Glass menu (`Open / New Window`, `Pin / Unpin from Dock`, `Close Window(s)`) matching the rest of the shell.
 
-#### FR-2.2 (Phase 2B): Glass App Launcher / Spotlight (Windows Start Menu Replacement)
+#### FR-2.2 (Phase 2B): Glass App Launcher / Spotlight & Unplated UWP Icons
 - **Dual Trigger:**
   1. Clicking the crisp monochrome **Launcher Icon** pinned at the far-left of the Main Dock Pill (before a vertical engraved separator; subtle hover highlight without participating in aggressive magnification displacement).
   2. Global hotkey **`Alt+Space`** via `RegisterHotKey` (configurable; **zero `WH_KEYBOARD_LL` hook**).
-- **Dual-Mode Centered Liquid Glass Panel** (clamped strictly below `y = 240 DIP` Nusa safe zone; lazy GPU surface dropped on close):
-  - **Top Glass Search Input Bar:** Instant pure-Rust fuzzy matching across Start Menu `.lnk` shortcuts + installed UWP/MSIX apps (indexed asynchronously at low background priority and cached; never blocks UI), **inline arithmetic calculator** (e.g., `18406 * 15`), and optional fallback web search in default browser.
+- **Dual-Mode Centered Liquid Glass Panel** (clamped strictly below `y = 240 DIP` Nusa safe zone; lazy GPU surface dropped on close + fast 3s post-close trim):
+  - **Top Glass Search Input Bar:** Instant pure-Rust fuzzy matching across Start Menu `.lnk` shortcuts + installed UWP/MSIX apps (indexed asynchronously at low background priority and cached; never blocks UI), **inline arithmetic calculator** (e.g., `18406 * 15` with Enter/click-to-copy), and optional fallback web search in default browser.
   - **Bottom App Grid / Ranked Results:**
     - When query is empty: displays a clean **Pinned & All Apps icon grid** (scrollable, mouse-friendly Start Menu replacement).
     - When user types: transitions instantly to keyboard-navigable ranked results (`Up`/`Down`/`Enter`/`Esc`), launching the chosen app and closing immediately.
+- **Unplated UWP App Icons:** Prefer Windows 11 `altform-unplated` transparent package icon assets for UWP/MSIX apps (e.g., Calculator, Settings) before falling back to `IShellItemImageFactory`, eliminating dark opaque square icon tiles on the Dock and Launcher.
 
-#### FR-2.3 (Phase 2C): Built-in On-Demand Visual Settings GUI (Zero Idle Overhead)
+#### FR-2.3 (Phase 2B): Glass Display Projection (`Project` / `Alt+P`)
+- Replaces the opaque Windows 11 `Win+P` Display Projection flyout with a centered Clear Liquid Glass popover (`y >= 240 DIP`, lazy GPU surface dropped on close).
+- **Dual Trigger:** Top-row `Project` pill in Control Center OR configurable global hotkey **`Alt+P`** (`project_hotkey = "Alt+P"` via `RegisterHotKey`; `Win+P` itself is reserved by `explorer.exe`).
+- **Native Win32 Display Topology:** Queries active topology via `QueryDisplayConfig` (highlighting the active mode with `#0A84FF`) and switches modes natively via `SetDisplayConfig`:
+  1. `PC screen only` (`SDC_TOPOLOGY_INTERNAL`)
+  2. `Duplicate` (`SDC_TOPOLOGY_CLONE`)
+  3. `Extend` (`SDC_TOPOLOGY_EXTEND`)
+  4. `Second screen only` (`SDC_TOPOLOGY_EXTERNAL`)
+  - Bottom action: `More Display settings` (`ms-settings:display`). Gracefully displays non-destructive inline feedback if no external monitor is connected.
+
+#### FR-2.4 (Phase 2B): Built-in On-Demand Visual Settings Control Panel (Zero Idle Overhead)
 - Pure-native Direct2D/DirectWrite Win32 window inspired by Simple Island's Settings panel — **ZERO WebView2**.
-- **Strict On-Demand Lifecycle:** Window, swapchain, and GPU objects exist **only while open** and are completely destroyed (`DestroyWindow` + drop) on close → **`+0.0 MB` RAM and `0.0%` CPU during daily idle** (`+4–8 MB` temporary while open).
-- **Sidebar Categories:** `General`, `Dock`, `Control Center`, `Launcher`.
-- **Real-Time Live Customization Controls** (updates actual Dock & Control Center live at 60fps; saves atomically to `config.toml` with 300ms debounce so SSD writes stay minimal):
+- **Strict On-Demand Lifecycle:** Window, swapchain, and GPU objects exist **only while open** and are completely destroyed (`DestroyWindow` + drop) on close + fast post-close Working Set trim → **`+0.0 MB` RAM and `0.0%` CPU during daily idle** (`+4–8 MB` temporary while open).
+- **Sidebar Categories:** `General`, `Dock`, `Appearance`, `Control Center & Clock`, `Launcher & Hotkeys`.
+- **Real-Time Live Customization Controls** (updates actual Dock & Control Center live at 60fps; saves atomically to `config.toml` with 300ms debounce preserving user comments):
+  - **1-Click Theme Presets:** `Pure Clear` (default `#121218` @ `6%`, `3.5 DIP` blur, `Auto`), `Simple Island Frost` (`#FFFFFF` @ `18%`, `4.5 DIP`, `Dark`), `Obsidian Glass` (`#101016` @ `28%`, `4.0 DIP`, `Light`), `Midnight Glass` (`#1A2A4A` @ `22%`, `4.0 DIP`, `Light`).
   - **Glass Transparency / Opacity (`0%–100%` clarity → `glass_opacity = 0.0..=0.85`)**
   - **Backdrop Blur Intensity (`2.0..=8.0 DIP`, default `3.5`)**
-  - **Glass Tint Color:** Curated restrained presets (`Clear / Neutral` default, `Obsidian`, `Frost Light`, `Midnight Blue`, `Slate`, plus custom `#RRGGBB` hex input).
-  - **Text & Icon Color Mode (`Auto | Dark | Light`):** Eliminates heavy dark halos on light wallpapers/themes when set to `Dark` or `Auto`.
-  - **Dock & Taskbar:** `bottom_margin_dip` (`0.0..=24.0`), `scale` (`0.85..=1.5`), `visibility_mode`, `magnification_enabled` & `magnification_scale`, `hide_windows_taskbar` toggle, `Start with Windows` toggle, `control_pill_style` (`detached | attached`).
-  - **Module Toggles:** Enable/disable Mini Control Island, Launcher Icon & hotkey, Control Center Media card.
+  - **Glass Tint Color:** Curated restrained swatches + custom `#RRGGBB` hex input.
+  - **Text & Icon Color Mode (`Auto | Dark | Light`):** Eliminates dark halos over bright backgrounds when switched to `Dark` or `Auto`.
+  - **Dock & Taskbar:** `scale` (`0.70..=1.40`, default `0.88`), `bottom_margin_dip` (`0.0..=24.0`, default `6.0`), `visibility_mode`, `magnification_enabled` & `magnification_scale`, `hide_windows_taskbar` toggle, `Start with Windows` toggle, `control_pill_style` (`detached | attached`).
+  - **Module & Hotkey Toggles:** Dedicated Tray `^`, Control Center, Clock & 24h format, Media card, Launcher icon, and hotkeys (`Alt+Space`, `Alt+X`, `Alt+P`).
   - **Live Mini Preview Strip** inside the Settings panel reflecting current glass opacity, tint, blur, and text mode.
 
 ---
 
-### Phase 3 — Hardware, Notifications & Optical Polish
+### Phase 3 — Optical, Audio & Hardware Polish (Strict `< 30 MB` Idle, `0.0%` Idle CPU)
 
-- **FR-3.1: Glass Notification Center (Optional Sparse MSIX Identity):** Because Windows 11 restricts `UserNotificationListener` to packaged apps (blocking standalone `.exe` binaries), Phase 3 optionally supports a lightweight local Sparse MSIX Package registration so `rust-dock` can display and dismiss real Windows/WhatsApp/Discord notifications inside the Clear Liquid-Glass Calendar/Notification flyout without Windhawk.
-- **FR-3.2: AirPods Pro / Max BLE Battery Card:** Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity (`0x004C`, type `0x07`) into a centered/above-dock Liquid Glass popup showing Left, Right, and Case battery rings. Gracefully disabled if Bluetooth is off.
-- **FR-3.3: Optional Optical Refraction Edge Shader:** Optional `glass_style = "clear" | "liquid"` D3D11/D2D subtle edge refraction highlight while preserving `0%` idle GPU cost.
+Every Phase 3 feature is **opt-in / event-driven** so idle overhead remains `0.0%` CPU and `< 30 MB` Working Set:
+
+- **FR-3.1: Clear Liquid-Glass Hardware `Fn` OSD (Event-Driven, Zero Keylogger Hooks):**
+  - Displays a sleek 1.5s Clear Liquid-Glass HUD pill `10 DIP` above the dock (lazy GPU surface dropped on hide) when hardware keys change system state via native OS events:
+    - **Volume / Mute:** Core Audio render `IAudioEndpointVolumeCallback` (already wired).
+    - **Microphone Mute:** Core Audio capture (`eCapture`) `IAudioEndpointVolumeCallback`.
+    - **Brightness:** WMI `WmiMonitorBrightnessEvent` subscription (0% polling).
+    - **Wi-Fi / Bluetooth Radio:** WinRT `Radio::StateChanged` callback.
+  - **Intentional Exclusions (Security & OEM Boundaries):** Caps/Num/Scroll Lock OSD is NOT implemented because detecting it without polling requires `WH_KEYBOARD_LL` or global keyboard Raw Input (keylogger heuristics / AV false positives). Proprietary OEM EC keys (e.g., Acer Quick Access keyboard backlight / touchpad toggle) have no public Win32 API and remain owned by hardware firmware. Media OSD remains owned by Nusa. Note: Windows 11 26H2's built-in XAML volume/brightness OSD cannot be suppressed without DLL injection.
+- **FR-3.2: Inline Per-App Volume Mixer (`IAudioSessionManager2`):**
+  - Clicking a subtle `>` chevron on the Control Center Volume slider expands an inline Clear Glass per-app volume list (Brave, Spotify, Discord, etc.) with per-session sliders & mute toggles — queried strictly while open (`0 MB` closed).
+- **FR-3.3: Opt-In Liquid Music Wave on Dock (`dock_audio_wave = false` default):**
+  - Uses Core Audio **WASAPI Loopback** (`AUDCLNT_STREAMFLAGS_LOOPBACK`) to drive a subtle, translucent white/glass liquid-surface specular wave along the bottom rim of the Main Dock Pill (strictly Anti-AI-Slop — **NO neon RGB equalizer bars**).
+  - Capped at `30 FPS` while music plays (`~+1–2 MB` RAM, `~1–2%` CPU, `~2–5%` iGPU) and **auto-sleeps to `0 FPS / 0.0% CPU`** immediately when audio is silent (`1.5s`), paused, or when Windows **Battery Saver** is active.
+- **FR-3.4: Opt-In Clear Glass Clipboard History (`Alt+V`):**
+  - Uses event-driven `AddClipboardFormatListener` (`0.0%` idle CPU, capped ring buffer `< 2 MB`) to open a Clear Liquid-Glass history popover above the dock replacing the opaque Windows 11 `Win+V` flyout.
+- **FR-3.5: Glass Notification Center (Optional Sparse MSIX Identity):**
+  - Optional local Sparse MSIX Package registration enabling native `UserNotificationListener` inside the Clear Liquid-Glass Calendar/Notification flyout without Windhawk.
+- **FR-3.6: AirPods Pro / Max BLE Battery Card & Optional Optical Edge Refraction:**
+  - Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity (`0x004C`, type `0x07`) into a Clear Liquid-Glass battery card above the dock; plus optional `glass_style = "liquid"` subtle D2D/D3D11 edge refraction highlight (`0%` idle GPU).
 
 ---
 
@@ -147,7 +178,8 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
 ### Non-Goals
 - Top-center Dynamic Notch, File Shelf, or Top Menu Bar (explicitly owned by `nusa.exe` / kept uncluttered).
 - Windhawk or Explorer/StartMenuExperienceHost DLL injection.
-- Windows notification interception (`UserNotificationListener` requiring MSIX/Sparse Package identity).
+- **Anti-Goals:** Do not intercept OEM EC/ACPI hardware keys or install global keyboard hooks (`WH_KEYBOARD_LL` / global keyboard `RIDEV_INPUTSINK`) for Caps Lock OSD.
+- Windows notification interception (`UserNotificationListener`) is deferred to optional Phase 3 Sparse MSIX packaging (never via Windhawk/DLL injection).
 - Cross-platform Linux/macOS support.
 
 ### Anti-Goals (Immediate Review Rejection Triggers)
@@ -164,7 +196,7 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
 
 1. `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release` (`< 3.5 MB`) all exit `0` with zero warnings.
 2. With `hide_windows_taskbar = true` and `bottom_margin_dip = 6.0`, the default Windows Taskbar is cleanly hidden (watchdog verified via `taskkill /T /F`), and the dock + Mini Control Island sit grounded near the bottom edge with zero wobble during icon hover magnification.
-3. Control Center opens centered above the dock (`y >= 240 DIP`) as modular Liquid Glass pills; Volume, Brightness, Wi-Fi/BT toggles, Screenshot, Settings, and Battery readout all work live, and closing drops GPU resources completely.
-4. App Launcher opens via far-left Launcher icon OR `Alt+Space`, shows Pinned/All Apps grid when empty, fuzzy-searches apps + evaluates inline math when typing, launches apps cleanly, and drops GPU resources on close.
-5. Built-in Settings GUI opens live from Control Center or Tray, edits transparency/blur/tint/text-mode/bottom-margin/taskbar-hide live at 60fps, persists atomically to `config.toml`, and returns RAM to baseline (`< 30 MB` idle Working Set, `0.0%` idle CPU, `0` WebView2 processes) after closing.
+3. Control Center, Glass Calendar, Glass Power Menu (with 2-click safety confirm on `Restart`/`Shut down`), and Glass Display Projection (`Project` / `Alt+P`) open centered `10 DIP` above the dock (`y >= 240 DIP`), work live, and drop GPU resources completely on close.
+4. App Launcher opens via far-left Launcher icon OR `Alt+Space`, shows Pinned/All Apps grid (with unplated UWP icons) when empty, fuzzy-searches apps + evaluates inline math when typing, launches apps cleanly, and drops GPU resources on close.
+5. Built-in Settings GUI opens live from Control Center or Tray, edits presets/transparency/blur/tint/text-mode/scale/bottom-margin/taskbar-hide/hotkeys live at 60fps, persists atomically to `config.toml` preserving user comments, and returns RAM to baseline (`< 30 MB` idle Working Set, `0.0%` idle CPU, `0` WebView2 processes) after closing.
 6. Visually verified via cropped screenshots over white, dark, and colorful desktops alongside active `nusa.exe`.

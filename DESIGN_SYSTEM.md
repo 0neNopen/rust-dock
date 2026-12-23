@@ -10,7 +10,7 @@
    - **You can see through it.** Lines of text, code, wallpaper clouds, and shapes behind the glass stay recognizable as soft silhouettes in their own color. White stays white and black stays black: nothing dims, lifts, or grains the view.
    - Four restrained optical layers compose every glass pane:
      1. Live backdrop: `CreateBackdropBrush` -> Gaussian blur (`glass_blur_dip`, default `3.5 DIP`, user-tunable `2.0..=8.0 DIP`) -> saturation (`1.25`). Without a live blur (`EnableTransparency = 0`, RDP, or effect failure), panes fall back to opaque (`0.96`).
-     2. A breath of neutral tint (`#121218` at `10%`, user-tunable `0%..=85%` opacity via `glass_opacity` / Settings Transparency slider; optional custom tint color in Settings GUI).
+     2. A breath of neutral tint (`#121218` at `6%`, user-tunable `0%..=85%` opacity via `glass_opacity` / Settings Transparency slider; optional custom tint color and 1-click presets in Settings GUI).
      3. Pane optics: subtle vertical glass sheen (`GLASS_SHEEN`) and a crisp two-part specular edge (`GLASS_EDGE_DARK` outer 1px + `GLASS_RIM` bright inner 1px hairline).
      4. Soft **neutral black** ambient shadow (`#000000` @ `35%`, blur `18 DIP`, offset `6 DIP`) in its own click-through window (`PaneShadow`). Never a colored glow.
 2. **Modular Floating Pills for Control Center (Simple Island Principle):**
@@ -32,7 +32,7 @@
 **BANNED — Reject any PR/commit that introduces these:**
 - Default neon purple/cyan/magenta gradients on dock backgrounds, borders, or buttons. *(User-chosen tint swatches in Settings GUI are allowed, but the default theme MUST remain neutral Clear Frosted Glass.)*
 - Colored outer drop-shadow glows / "RGB underglow" beneath any pill or card.
-- Rainbow progress bars or decorative glowing orbs.
+- Rainbow progress bars, neon RGB audio equalizer bars, or decorative glowing orbs. *(Phase 3's optional Dock Liquid Music Wave MUST render solely as a restrained, translucent white/glass specular fluid contour hugging the dock rim — never neon bars.)*
 - Unicode emoji (`🔊`, `🔋`, `🔍`, `📁`, `⚙️`, `📶`) anywhere in UI chrome — **100% of chrome icons MUST be crisp Direct2D vector geometry** (`src/ui/icons_vec.rs`, stroke width `1.5 DIP`, round caps/joins).
 - Cluttered permanent text labels under dock icons (labels appear ONLY as a single floating glass tooltip above the hovered icon).
 - Raw OS/browser identifiers like `Brave.UserData.Profile8` or `.exe` in user-facing UI.
@@ -90,10 +90,11 @@
 | `LAUNCHER_ICON_SIZE` | `36.0` (inside `44.0` slot) | Monochrome vector grid icon on far-left; left-click = Glass Launcher, right-click = Glass Power Menu (`Win+X`) |
 | `CONTROL_CENTER_WIDTH` | `348.0` | Compact modular two-column pill grid centered `10 DIP` above Dock pill (`gap = 8 DIP`, `y >= 240 DIP`) |
 | `CALENDAR_WIDTH` | `312.0` | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`) |
-| `GLASS_MENU_WIDTH` | `236.0` | Clear Liquid-Glass Power Menu (`Win+X` style) & App Context Menu |
+| `GLASS_MENU_WIDTH` | `236.0` | Clear Liquid-Glass Power Menu (`Win+X` style, 2-click `Restart`/`Shut down` confirm) & App Context Menu |
+| `PROJECT_POPOVER_WIDTH` | `276.0` | Clear Liquid-Glass Display Projection popover (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`, `More Display settings`) |
 | `CONTROL_PILL_RADIUS` | `18.0` (sliders: full pill `h/2`) | Crisp Liquid Glass capsules matching Simple Island aesthetic |
 | `LAUNCHER_WIDTH × MAX_H` | `580.0 × 440.0` | Centered Liquid Glass search + app grid (`y >= 240 DIP`, clamped cleanly above Dock) |
-| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Clean two-pane Control Panel window (`190 DIP` left sidebar + scrollable controls + live preview) |
+| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Clean two-pane Control Panel window (`190 DIP` left sidebar + scrollable controls + 1-click theme presets + live preview) |
 
 ### Typography
 - **Font Family:** `Segoe UI Variable Text` (`Segoe UI` fallback).
@@ -108,4 +109,4 @@
 Every UI milestone MUST capture cropped desktop screenshots over **white**, **dark**, and **colorful** backgrounds alongside active `nusa.exe`, verifying:
 1. Clear frosted glass with recognizable blurred silhouettes, crisp `1px` specular rims, zero gray mud, zero grain, zero AI-slop.
 2. Grounded bottom spacing (`bottom_margin_dip = 6.0` with taskbar hidden) + zero wobble on Detached Mini Control Island during dock wave hover.
-3. Modular Control Center pills, App Launcher grid/search, and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.
+3. Modular Control Center pills, Glass Calendar, Glass Power Menu (including armed red 2-click state), Glass Display Projection (`Alt+P`), App Launcher grid/search (with unplated UWP icons), and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.

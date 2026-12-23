@@ -8,7 +8,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
 
-**Phase 1 is complete and shipped on `main` (`f82382f`).** Current focus is **Phase 2 (Unified Center-Axis Liquid Glass)**: replacing the Windows Taskbar, Quick Settings, and Start Menu natively along the center vertical axis beneath **Nusa**, plus a pure-native on-demand Visual Settings GUI — **zero Windhawk, zero WebView2**.
+**Phase 1 (`f82382f`) and Phase 2A (`b51c555`, 281/281 tests, `0.90 MiB` binary) are complete and shipped on `main`.** Current focus is **Phase 2B (Tasks 11, 12, 12.5, 13)**: Glass App Launcher / Spotlight + Unplated UWP Icons, On-Demand Pure-Native Visual Settings Control Panel, Glass Display Projection (`Project` / `Alt+P`), and 2-Click Power Menu Confirmation — **zero Windhawk, zero WebView2**.
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
@@ -43,7 +43,7 @@ Read these project specs **before writing any code**:
    - Popovers (`Preview`, `ControlCenter`, `Launcher`) MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
 3. **Never Repeat Known Win32 Bugs (See `ARCHITECTURE.md` Section 2):**
    - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return, never passing null/invalid `HRGN`).
-   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks — use bottom edge-peek region + popover-only `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey` (`Alt+Space`).
+   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks or global keyboard Raw Input — use bottom edge-peek region + popover-only mouse `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey` (`Alt+Space`, `Alt+X`, `Alt+P`).
    - Never block the UI thread on WinRT `IAsyncOperation` or WMI brightness calls — run on a worker thread with bounded timeouts and cancellation on stop.
    - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first.
    - Never hide `Shell_TrayWnd` without spawning the detached `--taskbar-watchdog` trampoline process first.
@@ -80,4 +80,4 @@ Read these project specs **before writing any code**:
 
 ## 5. Recommended Prompt When Handing Phase 2 to Another AI Agent
 
-> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase2-unified-glass` from `main` and execute Phase 2 Tasks [9–10 / 9–13] sequentially using TDD, respecting every Win32 safety rule, zero-idle-overhead lifecycle, Nusa `y >= 240 DIP` coexistence rule, and Anti-AI-Slop Clear Liquid Glass constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
+> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase2b-launcher-settings` from `main` and execute Phase 2B Tasks 11, 12, 12.5, and 13 sequentially using TDD, respecting every Win32 safety rule, zero-idle-overhead lifecycle, Nusa `y >= 240 DIP` coexistence rule, and Anti-AI-Slop Clear Liquid Glass constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
