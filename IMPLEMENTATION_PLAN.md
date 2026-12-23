@@ -1,96 +1,100 @@
 # Implementation Plan — `rust-dock`
 
-> **For AI Agents & Developers:** Execute sequentially task-by-task on a local feature branch (e.g., `feat/phase1-glass-dock`) using strict TDD (RED -> GREEN -> `cargo fmt --check` -> `cargo clippy --all-targets -- -D warnings` -> `cargo build --release`). **Do NOT run `git commit` or `git push`** — leave verified changes in the working tree on the feature branch for the lead reviewer to audit, commit, and push. Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, and `DESIGN_SYSTEM.md` before writing code.
+> **For AI Agents & Developers:** Execute sequentially task-by-task on a local feature branch (e.g., `feat/phase2-unified-glass`) using strict TDD (RED -> GREEN -> `cargo fmt --check` -> `cargo clippy --all-targets -- -D warnings` -> `cargo build --release`). **Do NOT run `git commit` or `git push`** — leave verified changes in the working tree on the feature branch for the lead reviewer to audit, commit, and push. Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, and `DESIGN_SYSTEM.md` before writing code.
 
 **Repository Root:** `D:\rust-dock`  
 **Toolchain:** Rust stable (`x86_64-pc-windows-msvc`), MSVC Build Tools 2022 + Windows 11 SDK (`10.0.26100.0`) — already installed on this machine.
 
 ---
 
-## Phase 1 — MVP: Daily-Driver Glassmorphism Dock (Tasks 1–8)
+## Phase 1 — MVP: Daily-Driver Clear Frosted Glass Dock *(Completed & Shipped on `main` @ `f82382f`)*
 
-### Task 1: Crate Scaffold, `config.rs` & Atomic `dock_store.rs`
-- **Files:** `Cargo.toml`, `src/lib.rs`, `src/main.rs` (stub), `src/config.rs`, `src/dock_store.rs`
-- **Requirements:**
-  - Configure `windows = "0.62"`, `windows-core = "0.62"`, `windows-numerics = "0.3"`, `taffy = "0.7"`, `serde`, `serde_json`, `toml = "0.8"`, `tracing`, `tracing-subscriber`, dev-dep `tempfile`. *(`windows-future` is added only in Phase 2/3, when WinRT async calls are first used.)*
-  - `config.rs`: `%APPDATA%\rust-dock\config.toml` (`scale`, `visibility_mode` (`"dodge_active"` | `"auto_hide"` | `"always_visible"`), `magnification_enabled`, `magnification_scale`, `glass_opacity` (`0.0..=0.85`, default `0.10`), `hide_windows_taskbar` default `false`, `nusa_center_gap_dip` default `340.0`, `debug_log` default `false`). Never overwrite corrupted user `config.toml`; clamp numeric bounds.
-  - `dock_store.rs`: Atomic `%APPDATA%\rust-dock\dock.json` (`.tmp` + `sync_all` + `rename`) storing pinned app entries (`id`, `exe_path`, `aumid`, `display_name`, optional `launch_path` of a shortcut with arguments), deduplicated case-insensitively, supporting `pin`, `unpin`, and `reorder(from, to)`.
-- **TDD Tests:** Missing/corrupted `config.toml` fallback without clobber; clamping; `dock.json` atomic save/load, corrupted JSON fallback, case-insensitive dedup, and `reorder` bounds.
-
-### Task 2: Magnification Math, Spring Physics & Dock State Machine (`src/core/*`)
-- **Files:** `src/core/{mod,geometry,events,animation,dock_state}.rs`
-- **Requirements:**
-  - `geometry.rs`: `RectF` (DIPs) and `RectPx` (physical pixels) with one shared rounding rule (`RectF::to_px`), so that window regions, glass panes and shadows agree at 100%, 125% and 150%.
-  - `Spring1D` critically damped spring with substepping & `is_settled()`.
-  - Pure `compute_magnified_sizes(icon_count, cursor_x_opt, base_size, max_size, gap, radius) -> Vec<f32>` using smooth cosine falloff across `±2` neighbors.
-  - `DockState`: Reconciles `pinned_apps` + `running_windows` (grouped by app key into pinned items with running window lists + unpinned running section separated by divider), manages visibility phase (`Visible`, `AutoHidden`, `FullscreenHidden`, `UserHidden` from the tray), hover tooltip target, live-preview popover open state, drag-reorder state, and `raw_input_should_be_active()` (strictly when popover/menu open) + `needs_animation_tick()`.
-- **TDD Tests:** Spring convergence; cosine magnification symmetry & boundary behavior; pinned+running reconciliation (focused dot vs background running dot, closing unpinned app removes it, closing pinned app keeps it un-dotted); fullscreen & dodge-active transitions; zero idle tick when settled.
-
-### Task 3: Glassmorphism Theme Tokens & `taffy` Dock Layout (`src/ui/{theme,dock_layout}.rs`)
-- **Files:** `src/ui/{mod,theme,dock_layout}.rs`
-- **Requirements:**
-  - Exact color/DIP tokens from `DESIGN_SYSTEM.md` (straight sRGB `ColorRgba`).
-  - `compute_dock_layout(state, viewport_w, viewport_h, scale) -> DockLayoutSnapshot`: computes pill rect (`height = 62 * scale`, centered at bottom with `10 * scale` margin), per-icon rects rising upward cleanly when magnified (bottom-aligned inside the pill so peaks float smoothly above `pill.y`), separator rect, active dot centers, hover tooltip pill rect (clamped inside monitor width), and tight `region_rects_px(dpi_scale, engaged)` / `edge_strip_px(dpi_scale)` for `SetWindowRgn`.
-- **TDD Tests:** Zero icon overlap across 1..25 icons at `scale = 0.85..=1.5`; tooltip clamped inside viewport; magnified icon tops exceed `pill.y` while staying inside canvas `y >= 0`; hit-testing accuracy.
-
-### Task 4: Win32 Overlay Window, `SetWindowRgn`, Raw Input & Crash-Safe Taskbar Watchdog (`src/platform/{window,taskbar,fullscreen}.rs`)
-- **Files:** `src/platform/{mod,window,taskbar,fullscreen}.rs`, `tests/watchdog.rs`
-- **Requirements:**
-  - `window.rs`: `PerMonitorV2`, `WS_POPUP`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`, bottom-center primary monitor positioning (10 DIP above an always-visible taskbar, otherwise above the screen edge), tight `SetWindowRgn` (proper `HRGN` ownership), `WM_CLOSE` interception + `try_state()` safety, expanded-only `RIDEV_INPUTSINK`, edge-peek detection when auto-hidden (`SetWindowRgn` strip that wakes the dock without `WH_MOUSE_LL`: 2px at the screen edge, the 10 DIP gap below the dock above an always-visible taskbar, where a moving pointer would jump over 2px).
-  - `fullscreen.rs`: Implements **Rule 2 from `ARCHITECTURE.md`** — compares `DWMWA_EXTENDED_FRAME_BOUNDS` against BOTH `rcMonitor` and `rcWork` FIRST so Brave/Chrome/Electron `F11` & YouTube fullscreen always hide the dock, plus `dodge_active` overlap detection against bottom dock rect!
-  - `taskbar.rs`: Implements **Rule 3 from `ARCHITECTURE.md`** — `TaskbarGuard` hiding `Shell_TrayWnd` ONLY after `Watchdog::start` confirms a running watchdog. A trampoline (`--taskbar-watchdog-spawn <dock_pid>`) starts the detached copy `rust-dock-watchdog.exe --taskbar-watchdog <dock_pid>` and exits, so that `taskkill /T` misses it. The watchdog holds `OpenProcess(SYNCHRONIZE)`, signals `Ready`, waits for the `Stop` event or the end of the dock (`WaitForMultipleObjects`) and restores `SW_SHOW`. `TaskbarGuard::drop` waits up to 500 ms for it. `run_watchdog(command)` is the entrypoint of both modes.
-- **TDD Tests:** Bottom-edge monitor centering across DPI; Chromium/Brave `F11` fullscreen detection with `IsZoomed && WS_CAPTION` when `DwmRect` covers `rcMonitor > rcWork`; maximized window with visible taskbar NOT treated as fullscreen; taskbar-autohide maximized (`-8px` overhang) vs flush fullscreen (`0px`) discrimination; dodge-active bottom overlap math; the real trampoline and watchdog against a stand-in process (`tests/watchdog.rs`, never touches the real taskbar).
-
-### Task 5: Live Window Tracker (`SetWinEventHook`) & Lazy High-Res App Icon Extractor (`src/platform/{win_tracker,icons}.rs`)
-- **Files:** `src/platform/{win_tracker,icons}.rs`
-- **Requirements:**
-  - `win_tracker.rs`: `EnumWindows` + `SetWinEventHook` (`WINEVENT_OUTOFCONTEXT`) filtering by `IsWindowVisible`, `GW_OWNER == 0`, `!WS_EX_TOOLWINDOW` (unless `WS_EX_APPWINDOW`), **`DWMWA_CLOAKED == 0`**, excluding `nusa.exe`, `rust-dock.exe`, and desktop shell windows. Groups windows by normalized exe path / AUMID. Provides `activate_or_toggle_window(hwnd)`, `launch_app(exe_path_or_aumid)`, and `close_window(hwnd)`.
-  - `icons.rs`: Background STA COM worker with `Arc<AtomicBool>` stop flag, extracting `64×64` premultiplied top-down BGRA via `IShellItemImageFactory` (and `SHGetFileInfoW` / UWP fallback) with `noalias`-safe DIB handling (`ptr::write_bytes` -> `DrawIconEx` -> `GdiFlush` -> scoped slice read).
-- **TDD Tests:** Window eligibility filter (cloaked, toolwindow, owned, `nusa.exe`, normal Chrome/Explorer); app grouping & focus ordering; BGRA premultiplication & legacy opaque fallback; prompt stop flag on worker loop.
-
-### Task 6: Native Glassmorphism Compositor & Direct2D/DirectWrite Renderer (`src/ui/{compositor,glass_effect,shadow}.rs`)
-- **Files:** `src/ui/{compositor,glass_effect,shadow}.rs`
-- **Requirements:**
-  - `Windows.UI.Composition` `Compositor` (`CreateDesktopWindowTarget`) with one backdrop visual per pane, clipped to an animated `CompositionRoundedRectangleGeometry` matching the exact glass dock pill.
-  - `glass_effect.rs`: **Clear Frosted Glass** — `CreateBackdropBrush` -> Gaussian blur (`3.5 DIP`, scaled by the DPI) -> saturation (`1.25`), described through `IGraphicsEffectD2D1Interop` and run by `dwm.exe`. No dimming, no grain. (`CreateHostBackdropBrush` is blurred by DWM beyond recognition already; see `ARCHITECTURE.md` Section 1.) Opaque fallback (`0.96`) without a live blur.
-  - `shadow.rs`: neutral `DropShadow` in its own click-through window with a rounded hole, clipped at the top of a visible taskbar.
-  - Foreground Direct3D11 + DXGI `SwapChainForComposition` (`B8G8R8A8_UNORM`, `PREMULTIPLIED`, `FLIP_SEQUENTIAL`) + Direct2D/DirectWrite (`D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`, `Segoe UI Variable`, ellipsis trimmer) rendering:
-    - Specular top-rim highlight & 1px glass hairline stroke.
-    - A thin dark shadow around text, the `×` and dots, which keeps them readable on white without darker glass.
-    - Magnified app icon bitmaps (byte-budgeted `<= 8 MiB` LRU cache).
-    - Separator hairline, active/running dots, floating glass hover tooltip, and drag-reorder drop indicator.
-  - Device-lost recovery (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`, `D2DERR_RECREATE_TARGET`).
-- **TDD Tests:** BitmapCache count + byte budget + removal; effect graph and blur per DPI; `glass_opacity = 0.0` is valid, and no blur always means opaque; closed dark outline of light marks at 96/120/144 DPI; shadow reach and clipping; live D3D11/Composition/D2D smoke render across idle, magnified hover, and resize (serialized via test `Mutex`).
-
-### Task 7: Live Window Preview Popover (`DwmRegisterThumbnail`), Drop-to-Pin & System Tray (`src/ui/preview_popover.rs`, `src/platform/{drag_drop,tray}.rs`)
-- **Files:** `src/ui/preview_popover.rs`, `src/platform/{drag_drop,tray}.rs`
-- **Requirements:**
-  - `preview_popover.rs`: Borderless glass popover window anchored cleanly above a hovered/clicked running app icon, registering live `DwmRegisterThumbnail` for each window in that app group (aspect-ratio preserving destination rects, hover highlight, window title ellipsis, crisp vector `×` close button, automatic `DwmUnregisterThumbnail` on close/hide). It never grows into Nusa's zone (`y < 240 DIP`), however many windows an app has, and stays above the dock in the z-order.
-  - `drag_drop.rs`: `IDropTarget` accepting `.exe`/`.lnk` drops from Explorer onto the dock to pin them (`DROPEFFECT_COPY`/`LINK` respecting incoming mask).
-  - `tray.rs`: `Shell_NotifyIconW` tray menu (`Show/Hide Dock`, `Visibility Mode`, `Hide Windows Taskbar`, `Start with Windows`, `Open Config`, `Reload Config`, `Exit`) with `SetForegroundWindow` + `TrackPopupMenu` + `WM_NULL` dismiss fix and `HKCU\...\Run\RustDock` autostart.
-- **TDD Tests:** Thumbnail aspect-fit rect math; dozens of windows stay below `y = 240 DIP`; z-order after the dock is raised; `.exe`/`.lnk` drop validation; tray menu ID mapping & autostart path quoting (never mutating real Registry in tests).
-
-### Task 8: End-to-End Wiring (`src/main.rs`), Release Profile & Live Coexistence Verification
-- **Files:** `src/main.rs`, `Cargo.toml` (`[profile.release]`)
-- **Requirements:**
-  - Handle the `--taskbar-watchdog-spawn <pid>` and `--taskbar-watchdog <pid>` CLI branches BEFORE GUI init.
-  - Wire full LIFO startup & teardown order (`_instance_guard` -> `_ole_guard` -> `taskbar_guard` -> `window` -> `popover` -> `renderer` -> `shadow` -> `surface` -> `tray` -> `_drop_target` -> `hooks` -> `icon_worker`; dropped in reverse, see `ARCHITECTURE.md` Rule 5).
-  - Throttled 30s idle `SetProcessWorkingSetSize(-1, -1)` trim on settled idle.
-  - Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo build --release`.
-  - **Live Verification alongside `nusa.exe`:** Measure idle RAM (`< 30 MB`), idle CPU (`0%`), 0 WebView2 children, inspect cropped desktop screenshots (resting dock, magnified hover + tooltip, live preview popover, Nusa top-center + `rust-dock` bottom coexistence), test Brave `F11` fullscreen hide/restore, and test taskbar watchdog recovery on forced kill!
+- Tasks 1–8 shipped: `config.rs`, `dock_store.rs`, `core/*` springs/wave/state machine, `taffy` `dock_layout.rs`, `glass_effect.rs` (`CreateBackdropBrush` -> `Blur(3.5)` -> `Saturation(1.25)`), `shadow.rs`, `compositor.rs`, `preview_popover.rs` (`DwmRegisterThumbnail`, `y >= 240 DIP` Nusa zone), `win_tracker.rs` (`DWMWA_CLOAKED`), `icons.rs`, `fullscreen.rs` (Brave `F11` safe), `taskbar.rs` (detached trampoline watchdog), `drag_drop.rs`, `tray.rs`, and `main.rs` (`0.72 MiB` release binary, `142/142` tests passing).
 
 ---
 
-## Phase 2 — Yadokari Companion Modules (Tasks 9–12)
+## Phase 2 — Unified Center-Axis Liquid Glass Shell Replacement (Tasks 9–13)
 
-- **Task 9 — Split Top Glass Menu Bar (Nusa-Safe Wings):** Left Wing (active foreground app + window controls) + Right Wing (Wi-Fi, Bluetooth, Volume, Control Center toggle, Battery, Clock) respecting `nusa_center_gap_dip` (default `340 DIP`).
-- **Task 10 — Glass Control Center Flyout:** Core Audio `IAudioEndpointVolume` slider, WMI/DDC brightness slider, WinRT `Radio` Wi-Fi/Bluetooth toggles, Focus toggle, and compact SMTC Now Playing card (with FNV-1a thumbnail change detection so Chromium/Brave artwork refreshes to real album art, never showing browser profile names!).
-- **Task 11 — Glass Spotlight Launcher (`Alt+Space`):** Async Start Menu `.lnk` + UWP indexer, fast fuzzy matcher, inline calculator, web search fallback, keyboard navigation (`Up`/`Down`/`Enter`/`Esc`), zero `WH_KEYBOARD_LL`.
-- **Task 12 — Phase 2 Integration, Config Hot-Toggle & Memory Audit:** Verify combined footprint of all enabled Phase 2 modules stays `< 35 MB` idle and coexists cleanly with `nusa.exe`.
+*Replaces Windows Taskbar, Quick Settings, and Start Menu along the center vertical axis beneath Nusa — 100% pure Rust, zero Windhawk, zero WebView2, `< 30 MB` idle Working Set.*
+
+### Task 9: Grounded Dock Layout, Adaptive Glass Config & Vector Icon Primitives
+- **Files:** `src/config.rs`, `src/ui/{theme,icons_vec,glass_effect,compositor,dock_layout}.rs`, `src/core/events.rs`, `src/main.rs`
+- **Requirements:**
+  - Extend `Config` (backward-compatible with existing `config.toml`, non-destructive fallback):
+    - `bottom_margin_dip: f32` (`0.0..=24.0`, default **`6.0`** so dock sits low and grounded when Windows taskbar is hidden).
+    - `glass_blur_dip: f32` (`2.0..=8.0`, default `3.5`).
+    - `glass_tint_rgb: u32` (default `0x121218`, parsed from `#RRGGBB` string in TOML).
+    - `text_color_mode: TextColorMode` (`"auto"` | `"dark"` | `"light"`, default `"auto"`).
+    - `control_pill_style: ControlPillStyle` (`"detached"` | `"attached"`, default `"detached"`).
+    - Module toggles: `enable_control_center` (`true`), `enable_launcher` (`true`), `control_center_media` (`false` by default to avoid duplicating Nusa), `launcher_hotkey` (`"Alt+Space"`).
+  - Update `glass_effect.rs` & `compositor.rs` so `glass_blur_dip`, `glass_tint_rgb`, and `text_color_mode` update live without recreating windows.
+  - Create `src/ui/icons_vec.rs`: crisp Direct2D vector geometry icons (`1.5 DIP` stroke, round caps/joins — zero Unicode emoji) for: Launcher grid, Wi-Fi (on/off/bars), Bluetooth (on/off), Volume (mute/low/mid/high), Brightness sun, Battery + charging bolt, Sliders/Control Center, Screenshot crop, Gear/Settings, Moon/Focus, Lock, Sleep, Chevron `>`, Search magnifier, Tray overflow.
+  - Update `dock_layout.rs`:
+    - Optional far-left **Launcher slot** inside Main Dock Pill (separated by engraved divider; excluded from magnification wave displacement).
+    - Optional **Mini Control Island** (`detached` `10 DIP` right of Main Dock Pill with its own `GlassPane` & click-through gap, OR `attached` inside Main Dock Pill after a divider). Total centered width of `[Main Dock Pill (+ gap + Control Island)]` stays symmetric along the screen center axis.
+    - Respect `bottom_margin_dip` in `canvas_height`, `layout_row`, `edge_strip_px`, and `PaneShadow`.
+- **TDD Tests:** Config parsing/clamping/round-trip for all new keys (including `#RRGGBB` validation & legacy Phase 1 `config.toml` compatibility); `TextColorMode::Auto` contrast selection; detached vs attached Control Island geometry, click-through gap exclusion in `region_rects_px`, zero overlap across `1..=25` icons, and `bottom_margin_dip = 0.0..=24.0` layout/shadow bounds.
+
+### Task 10 (Phase 2A): Native System Controls Worker & Modular Liquid-Glass Control Center Popover
+- **Files:** `Cargo.toml` (add `windows-future = "0.3"` + Audio/WMI/Radios/Power features), `src/core/control_state.rs`, `src/platform/{system_controls,media}.rs`, `src/ui/control_center.rs`, `src/main.rs`
+- **Requirements:**
+  - `platform/system_controls.rs` (background worker thread — never blocks UI loop; bounded `Condvar::wait_timeout` + cancel on WinRT async calls):
+    - **Volume & Mute:** Core Audio `IAudioEndpointVolume` + `IAudioEndpointVolumeCallback` (zero polling, handles default audio device swap gracefully).
+    - **Display Brightness:** WMI `WmiMonitorBrightness` / `WmiMonitorBrightnessMethods` (debounced ~30ms during drag; cleanly reports `supported: false` on unsupported external monitors).
+    - **Wi-Fi & Bluetooth:** WinRT `Windows.Devices.Radios.Radio` for reading state and toggling on/off + reading active Wi-Fi SSID (graceful fallback if unavailable) + shell launch helpers for `ms-availablenetworks:` and `ms-settings:bluetooth`.
+    - **Battery & Power:** `GetSystemPowerStatus` (percent, AC/charging flag), `LockWorkStation`, `SetSuspendState` (sleep), `ms-screenclip:` (Screenshot), `Win+B` / tray overflow helper.
+  - `platform/media.rs` (only active when `control_center_media = true` AND Control Center is open!): WinRT SMTC playback info + play/pause/prev/next + FNV-1a album-art hash change detection, stripping raw browser profile IDs.
+  - `ui/control_center.rs`:
+    - Lazy-allocated `OverlayWindow` + multi-pane `GlassSurface` + `PaneShadow` (**dropped completely on `hide()` -> 0 MB idle GPU**).
+    - Anchored centered above the dock/Mini Control Island (`y >= 240 DIP` Nusa safe zone!).
+    - Modular floating Liquid Glass pills (`radius = 18 DIP`, `8 DIP` gaps, crisp `1px` specular rims):
+      - Top mini pills: `Screenshot`, `Settings`, `Tray`.
+      - Connectivity & toggles grid: `Wi-Fi` (toggle + `>`), `Bluetooth` (toggle + `>`), `Focus/Night`, `Lock`, `Sleep`.
+      - Optional Media mini-card (only when `control_center_media = true`).
+      - Full-width glass sliders: `Brightness` (when supported) & `Volume` (click icon = mute, drag = smooth live update).
+      - Compact footer: Battery % + charging indicator (`tnum`) + `Customize` pill (opens Settings → Control Center).
+    - Dismisses on outside click (`RIDEV_INPUTSINK`) or `Escape`.
+- **TDD Tests:** `ControlState` pure state & slider drag clamping math; modular card grid hit-testing & strict `y >= 240 DIP` clamping across 96/120/144 DPI; SMTC browser-suffix sanitization; lazy GPU surface drop on `hide()`; worker prompt shutdown without hang.
+
+### Task 11 (Phase 2B): Glass App Launcher / Spotlight (Start Menu Replacement)
+- **Files:** `src/core/launcher_state.rs`, `src/platform/launcher_index.rs`, `src/ui/launcher_popover.rs`, `src/platform/window.rs` (`RegisterHotKey`), `src/main.rs`
+- **Requirements:**
+  - `platform/launcher_index.rs`: Asynchronous low-priority (`THREAD_PRIORITY_BELOW_NORMAL`) indexer scanning user & machine Start Menu `.lnk` entries + UWP/MSIX apps (`shell:AppsFolder`), deduplicating by app key, reusing `IconWorker` + `BitmapCache` for icons.
+  - `core/launcher_state.rs`:
+    - Pure-Rust fuzzy scorer (prefix > word-boundary > subsequence match, case-insensitive) returning ranked app matches.
+    - Pure-Rust safe inline arithmetic evaluator (`+`, `-`, `*`, `/`, `%`, parentheses, decimals — no `eval`, zero panics on division-by-zero/overflow) so typing `18406 * 15` displays the instant result with click/Enter-to-copy.
+    - Dual-mode state: empty query → **Pinned & All Apps scrollable icon grid**; non-empty query → ranked search rows + inline calculator result + optional fallback web search.
+  - `ui/launcher_popover.rs`:
+    - Triggered by clicking the far-left **Launcher Icon** on the Dock OR global hotkey **`Alt+Space`** (`RegisterHotKey`, zero `WH_KEYBOARD_LL`).
+    - Centered Clear Liquid Glass panel (`580 × <= 440 DIP`, strictly `y >= 240 DIP` Nusa safe zone) that accepts keyboard focus (`WM_CHAR`, `WM_KEYDOWN` for `Up`/`Down`/`Left`/`Right`/`Enter`/`Escape`/`Backspace`, mouse wheel scroll on grid) and dismisses cleanly on `WM_ACTIVATE(WA_INACTIVE)`, `Escape`, or app launch — dropping its `GlassSurface` & `PaneShadow` on close!
+- **TDD Tests:** Fuzzy ranking accuracy & edge cases; inline math parser/evaluator (operator precedence, parens, div-by-zero, overflow, non-math strings); grid/list keyboard navigation & scroll bounds; `y >= 240 DIP` clamping across DPIs; `RegisterHotKey` parsing & cleanup.
+
+### Task 12 (Phase 2C): Built-in On-Demand Visual Settings GUI (Pure Native, 0 MB Closed)
+- **Files:** `src/ui/settings_window.rs`, `src/config.rs` (multi-key atomic persist), `src/main.rs`
+- **Requirements:**
+  - Pure-native Win32 + Direct2D/DirectWrite window (`720 × 520 DIP`, DPI-aware, dark/light chrome, **zero WebView2**).
+  - **Strict On-Demand Lifecycle:** Instantiated ONLY when opened (`Control Center → Settings/Customize` or `Tray → Settings...`) and **completely destroyed (`DestroyWindow` + drop struct = `None`)** on close, triggering `schedule_trim()` so RAM returns to `< 30 MB` baseline immediately.
+  - **Sidebar Navigation:** `General`, `Dock`, `Control Center`, `Launcher`.
+  - **Interactive Native Controls (all drawn cleanly with Direct2D vector UI, zero emoji):**
+    - `General`: `Start with Windows` toggle, `Hide Windows Taskbar` toggle (with live status + brief safety note), `Debug Log` toggle, `Open Config Folder` button.
+    - `Dock`: `Visibility Mode` segmented control (`Dodge | Auto-Hide | Always`), `Bottom Margin` slider (`0–24 DIP`), `Dock Size Scale` slider (`85%–150%`), `Icon Magnification` toggle + intensity slider, `Control Island Style` (`Detached | Attached`), **Glass Transparency slider (`0%–100%` clarity)**, **Blur Intensity slider (`2.0–8.0 DIP`)**, **Glass Tint Swatches** (`Clear/Neutral`, `Obsidian`, `Frost`, `Midnight`, `Slate`, + custom hex field), **Text & Icon Color** (`Auto | Dark | Light`), and a **Live Mini Preview** bar.
+    - `Control Center`: Enable Mini Control Island toggle, Show Battery % on Island toggle, Show Media Card toggle (note: off by default for Nusa).
+    - `Launcher`: Enable Launcher Icon on Dock toggle, Enable `Alt+Space` Hotkey toggle.
+  - Every control applies **live 60fps** to the running Dock/Control Center immediately, and persists via debounced (300ms) atomic `config.toml` update preserving user comments.
+- **TDD Tests:** Control hit-testing & value-to-slider mapping across DPI; live config diff/debounce persistence preserving comments; open/close lifecycle leaves `settings_window.is_none()` and leaks zero handles.
+
+### Task 13: Phase 2 End-to-End Integration, Memory Audit & Visual Verification
+- **Files:** `src/main.rs`, docs sync (`README.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, `PRD.md`, `IMPLEMENTATION_PLAN.md`)
+- **Requirements:**
+  - Run all 4 Cargo gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release` (`< 3.5 MB`).
+  - **Live Verification alongside `nusa.exe` (Windows 11 26H2, 1920×1200):**
+    - Measure idle RAM (`WorkingSet64 < 30 MB`), RAM with Settings GUI open (`+4..8 MB`), RAM 5s after closing Settings/Control Center/Launcher (back to `< 30 MB`), 5s idle CPU (`0.0%`), `0` WebView2 processes.
+    - Test `hide_windows_taskbar = true` + `bottom_margin_dip = 6.0` + `taskkill /T /F` watchdog recovery.
+    - Capture & visually inspect cropped screenshots of: (1) Grounded Dock + Detached Mini Control Island at `6 DIP` with taskbar hidden, (2) Modular Liquid-Glass Control Center over white/dark/colorful desktops, (3) Glass App Launcher empty grid & active fuzzy search + math, (4) Built-in Settings GUI live customization, (5) Full coexistence with active `nusa.exe`.
 
 ---
 
-## Phase 3 — Hardware & Optical Polish (Tasks 13–14)
+## Phase 3 — Hardware & Optical Polish (Tasks 14–15)
 
-- **Task 13 — AirPods Pro/Max BLE Battery Card:** Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity `0x004C` type `0x07` telemetry into a frosted glass popup card with Left/Right/Case battery rings.
-- **Task 14 — Optional Liquid Glass Specular/Refraction Shader Mode:** Optional D3D11/Direct2D optical rim enhancement gated behind `glass_style = "liquid"`, verified for 0% idle GPU cost.
+- **Task 14 — AirPods Pro/Max BLE Battery Card:** Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity `0x004C` type `0x07` telemetry into a frosted glass popup card above the dock with Left/Right/Case battery rings.
+- **Task 15 — Optional Liquid Glass Edge Refraction Shader:** Optional D3D11/Direct2D optical edge refraction highlight gated behind `glass_style = "liquid"`, verified for `0%` idle GPU cost.

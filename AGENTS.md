@@ -6,13 +6,15 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 ## 1. Mission & Context
 
-You are building **`rust-dock`**, a pure-native **Windows 11 Glassmorphism Dockbar & macOS-inspired Shell Companion** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` backdrop effects + Direct2D/DirectWrite + `taffy`).
+You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
+
+**Phase 1 is complete and shipped on `main` (`f82382f`).** Current focus is **Phase 2 (Unified Center-Axis Liquid Glass)**: replacing the Windows Taskbar, Quick Settings, and Start Menu natively along the center vertical axis beneath **Nusa**, plus a pure-native on-demand Visual Settings GUI — **zero Windhawk, zero WebView2**.
 
 Read these project specs **before writing any code**:
-1. `PRD.md` — Product scope, Nusa coexistence contract, Phase 1–3 requirements, acceptance criteria.
-2. `ARCHITECTURE.md` — Native glassmorphism composition stack & **mandatory Win32 safety rules**.
-3. `DESIGN_SYSTEM.md` — Exact Anti-AI-Slop glassmorphism tokens, proportions, and banned patterns.
-4. `IMPLEMENTATION_PLAN.md` — Ordered TDD tasks (Phase 1 Tasks 1–8 first; do not jump to Phase 2 until Phase 1 passes live verification).
+1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
+2. `ARCHITECTURE.md` — Native Clear Liquid Glass composition stack, multi-pane/lazy GPU architecture, & **mandatory Win32 safety rules**.
+3. `DESIGN_SYSTEM.md` — Exact Anti-AI-Slop Clear Liquid Glass tokens, modular Control Center pills, adaptive text contrast, and banned patterns.
+4. `IMPLEMENTATION_PLAN.md` — Ordered TDD tasks (Phase 2: Tasks 9–13).
 
 ---
 
@@ -31,26 +33,29 @@ Read these project specs **before writing any code**:
 
 ## 3. Non-Negotiable Engineering Guardrails
 
-1. **Coexist with Nusa (`nusa.exe`):**
-   - NEVER build a top-center notch or File Shelf.
-   - Top-center (`center ± 290 DIP`) belongs to `nusa.exe`. Phase 2's Menu Bar MUST use split Left/Right wings.
+1. **Coexist with Nusa (`nusa.exe`) — No Top Notch, No Top Menu Bar:**
+   - NEVER build a top-center notch, File Shelf, or Top Menu Bar.
+   - Top-center (`y = 0..240 DIP`) belongs exclusively to `nusa.exe`. Every popover (Previews, Control Center, App Launcher) MUST clamp strictly to `y >= 240 DIP`.
    - Exclude `nusa.exe` from dock running-window lists and fullscreen detection.
-2. **Zero WebView2 / Chromium / Electron:**
-   - Pure native Rust + Windows SDK only. Idle Working Set MUST stay `< 30 MB` (use throttled `SetProcessWorkingSetSize(-1, -1)` after idle settle to release cold Intel `igc64.dll` pages), idle CPU `0.0%`, zero child browser processes.
+2. **Zero WebView2 / Chromium / Electron / Windhawk:**
+   - Pure native Rust + Windows SDK only — **including the Phase 2C Visual Settings GUI**.
+   - Idle Working Set MUST stay `< 30 MB` (use throttled `SetProcessWorkingSetSize(-1, -1)` after idle settle and after closing popovers/Settings), idle CPU `0.0%`, zero child browser processes.
+   - Popovers (`Preview`, `ControlCenter`, `Launcher`) MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
 3. **Never Repeat Known Win32 Bugs (See `ARCHITECTURE.md` Section 2):**
-   - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return).
-   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks — use bottom edge-peek region (2px at the screen edge) + popover-only `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey`.
-   - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first!
-   - Never hide `Shell_TrayWnd` without spawning the `--taskbar-watchdog <parent_pid>` process first.
+   - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return, never passing null/invalid `HRGN`).
+   - Never install permanent `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks — use bottom edge-peek region + popover-only `RIDEV_INPUTSINK` Raw Input + `RegisterHotKey` (`Alt+Space`).
+   - Never block the UI thread on WinRT `IAsyncOperation` or WMI brightness calls — run on a worker thread with bounded timeouts and cancellation on stop.
+   - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first.
+   - Never hide `Shell_TrayWnd` without spawning the detached `--taskbar-watchdog` trampoline process first.
    - Never hold `&mut [u8]` slices across Win32 `DrawIconEx` GDI calls (`noalias` UB).
    - Always use `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE` on transparent composition surfaces.
-   - Always intercept `WM_CLOSE` (return `LRESULT(0)`, emit `Exit`) and guard `GWLP_USERDATA` with `try_state()` + `IsWindow` so `Drop` is the sole owner of `DestroyWindow`.
-   - Always enforce LIFO drop order (workers drop BEFORE `DropTarget`, `TrayIcon`, `Renderer`, `OverlayWindow`, `OleUninitialize`).
+   - Always intercept `WM_CLOSE` on overlay windows (return `LRESULT(0)`, emit `Exit`) and guard `GWLP_USERDATA` with `try_state()` + `IsWindow` so `Drop` is the sole owner of `DestroyWindow`.
+   - Always enforce LIFO drop order (workers drop BEFORE COM/UI objects, `Renderer`, `OverlayWindow`, `TaskbarGuard`, `OleUninitialize`).
    - Always filter `DWMWA_CLOAKED == 0` when enumerating running Windows 11 apps.
-   - Always use `cargo test` with a test-only `Mutex<()>` around concurrent live D3D11/Composition tests so parallel `cargo test` never flakes.
+   - Always serialize live D3D11/Composition tests via `live_test_lock()` so parallel `cargo test` never flakes.
 4. **Strict Anti-AI-Slop Visual Craft:**
-   - Follow `DESIGN_SYSTEM.md` verbatim. Zero neon gradients, zero glowing outer halos, zero rainbow bars, zero Unicode emoji in UI chrome.
-   - Capture and visually inspect cropped desktop screenshots before claiming any UI milestone done.
+   - Follow `DESIGN_SYSTEM.md` verbatim. Default theme MUST remain neutral Clear Liquid Glass (no default neon gradients, no colored outer drop shadows, no Unicode emoji in UI chrome — use `src/ui/icons_vec.rs`).
+   - Capture and visually inspect cropped desktop screenshots (white, dark, colorful backgrounds + Nusa) before claiming any UI milestone done.
 
 ---
 
@@ -59,9 +64,9 @@ Read these project specs **before writing any code**:
 - **STRICT GIT & HANDOFF POLICY (External Agents):**
   - **DO NOT run `git commit`, `git push`, `git merge`, `git rebase`, or any `gh` CLI commands.**
   - **DO NOT modify branch `main` or remote settings.**
-  - If currently on `main`, create and switch to a local feature branch first (e.g., `git checkout -b feat/phase1-glass-dock`), then leave all completed and verified changes **uncommitted in the working tree** on that feature branch.
+  - If currently on `main`, create and switch to a local feature branch first (e.g., `git checkout -b feat/phase2-unified-glass`), then leave all completed and verified changes **uncommitted in the working tree** on that feature branch.
   - The lead reviewer agent will independently audit the diff, verify tests/screenshots, create commits, and push to GitHub.
-- Follow TDD: write failing unit tests for pure logic (`config`, `dock_store`, `animation`, `dock_state`, `dock_layout`, `fullscreen`, `win_tracker` filters) before implementing.
+- Follow TDD: write failing unit tests for pure logic before implementing.
 - Before handing off, ALL four checks MUST pass with exit code `0`:
   ```powershell
   cargo fmt --check
@@ -69,10 +74,10 @@ Read these project specs **before writing any code**:
   cargo clippy --all-targets -- -D warnings
   cargo build --release
   ```
-- Include in your handoff summary: branch name, `git status --short` file list, completed task numbers, verbatim `cargo test`/`clippy`/`build --release` results (with binary size), live runtime measurements (`WorkingSet64`, `Working Set - Private`, 5s idle CPU delta, screenshot paths when UI/Task 8 is reached), and any edge cases or open questions for the lead reviewer.
+- Include in your handoff summary: branch name, `git status --short` file list, completed task numbers, verbatim `cargo test`/`clippy`/`build --release` results (with binary size), live runtime measurements (`WorkingSet64`, `Working Set - Private`, 5s idle CPU delta, screenshot paths), and any edge cases or open questions for the lead reviewer.
 
 ---
 
-## 5. Recommended First Prompt When Handing to Another AI Agent
+## 5. Recommended Prompt When Handing Phase 2 to Another AI Agent
 
-> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase1-glass-dock` and execute Phase 1 Tasks 1 through 8 sequentially using TDD, respecting every Win32 safety rule and Anti-AI-Slop visual constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots if Task 8 is reached). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
+> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase2-unified-glass` from `main` and execute Phase 2 Tasks [9–10 / 9–13] sequentially using TDD, respecting every Win32 safety rule, zero-idle-overhead lifecycle, Nusa `y >= 240 DIP` coexistence rule, and Anti-AI-Slop Clear Liquid Glass constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
