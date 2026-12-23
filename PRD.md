@@ -153,8 +153,10 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
 
 Every Phase 3 feature is **opt-in / event-driven** so idle overhead remains `0.0%` CPU and `< 30 MB` Working Set:
 
-- **FR-3.1: Sound Output Switcher & Inline Per-App Volume Mixer (`>` on Volume Slider):**
-  - Clicking `>` on the Control Center Volume slider expands a Clear Liquid-Glass Sound panel (`0 MB` closed) with: (1) 1-click **Audio Output Device Switcher** (*Speakers / Bluetooth / Headphones* via `IMMDeviceEnumerator`) and (2) **Per-App Volume Sliders + Mute** (`IAudioSessionManager2`) with app icons.
+- **FR-3.1: In-Place Control Center Sub-Pages — Native Clear Glass `← Wi-Fi` & `← Sound` (Zero Stacked Clutter, Zero Bottom-Right OS Flyout):**
+  - Instead of stacking two panels in the center OR jumping to Windows 11's dark bottom-right `ms-availablenetworks:` flyout, clicking `Wi-Fi >` or `Volume >` transitions the Control Center **in-place** inside the exact same centered `348 DIP` Liquid Glass footprint with a `←` back header (`ControlView::Main | WiFi | Sound`):
+    - **`← Wi-Fi` (Native `Wlanapi`):** Lists nearby SSIDs with signal bars, lock icon, `#0A84FF` Connected badge, Refresh scan button, 1-click Connect (for saved/open networks) / Disconnect, graceful `ERROR_ACCESS_DENIED` (Windows Location off) guidance, and `More Wi-Fi settings` (`ms-settings:network-wifi`). All WLAN handles exist strictly while the sub-page is open (`0 MB` idle).
+    - **`← Sound` (Core Audio Output Switcher & Per-App Volume Mixer):** Clicking `>` on the Control Center Volume slider switches in-place to: (1) 1-click **Audio Output Device Switcher** (*Speakers / Bluetooth / Headphones* via `IMMDeviceEnumerator` + PolicyConfig) and (2) **Per-App Volume Sliders + Mute** (`IAudioSessionManager2`) with app icons (`0 MB` closed).
 - **FR-3.2: Opt-In Liquid Music Wave on Dock (`dock_audio_wave = false` default) & Unified Attached Dock Polish:**
   - Stabilizes the right utility zone in `Attached` (unified 1-pill with divider) mode during left icon magnification so features scale smoothly in one bar.
   - Uses Core Audio **WASAPI Loopback** (`AUDCLNT_STREAMFLAGS_LOOPBACK`) to drive a subtle, translucent white/glass liquid-surface specular wave along the bottom rim of the Dock Pill (strictly Anti-AI-Slop — **NO neon RGB equalizer bars**), capped at `30 FPS` while music plays and **auto-sleeping to `0 FPS / 0.0% CPU`** when silent (`1.5s`) or on Windows **Battery Saver**.

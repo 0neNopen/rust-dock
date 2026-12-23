@@ -169,10 +169,12 @@ D:\rust-dock\
         ├── drag_drop.rs                # Explorer drop-to-pin (IDropTarget)
         ├── tray.rs                     # Shell_NotifyIconW menu + HKCU\...\Run autostart
         ├── system_controls.rs          # Core Audio, WMI Brightness, WinRT Radio, Power, Keep Awake
+        ├── wifi_scan.rs                # (Phase 3A) Native Wlanapi on-demand Wi-Fi list/connect/disconnect
+        ├── audio_mixer.rs              # (Phase 3A) Core Audio output switcher + IAudioSessionManager2 per-app mixer
         ├── media.rs                    # Optional WinRT SMTC (FNV-1a artwork refresh, clean titles)
-        ├── display_project.rs          # (Phase 2B) Native QueryDisplayConfig / SetDisplayConfig wrapper
-        ├── launcher_index.rs           # (Phase 2B) Async Start Menu .lnk + UWP/MSIX app indexer
-        ├── audio_wave.rs               # (Phase 3 opt-in) WASAPI Loopback + auto-sleep liquid wave DSP
-        ├── clipboard.rs                # (Phase 2B) Text to & from the clipboard; (Phase 3 opt-in) ring buffer
+        ├── display_project.rs          # Native QueryDisplayConfig / SetDisplayConfig wrapper
+        ├── launcher_index.rs           # Async Start Menu .lnk + UWP/MSIX app indexer
+        ├── audio_wave.rs               # (Phase 3A opt-in) WASAPI Loopback + auto-sleep liquid wave DSP
+        ├── clipboard.rs                # Text to & from the clipboard; (Phase 3B opt-in) ring buffer + eyedropper
         └── airpods_ble.rs              # (Phase 3) Passive Apple Continuity 0x004C BLE battery parser
 ```
