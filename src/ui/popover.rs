@@ -117,6 +117,67 @@ impl<T: Copy + PartialEq> Buttons<T> {
     }
 }
 
+/// What is chosen in a list, by index. The arrow keys move what the pointer has
+/// marked, and the other way round.
+#[derive(Debug, Default)]
+pub struct Selection {
+    buttons: Buttons<usize>,
+    /// Where the pointer was seen last, in pixels.
+    pointer: Option<(i32, i32)>,
+}
+
+impl Selection {
+    /// For a list that opens around a pointer in this place.
+    pub fn around(pointer: Option<(i32, i32)>) -> Self {
+        Self {
+            pointer,
+            ..Self::default()
+        }
+    }
+
+    pub fn chosen(&self) -> Option<usize> {
+        self.buttons.hovered()
+    }
+
+    /// What to highlight, and whether it is held down.
+    pub fn active(&self) -> Option<(usize, bool)> {
+        self.buttons.active()
+    }
+
+    /// For the keys.
+    pub fn choose(&mut self, index: Option<usize>) {
+        self.buttons.moved(index);
+    }
+
+    pub fn press(&mut self, on: Option<usize>) {
+        self.buttons.press(on);
+    }
+
+    /// Returns whether something looks different.
+    pub fn moved(&mut self, pointer: (i32, i32), on: Option<usize>) -> bool {
+        // Windows also reports a pointer that rests, as soon as the list opens
+        // below it. That was not a choice, and Enter must not confirm it.
+        if self.pointer.replace(pointer) == Some(pointer) {
+            return false;
+        }
+        self.buttons.moved(on)
+    }
+
+    /// Returns what was clicked.
+    pub fn release(&mut self, on: Option<usize>) -> Option<usize> {
+        self.buttons.release(on)
+    }
+
+    /// The pointer went away. Returns whether something looks different.
+    pub fn left(&mut self) -> bool {
+        self.buttons.left()
+    }
+
+    pub fn cancel(&mut self) {
+        self.buttons.cancel();
+    }
+}
+
 /// The scale of a popover above a dock of the given scale. A small dock is sleek,
 /// but small text is only hard to read.
 pub fn readable_scale(dock: f32) -> f32 {
@@ -149,7 +210,20 @@ pub struct PopoverWindow {
 
 impl PopoverWindow {
     pub fn new(surface: Surface, queue: Rc<EventQueue>) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::around(
+            OverlayWindow::new(surface, queue.clone())?,
+            queue,
+        ))
+    }
+
+    /// One that is typed into. See `take_focus`.
+    pub fn with_focus(surface: Surface, queue: Rc<EventQueue>) -> Result<Self> {
+        let window = OverlayWindow::with_focus(surface, queue.clone())?;
+        Ok(Self::around(window, queue))
+    }
+
+    fn around(window: OverlayWindow, queue: Rc<EventQueue>) -> Self {
+        Self {
             surface: None,
             shadow: None,
             reveal: Spring1D::new(0.0, REVEAL_OMEGA, 0.004),
@@ -157,9 +231,9 @@ impl PopoverWindow {
             screen: RectPx::default(),
             scale: 1.0,
             dpi_scale: 1.0,
-            window: OverlayWindow::new(surface, queue.clone())?,
+            window,
             queue,
-        })
+        }
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -362,6 +436,27 @@ pub(crate) mod tests {
         buttons.moved(Some('a'));
         assert!(buttons.left() && !buttons.left());
         assert_eq!(buttons.active(), None);
+    }
+
+    /// The list may open below the pointer. Enter would then confirm anything.
+    #[test]
+    fn a_pointer_that_rests_chooses_nothing() {
+        let mut list = Selection::around(Some((90, 500)));
+        assert!(!list.moved((90, 500), Some(3)));
+        assert_eq!(list.chosen(), None);
+        assert!(list.moved((91, 500), Some(3)));
+        assert_eq!(list.chosen(), Some(3));
+        // The keys win until the pointer moves again.
+        list.choose(Some(4));
+        assert!(!list.moved((91, 500), Some(3)));
+        assert_eq!(list.chosen(), Some(4));
+        assert!(list.moved((91, 501), Some(3)));
+        assert_eq!(list.active(), Some((3, false)));
+        list.press(Some(3));
+        assert_eq!(list.active(), Some((3, true)));
+        assert_eq!(list.release(Some(3)), Some(3));
+        assert!(list.left() && !list.left());
+        assert_eq!(list.chosen(), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result};
@@ -19,20 +19,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
 };
 
-use rust_dock::config::{self, Choice, Config};
+use rust_dock::config::{self, Config, WebSearch};
 use rust_dock::core::calendar::Date;
 use rust_dock::core::control_state::{Change, ControlState};
 use rust_dock::core::dock_state::{
     DockItem, DockPhase, DockState, DockTarget, Popover, RunningWindow, ICON_REST,
 };
-use rust_dock::core::events::{AppEvent, Key, Surface, TimerId, TrayCommand, UiAction, WindowId};
+use rust_dock::core::events::{
+    AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WindowId,
+};
 use rust_dock::core::geometry::{RectF, RectPx};
+use rust_dock::core::settings_state::Tab;
 use rust_dock::dock_store::{app_key, DockStore, PinnedApp};
+use rust_dock::platform::clipboard;
 use rust_dock::platform::clock;
+use rust_dock::platform::display_project::DisplaySwitch;
 use rust_dock::platform::drag_drop::{resolve_pin, DropRegistration};
 use rust_dock::platform::fullscreen::{foreground_kind, probe_foreground, ForegroundKind};
-use rust_dock::platform::hotkeys::{self, GlobalHotkey, Hotkey, KeyWatch, Watched};
+use rust_dock::platform::hotkeys::{KeyWatch, Shortcuts, Watched};
 use rust_dock::platform::icons::{IconRequest, IconWorker};
+use rust_dock::platform::launcher_index::{AppList, LauncherIndex};
 use rust_dock::platform::media::{Media, MediaCommand, MediaWatch};
 use rust_dock::platform::system_controls::{
     self, KeepAwake, SessionEnd, SystemControls, TrayAnchor,
@@ -55,8 +61,11 @@ use rust_dock::ui::dock_layout::{
     DockLayoutSnapshot,
 };
 use rust_dock::ui::glass_menu::{self, app_menu, power_menu, GlassMenu};
+use rust_dock::ui::launcher_popover::{self, LauncherPopover, Reaction};
 use rust_dock::ui::popover::{readable_scale, Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
 use rust_dock::ui::preview_popover::{PopoverHit, PreviewPopover};
+use rust_dock::ui::project_popover::{self, ProjectPopover};
+use rust_dock::ui::settings_window::{self, Sample, SettingsWindow};
 use rust_dock::ui::shadow::{Depth, PaneShadow, Shade};
 use rust_dock::ui::theme::{self, GlassStyle};
 
@@ -65,6 +74,8 @@ const PREVIEW_INTENT_MS: u32 = 250;
 const LEAVE_GRACE_MS: u32 = 350;
 const REFRESH_DELAY_MS: u32 = 50;
 const GEOMETRY_DELAY_MS: u32 = 80;
+/// The settings are written when they have not changed for this long.
+const SAVE_DELAY_MS: u32 = 300;
 /// Windows leaves this much space around the hidden tray icons, in DIPs.
 const TRAY_MARGIN: f32 = 12.0;
 
@@ -144,16 +155,20 @@ struct App {
     system: Option<SystemControls>,
     /// `None` until a Control Center with a media card is opened.
     media: Option<MediaWatch>,
+    /// Only while its popover is open.
+    displays: Option<DisplaySwitch>,
+    launcher_index: LauncherIndex,
     icon_worker: IconWorker,
     hooks: WinEventHooks,
     _drop_target: DropRegistration,
     tray: TrayIcon,
     outside_clicks: OutsideClickWatch,
     keys: KeyWatch,
-    /// `None` if the settings want no hotkey, or if another app has it.
-    power_key: Option<GlobalHotkey>,
+    shortcuts: Shortcuts,
     /// The user wants the display to stay on.
     keep_awake: Option<KeepAwake>,
+    /// `None` while they are closed: then nothing of them exists.
+    settings: Option<SettingsWindow>,
     surface: GlassSurface,
     shadow: Option<PaneShadow>,
     renderer: Renderer,
@@ -161,6 +176,8 @@ struct App {
     control_center: ControlCenter,
     calendar: CalendarPopover,
     menu: GlassMenu,
+    project: ProjectPopover,
+    launcher: LauncherPopover,
     window: OverlayWindow,
     taskbar_guard: Option<TaskbarGuard>,
     /// The taskbar came back while the user was using it.
@@ -168,14 +185,20 @@ struct App {
 
     queue: Rc<EventQueue>,
     config: Config,
+    /// What `config.toml` says, as far as is known.
+    saved: Config,
     config_path: PathBuf,
     store: DockStore,
     tracker: WindowTracker,
     windows: Vec<RunningWindow>,
     foreground: Option<WindowId>,
+    /// The window that was in front when the open popover was asked for.
+    behind_popover: Option<WindowId>,
     state: DockState,
     controls: ControlState,
     playing: Media,
+    /// What the launcher index has found.
+    installed: AppList,
     island: IslandContent,
     layout: DockLayoutSnapshot,
     monitor: MonitorInfo,
@@ -186,9 +209,12 @@ struct App {
     /// Size of the icon bitmaps, in pixels.
     icon_pixels: u32,
     requested_icons: HashSet<String>,
+    /// Icons of another size. They are shown until the new ones arrive.
+    outdated_icons: HashSet<String>,
     refresh_pending: bool,
     geometry_pending: bool,
     dirty: bool,
+    settings_dirty: bool,
     last_frame: Option<Instant>,
     trim_pending: bool,
     last_trim: Option<Instant>,
@@ -208,7 +234,7 @@ impl App {
         renderer.set_style(GlassStyle::of(&config));
         let clock_width = clock_width(&mut renderer, &config, clock::now().date);
         let hidden = taskbar_guard.is_some();
-        let (frame, canvas) = dock_place(&config, &monitor, hidden, clock_width);
+        let (frame, canvas) = dock_place(&config, &monitor, hidden, clock_width, false);
 
         let window = OverlayWindow::new(Surface::Dock, queue.clone())?;
         window.set_bounds(&canvas);
@@ -216,6 +242,8 @@ impl App {
         let control_center = ControlCenter::new(queue.clone())?;
         let calendar = CalendarPopover::new(queue.clone())?;
         let menu = GlassMenu::new(queue.clone())?;
+        let project = ProjectPopover::new(queue.clone())?;
+        let launcher = LauncherPopover::new(queue.clone())?;
         let mut surface = renderer.create_surface(window.hwnd())?;
         renderer.resize_surface(
             &mut surface,
@@ -232,20 +260,24 @@ impl App {
         let drop_target = DropRegistration::new(window.hwnd(), queue.clone())?;
         let hooks = WinEventHooks::install(window.hwnd());
         let icon_worker = IconWorker::start(Some(window_id(window.hwnd())));
+        let launcher_index = LauncherIndex::start(Some(window_id(window.hwnd())));
 
         let store = DockStore::load(config_path.with_file_name("dock.json"), first_run_pins());
         let controls = ControlState::default();
         let mut app = Self {
             system: None,
             media: None,
+            displays: None,
+            launcher_index,
             icon_worker,
             hooks,
             _drop_target: drop_target,
             tray,
             outside_clicks: OutsideClickWatch::default(),
             keys: KeyWatch::default(),
-            power_key: None,
+            shortcuts: Shortcuts::default(),
             keep_awake: None,
+            settings: None,
             surface,
             shadow,
             renderer,
@@ -253,6 +285,8 @@ impl App {
             control_center,
             calendar,
             menu,
+            project,
+            launcher,
             window,
             taskbar_guard,
             taskbar_in_use: false,
@@ -265,12 +299,15 @@ impl App {
             },
             controls,
             playing: Media::default(),
+            installed: AppList::default(),
+            saved: config.clone(),
             config,
             config_path,
             store,
             tracker: WindowTracker::default(),
             windows: Vec::new(),
             foreground: None,
+            behind_popover: None,
             layout: DockLayoutSnapshot::default(),
             icon_pixels: icon_pixels(&frame, &monitor),
             monitor,
@@ -278,9 +315,11 @@ impl App {
             canvas,
             pointer_x: None,
             requested_icons: HashSet::new(),
+            outdated_icons: HashSet::new(),
             refresh_pending: false,
             geometry_pending: false,
             dirty: true,
+            settings_dirty: false,
             last_frame: None,
             trim_pending: false,
             last_trim: None,
@@ -290,7 +329,7 @@ impl App {
         };
         app.sync_workers();
         app.sync_clock();
-        app.sync_power_key();
+        app.sync_shortcuts();
         app.refresh_windows(true);
         app.update_environment();
         app.raise();
@@ -335,34 +374,51 @@ impl App {
         }
     }
 
-    fn popovers(&self) -> [&PopoverWindow; 4] {
+    fn popovers(&self) -> [&PopoverWindow; 6] {
         [
             self.preview.window(),
             self.control_center.window(),
             self.calendar.window(),
             self.menu.window(),
+            self.project.window(),
+            self.launcher.window(),
         ]
     }
 
-    fn is_animating(&self) -> bool {
+    fn popover_is_moving(&self) -> bool {
         let mut popovers = self.popovers().into_iter();
-        self.state.needs_animation_tick() || popovers.any(PopoverWindow::needs_animation_tick)
+        popovers.any(PopoverWindow::needs_animation_tick) || self.launcher.needs_animation_tick()
+    }
+
+    fn settings_are_moving(&self) -> bool {
+        let settings = self.settings.as_ref();
+        settings.is_some_and(SettingsWindow::needs_animation_tick)
+    }
+
+    fn is_animating(&self) -> bool {
+        self.state.needs_animation_tick() || self.popover_is_moving() || self.settings_are_moving()
     }
 
     /// Brings windows, raw input and pixels in line with the state.
     fn after_events(&mut self) {
         let window = self.window.hwnd();
-        let watch = self.state.raw_input_should_be_active();
+        // Windows may refuse the focus. The launcher then works like the others.
+        let is_unfocused = self.launcher.window().is_open() && !self.launcher.has_focus();
+        let watch = self.state.raw_input_should_be_active() || is_unfocused;
         self.outside_clicks.sync(window, watch);
         let keys = match self.state.popover() {
             None | Some(Popover::Preview(_)) => Watched::Nothing,
-            Some(Popover::ControlCenter | Popover::Calendar) => Watched::Escape,
-            Some(Popover::PowerMenu | Popover::AppMenu(_)) => Watched::Menu,
+            Some(Popover::Launcher) if !is_unfocused => Watched::Nothing,
+            Some(Popover::ControlCenter | Popover::Calendar | Popover::Launcher) => Watched::Escape,
+            Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => Watched::Menu,
         };
         self.keys.sync(window, keys);
         if self.is_animating() {
             return; // The next animation frame presents.
         }
+        self.renderer.set_waiting(!self.dirty);
+        self.render_settings();
+        self.renderer.set_waiting(true);
         self.last_frame = None;
         if std::mem::take(&mut self.dirty) {
             self.present();
@@ -386,22 +442,33 @@ impl App {
         }
         self.last_frame = Some(now);
         let dt = elapsed.max(MIN_FRAME).as_secs_f32();
+        self.dirty |= self.state.needs_animation_tick();
         self.state.tick(dt);
-        if self
-            .popovers()
-            .into_iter()
-            .any(PopoverWindow::needs_animation_tick)
-        {
+        // Whatever is drawn last for this frame waits for the display.
+        self.renderer
+            .set_waiting(!self.dirty && !self.settings_are_moving());
+        if self.popover_is_moving() {
             self.preview.tick(dt);
             self.control_center.tick(dt);
             self.calendar.tick(dt);
             self.menu.tick(dt);
+            self.project.tick(dt);
+            self.launcher.tick(dt);
+            self.request_icons(); // For what has scrolled into view.
             self.render_popover();
         }
+        if self.settings_are_moving() {
+            if let Some(settings) = &mut self.settings {
+                settings.tick(dt);
+            }
+            self.settings_dirty = true;
+        }
+        self.renderer.set_waiting(!self.dirty);
+        self.render_settings();
+        self.renderer.set_waiting(true);
         // The last tick settles the springs. `after_events` then draws the
         // resting frame on whole pixels.
-        self.dirty = true;
-        if self.is_animating() {
+        if self.is_animating() && std::mem::take(&mut self.dirty) {
             self.present();
         }
     }
@@ -511,7 +578,9 @@ impl App {
                 self.control_center.render(&mut self.renderer, &content)
             }
             Some(Popover::Calendar) => self.calendar.render(&mut self.renderer),
+            Some(Popover::Launcher) => self.launcher.render(&mut self.renderer),
             Some(Popover::PowerMenu | Popover::AppMenu(_)) => self.menu.render(&mut self.renderer),
+            Some(Popover::Project) => self.project.render(&mut self.renderer),
         };
         self.last_draw = Instant::now();
         if let Err(error) = rendered {
@@ -525,11 +594,12 @@ impl App {
             return;
         }
         self.close_popover();
+        self.close_settings();
         self.surface.invalidate();
         let recovered = self.renderer.recover().and_then(|()| self.resize_surface());
         match recovered {
             Ok(()) => {
-                self.requested_icons.clear();
+                self.forget_icons();
                 self.request_icons();
                 self.dirty = true;
             }
@@ -570,7 +640,11 @@ impl App {
 
     fn refresh_windows(&mut self, force: bool) {
         let windows = self.tracker.enumerate();
-        let foreground = win_tracker::foreground_window();
+        let foreground = if self.launcher.has_focus() {
+            self.foreground // It only stands in front of that app.
+        } else {
+            win_tracker::foreground_window()
+        };
         if !force && windows == self.windows && foreground == self.foreground {
             return;
         }
@@ -588,22 +662,46 @@ impl App {
         self.sync_popover();
     }
 
+    /// Asks for what the dock and the launcher have to show, but do not have yet.
     fn request_icons(&mut self) {
-        for item in self.state.items() {
-            if !self.renderer.has_icon(&item.key) && self.requested_icons.insert(item.key.clone()) {
-                self.icon_worker.request(IconRequest {
-                    key: item.key.clone(),
-                    path: item.launch_path.clone(),
-                    aumid: item.aumid.clone(),
-                    size: self.icon_pixels,
-                });
-            }
+        let size = self.launcher.icon_pixels();
+        let listed = self.launcher.missing_icons(&self.renderer).into_iter();
+        let listed = listed.map(|app| IconRequest {
+            path: app.launch_target().to_owned(),
+            key: app.id,
+            aumid: app.aumid,
+            size,
+        });
+        let items = self.state.items().iter();
+        let missing = items.filter(|item| {
+            !self.renderer.has_icon(&item.key) || self.outdated_icons.contains(&item.key)
+        });
+        let on_dock = missing.map(|item| IconRequest {
+            key: item.key.clone(),
+            path: item.launch_path.clone(),
+            aumid: item.aumid.clone(),
+            size: self.icon_pixels,
+        });
+        // The last one is served first: the dock, and then the launcher from the
+        // top. An app that is on both gets the larger icon.
+        let requests: Vec<_> = on_dock.chain(listed).collect();
+        let is_new = |request: &IconRequest| self.requested_icons.insert(request.key.clone());
+        let requests: Vec<_> = requests.into_iter().filter(is_new).collect();
+        for request in requests.into_iter().rev() {
+            self.icon_worker.request(request);
         }
+    }
+
+    /// Everything that was asked for has another size now, or is not wanted.
+    fn forget_icons(&mut self) {
+        self.icon_worker.forget();
+        self.requested_icons.clear();
     }
 
     fn receive_icons(&mut self) {
         for result in self.icon_worker.drain() {
             self.requested_icons.remove(&result.key);
+            self.outdated_icons.remove(&result.key);
             let uploaded = self
                 .renderer
                 .upload_icon(&result.key, result.image.as_ref());
@@ -613,6 +711,7 @@ impl App {
             }
         }
         self.dirty = true;
+        self.settings_dirty = true;
         self.render_popover();
     }
 
@@ -649,7 +748,9 @@ impl App {
     fn place_dock(&mut self) {
         let hidden = self.taskbar_guard.is_some();
         let clock_width = clock_width(&mut self.renderer, &self.config, clock::now().date);
-        (self.frame, self.canvas) = dock_place(&self.config, &self.monitor, hidden, clock_width);
+        let is_roomy = self.settings.is_some();
+        (self.frame, self.canvas) =
+            dock_place(&self.config, &self.monitor, hidden, clock_width, is_roomy);
         self.close_popover();
         self.window.set_bounds(&self.canvas);
         self.raise();
@@ -658,25 +759,31 @@ impl App {
         }
         let icon_pixels = icon_pixels(&self.frame, &self.monitor);
         if std::mem::replace(&mut self.icon_pixels, icon_pixels) != icon_pixels {
-            self.renderer.clear_icons();
-            self.requested_icons.clear();
+            let items = self.state.items().iter();
+            self.outdated_icons = items.map(|item| item.key.clone()).collect();
+            self.forget_icons();
         }
         self.reconcile();
         self.update_environment();
     }
 
-    /// Changes the running dock. No window is created again.
+    /// Changes the running dock. No window is created again, and what is open above
+    /// the dock stays open unless the dock itself gets another shape.
     fn apply_config(&mut self, config: Config) {
         self.config = config;
         self.sync_workers();
         self.sync_clock();
-        self.sync_power_key();
+        self.sync_shortcuts();
         self.state.set_mode(self.config.visibility_mode);
         self.renderer.set_style(GlassStyle::of(&self.config));
-        if self.config.hide_windows_taskbar == self.taskbar_guard.is_some() {
+        let clock_width = clock_width(&mut self.renderer, &self.config, clock::now().date);
+        let frame = DockFrame::of(&self.config, self.frame.above_taskbar, clock_width);
+        if self.config.hide_windows_taskbar != self.taskbar_guard.is_some() {
+            self.set_taskbar_hidden(self.config.hide_windows_taskbar);
+        } else if frame != self.frame {
             self.place_dock();
         } else {
-            self.set_taskbar_hidden(self.config.hide_windows_taskbar);
+            self.render_popover();
         }
         self.dirty = true;
     }
@@ -725,21 +832,19 @@ impl App {
         }
     }
 
-    /// Takes the hotkey of the power menu that the settings ask for.
-    fn sync_power_key(&mut self) {
-        self.power_key = None; // First, or it would be in its own way.
-        let text = &self.config.power_menu_hotkey;
-        if text.trim().is_empty() {
-            return;
-        }
-        let Some(hotkey) = Hotkey::parse(text) else {
-            tracing::warn!(text, "power_menu_hotkey is not a hotkey");
-            return;
-        };
-        let window = self.window.hwnd();
-        self.power_key = GlobalHotkey::register(window, hotkeys::POWER_MENU, hotkey)
-            .map_err(|error| tracing::warn!(%error, text, "another app has this hotkey"))
-            .ok();
+    /// Takes the hotkeys that the settings ask for.
+    fn sync_shortcuts(&mut self) {
+        let config = &self.config;
+        let settings = self.settings.as_ref();
+        let is_recording = settings.is_some_and(SettingsWindow::is_recording);
+        let wanted = Shortcut::ALL.map(|shortcut| match shortcut {
+            // The keys that are pressed now are for the settings.
+            _ if is_recording => "",
+            Shortcut::PowerMenu => config.power_menu_hotkey.as_str(),
+            Shortcut::Launcher => config.launcher_hotkey.as_str(),
+            Shortcut::Project => config.project_hotkey.as_str(),
+        });
+        self.shortcuts.sync(self.window.hwnd(), wanted);
     }
 
     fn schedule_trim(&mut self) {
@@ -758,8 +863,8 @@ impl App {
             .start_timer(TimerId::IdleTrim, delay.as_millis() as u32);
     }
 
-    /// What a large popover leaves behind goes soon, also if the last trim was
-    /// only a moment ago.
+    /// What a large popover or a list of apps leaves behind goes soon, also if the
+    /// last trim was only a moment ago.
     fn trim_soon(&mut self) {
         self.popover_closed = true;
         self.trim_pending = false; // Restarts the timer.
@@ -807,6 +912,16 @@ impl App {
                     self.render_popover();
                 }
             }
+            AppEvent::PointerMove(Surface::Project, x, y) => {
+                if self.project.moved(x, y) {
+                    self.render_popover();
+                }
+            }
+            AppEvent::PointerMove(Surface::Launcher, x, y) => {
+                if self.launcher.moved(x, y) {
+                    self.render_popover();
+                }
+            }
             AppEvent::PointerLeave(Surface::Dock) => self.dock_pointer_left(),
             AppEvent::PointerLeave(Surface::Popover) => {
                 if self.preview.set_hover(None) {
@@ -828,12 +943,32 @@ impl App {
                     self.render_popover();
                 }
             }
+            AppEvent::PointerLeave(Surface::Project) => {
+                if self.project.left() {
+                    self.render_popover();
+                }
+            }
+            // The selection stays, for the keys.
+            AppEvent::PointerLeave(Surface::Launcher) => {}
+            AppEvent::PointerMove(Surface::Settings, x, y) => {
+                self.use_settings(|settings| settings.moved(x, y));
+            }
+            AppEvent::PointerLeave(Surface::Settings) => self.use_settings(SettingsWindow::left),
+            AppEvent::PointerDown(Surface::Settings, x, y) => {
+                self.use_settings(|settings| settings.press(x, y));
+            }
+            AppEvent::PointerUp(Surface::Settings, x, y) => {
+                self.use_settings(|settings| settings.release(x, y));
+            }
             AppEvent::PointerDown(Surface::Dock, x, y) => {
                 self.window.stop_timer(TimerId::PreviewIntent);
                 let (x, y) = self.to_dips(x, y);
                 let target = self.layout.hit_test(x, y);
                 if self.state.is_dismissed_by(target) {
                     self.close_popover();
+                    // The launcher has given the focus back, and with it the
+                    // pointer that is pressed.
+                    self.window.capture_pointer();
                 }
                 if let Some(target) = target {
                     self.state.press(target, x);
@@ -849,6 +984,14 @@ impl App {
             }
             AppEvent::PointerDown(Surface::Menu, x, y) => {
                 self.menu.press(x, y);
+                self.render_popover();
+            }
+            AppEvent::PointerDown(Surface::Project, x, y) => {
+                self.project.press(x, y);
+                self.render_popover();
+            }
+            AppEvent::PointerDown(Surface::Launcher, x, y) => {
+                self.launcher.press(x, y);
                 self.render_popover();
             }
             AppEvent::PointerUp(Surface::Dock, x, y) => {
@@ -874,6 +1017,14 @@ impl App {
                 let chosen = self.menu.release(x, y);
                 self.menu_used(chosen);
             }
+            AppEvent::PointerUp(Surface::Project, x, y) => {
+                let chosen = self.project.release(x, y);
+                self.project_used(chosen);
+            }
+            AppEvent::PointerUp(Surface::Launcher, x, y) => {
+                let chosen = self.launcher.release(x, y);
+                self.launcher_used(chosen.map_or(Reaction::Changed, Reaction::Use));
+            }
             AppEvent::ContextMenu(Surface::Dock, x, y) => {
                 let (x, y) = self.to_dips(x, y);
                 let target = self.layout.hit_test(x, y);
@@ -883,17 +1034,26 @@ impl App {
                 }
             }
             AppEvent::PointerDown(Surface::Popover, ..) | AppEvent::ContextMenu(..) => {}
+            // The dock may have it back already.
+            AppEvent::CaptureLost if self.window.has_pointer() => {}
             AppEvent::CaptureLost => {
                 self.control_center.cancel();
                 self.calendar.cancel();
                 self.menu.cancel();
+                self.project.cancel();
+                self.launcher.cancel();
+                if let Some(settings) = &mut self.settings {
+                    settings.cancel();
+                    self.settings_dirty = true;
+                }
                 if self.state.is_pressed() {
                     self.state.cancel_drag();
                     self.retarget_icons();
                 }
             }
             AppEvent::GlobalMouseDown => {
-                if self.state.popover().is_some() && !self.cursor_is_on_us() {
+                let is_outside = !self.cursor_is_on_us() && !self.cursor_is_on_settings();
+                if self.state.popover().is_some() && is_outside {
                     self.close_popover();
                     self.state.leave_grace_elapsed();
                     self.dirty = true;
@@ -924,7 +1084,14 @@ impl App {
                 self.hooks.follow_foreground();
                 // The user went on in another app, which must get its keys. The
                 // taskbar only gets the focus when one of its flyouts closes.
-                if self.menu.window().is_open() && !system_controls::taskbar_has_focus() {
+                let with_keys = [
+                    self.menu.window(),
+                    self.project.window(),
+                    self.launcher.window(),
+                ];
+                let takes_keys = with_keys.iter().any(|popover| popover.is_open());
+                let is_same = win_tracker::foreground_window() == self.behind_popover;
+                if takes_keys && !is_same && !system_controls::taskbar_has_focus() {
                     self.close_popover();
                 }
                 if self.taskbar_in_use {
@@ -969,13 +1136,69 @@ impl App {
             }
             AppEvent::TimeChanged => self.sync_clock(),
             AppEvent::Key(Key::Escape) => self.close_popover(),
+            AppEvent::Key(key) if self.project.window().is_open() => {
+                let chosen = self.project.key(key);
+                self.project_used(chosen);
+            }
             AppEvent::Key(key) => {
                 let chosen = self.menu.key(key);
                 self.menu_used(chosen);
             }
-            AppEvent::PowerMenuKey => {
+            AppEvent::Shortcut(shortcut) => {
+                match shortcut {
+                    Shortcut::PowerMenu => self.toggle(Popover::PowerMenu),
+                    Shortcut::Launcher => self.toggle(Popover::Launcher),
+                    Shortcut::Project => self.toggle(Popover::Project),
+                }
+                // Not before that: Windows lets only the app take the focus that
+                // got the last key, and this one goes to the app in front.
                 system_controls::mask_alt_key();
-                self.toggle(Popover::PowerMenu);
+            }
+            AppEvent::Typed(Surface::Settings, c) => {
+                self.use_settings(|settings| settings.typed(c));
+            }
+            AppEvent::KeyDown(Surface::Settings, press) => {
+                self.use_settings(|settings| settings.key(press));
+            }
+            AppEvent::Wheel(Surface::Settings, notches) => {
+                self.use_settings(|settings| settings.wheel(notches));
+            }
+            AppEvent::Activated(_) => {
+                self.state.set_held(true);
+                self.refresh_windows(false);
+                self.dirty = true;
+            }
+            AppEvent::Deactivated(Surface::Settings) => {
+                self.state.set_held(false);
+                self.use_settings(SettingsWindow::deactivated);
+                self.dirty = true;
+            }
+            AppEvent::DpiChanged(_) => {
+                if let Some(settings) = &mut self.settings {
+                    if let Err(error) = settings.rescale(&self.renderer) {
+                        self.recover_from(&error);
+                    }
+                    self.settings_dirty = true;
+                }
+            }
+            AppEvent::CloseRequested(_) => self.close_settings(),
+            AppEvent::ConfigPreviewChanged(config) => self.preview_config(*config),
+            AppEvent::Typed(_, c) => {
+                let is_new = self.launcher.typed(c);
+                self.launcher_used(Reaction::of(is_new));
+            }
+            AppEvent::KeyDown(_, press) => {
+                let reaction = self.launcher.key(press);
+                self.launcher_used(reaction);
+            }
+            AppEvent::Wheel(_, notches) => {
+                let is_new = self.launcher.wheel(notches);
+                self.launcher_used(Reaction::of(is_new));
+            }
+            AppEvent::Deactivated(_) => {
+                if self.state.popover() == Some(&Popover::Launcher) {
+                    self.close_popover();
+                }
             }
             AppEvent::TrayMenu => self.show_tray_menu(),
             AppEvent::Timer(timer) => self.timer_elapsed(timer),
@@ -1003,6 +1226,7 @@ impl App {
             }
             TimerId::IdleTrim => self.trim_working_set(),
             TimerId::Clock => self.sync_clock(),
+            TimerId::SaveConfig => self.save_config(),
         }
     }
 
@@ -1151,6 +1375,7 @@ impl App {
         system_controls::close_tray();
         if self.state.summon(popover) {
             self.sync_popover();
+            self.behind_popover = win_tracker::foreground_window();
             // An icon under the pointer could reach the popover.
             self.retarget_icons();
         }
@@ -1186,6 +1411,14 @@ impl App {
             self.menu.hide();
             self.popover_was_closed();
         }
+        if popover != Some(Popover::Project) && self.project.window().has_gpu_resources() {
+            self.project.hide();
+            self.displays = None;
+            self.popover_was_closed();
+        }
+        if popover != Some(Popover::Launcher) && self.launcher.window().has_gpu_resources() {
+            self.hide_launcher();
+        }
         let shown = match popover {
             None => return,
             Some(Popover::Preview(key)) => self.show_preview(&key),
@@ -1208,8 +1441,22 @@ impl App {
                 self.calendar
                     .show(&self.renderer, &place, &clock::now(), is_24h)
             }
+            Some(Popover::Launcher) => return self.show_launcher(),
+            Some(popover @ Popover::Project) => {
+                let window = window_id(self.window.hwnd());
+                let displays = self
+                    .displays
+                    .get_or_insert_with(|| DisplaySwitch::start(Some(window)))
+                    .read();
+                let place = self.popover_place(&popover, self.viewport().0 / 2.0);
+                self.project.show(&self.renderer, &place, displays)
+            }
             Some(menu) => self.show_menu(&menu),
         };
+        self.popover_shown(shown);
+    }
+
+    fn popover_shown(&mut self, shown: Result<()>) {
         match shown {
             Ok(()) => self.render_popover(),
             Err(error) => {
@@ -1316,6 +1563,22 @@ impl App {
             self.sync_island();
             self.render_popover();
         }
+        if let Some(displays) = &self.displays {
+            if self.project.update(displays.read()) {
+                self.close_popover();
+            } else {
+                self.render_popover();
+            }
+        }
+        let installed = self.launcher_index.apps();
+        if !Arc::ptr_eq(&installed, &self.installed) {
+            self.installed = installed;
+            // Listing them leaves a lot of the shell behind.
+            self.trim_soon();
+            if self.launcher.window().is_open() {
+                self.sync_popover();
+            }
+        }
     }
 
     fn sync_island(&mut self) {
@@ -1374,6 +1637,7 @@ impl App {
                 };
                 return self.render_popover();
             }
+            Control::Project => return self.toggle(Popover::Project),
             _ => {}
         }
         // Everything else happens outside of the Control Center.
@@ -1386,8 +1650,217 @@ impl App {
             Control::Bluetooth | Control::BluetoothDevices => open("ms-settings:bluetooth"),
             Control::Lock => system_controls::lock_screen(),
             Control::Sleep => self.sleep(),
-            // Until there is a window for the settings.
-            _ => self.run_tray_command(TrayCommand::OpenConfig),
+            Control::Settings => self.open_settings(Tab::General),
+            _ => {}
+        }
+    }
+
+    // ----- settings -------------------------------------------------------
+
+    /// Shows a page of the settings, in front of everything but the dock.
+    fn open_settings(&mut self, tab: Tab) {
+        self.close_popover();
+        if let Some(settings) = &mut self.settings {
+            settings.show_tab(tab);
+            settings.activate();
+            self.settings_dirty = true;
+            return;
+        }
+        let dock = resting_bounds(&self.state, &self.frame, self.viewport());
+        let canvas_top = self.canvas.top - self.monitor.bounds.top;
+        let opened = SettingsWindow::open(
+            &self.renderer,
+            self.queue.clone(),
+            &self.monitor,
+            canvas_top as f32 / self.monitor.dpi_scale() + dock.y,
+            tab,
+            &self.config,
+        );
+        match opened {
+            Ok(mut settings) => {
+                settings.set_status(self.settings_status());
+                self.settings = Some(settings);
+                self.settings_dirty = true;
+                self.render_settings();
+                if let Some(settings) = &self.settings {
+                    settings.activate();
+                }
+            }
+            Err(error) => self.recover_from(&error),
+        }
+    }
+
+    /// Destroys the window of the settings, and with it everything that they needed.
+    fn close_settings(&mut self) {
+        if self.settings.take().is_none() {
+            return;
+        }
+        self.save_config();
+        self.sync_shortcuts();
+        self.state.set_held(false);
+        // The canvas may have grown for them.
+        let hidden = self.taskbar_guard.is_some();
+        let canvas = dock_place(&self.config, &self.monitor, hidden, 0.0, false).1;
+        if canvas != self.canvas {
+            self.place_dock();
+        }
+        self.popover_was_closed();
+    }
+
+    fn settings_status(&self) -> settings_window::Status {
+        settings_window::Status {
+            autostart: tray::autostart_enabled(),
+            taskbar_hidden: self.taskbar_guard.is_some(),
+            problems: Shortcut::ALL.map(|shortcut| self.shortcuts.problem(shortcut)),
+        }
+    }
+
+    /// Something was clicked, typed or scrolled in the settings.
+    fn use_settings(&mut self, act: impl FnOnce(&mut SettingsWindow) -> settings_window::Reaction) {
+        use settings_window::Reaction;
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        match act(settings) {
+            Reaction::Nothing => return,
+            Reaction::Changed | Reaction::Applied => {}
+            Reaction::Close => return self.close_settings(),
+            Reaction::OpenFolder => self.open_config_folder(),
+            Reaction::SetAutostart(on) => {
+                if let Err(error) = tray::set_autostart(on) {
+                    tracing::error!(%error, "cannot change autostart");
+                }
+            }
+        }
+        // They are free as long as the settings wait for a new one.
+        self.sync_shortcuts();
+        self.refresh_settings();
+    }
+
+    /// Shows in the settings what has changed elsewhere.
+    fn refresh_settings(&mut self) {
+        let status = self.settings_status();
+        if let Some(settings) = &mut self.settings {
+            settings.set_status(status);
+            self.settings_dirty = true;
+        }
+    }
+
+    fn render_settings(&mut self) {
+        if !std::mem::take(&mut self.settings_dirty) {
+            return;
+        }
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let sample = Sample {
+            items: self.state.items(),
+            island: &self.island,
+        };
+        let rendered = settings.render(&mut self.renderer, &sample);
+        self.last_draw = Instant::now();
+        if let Err(error) = rendered {
+            self.recover_from(&error);
+        }
+    }
+
+    /// The dock follows the settings at once, and the file when they are left alone.
+    fn preview_config(&mut self, config: Config) {
+        self.apply_config(config);
+        self.refresh_settings();
+        self.window.start_timer(TimerId::SaveConfig, SAVE_DELAY_MS);
+    }
+
+    fn open_config_folder(&self) {
+        match (
+            config::ensure_exists(&self.config_path),
+            self.config_path.parent(),
+        ) {
+            (Ok(()), Some(folder)) => win_tracker::launch_app(&folder.to_string_lossy(), None),
+            (Ok(()), None) => {}
+            (Err(error), _) => tracing::error!(%error, "cannot create config.toml"),
+        }
+    }
+
+    /// The Control Center and the calendar may stay open beside the settings, to see
+    /// how they change. Below them, the settings could not be used.
+    fn cursor_is_on_settings(&self) -> bool {
+        let stays = matches!(
+            self.state.popover(),
+            Some(Popover::ControlCenter | Popover::Calendar)
+        );
+        let settings = self.settings.as_ref().filter(|_| stays);
+        let Some(bounds) = settings.and_then(SettingsWindow::bounds) else {
+            return false;
+        };
+        let mut popovers = self.popovers().into_iter();
+        let is_covered = popovers.any(|popover| popover.bounds().intersects(&bounds));
+        let (x, y) = cursor_position().unwrap_or_default();
+        self.state.is_held() && !is_covered && bounds.contains(x, y)
+    }
+
+    // ----- launcher -------------------------------------------------------
+
+    fn show_launcher(&mut self) {
+        let is_open = self.launcher.window().is_open();
+        let place = self.popover_place(&Popover::Launcher, self.viewport().0 / 2.0);
+        let shown = self.launcher.show(
+            &self.renderer,
+            &place,
+            self.store.pinned(),
+            self.installed.clone(),
+            self.config.launcher_web_search != WebSearch::Off,
+        );
+        self.popover_shown(shown);
+        self.request_icons();
+        if !is_open && self.launcher.window().is_open() {
+            self.launcher.take_focus();
+            self.launcher_index.refresh();
+        }
+    }
+
+    fn hide_launcher(&mut self) {
+        self.launcher.hide();
+        // Only what is on the dock is needed now.
+        self.renderer
+            .retain_icons(|key| self.state.index_of(key).is_some());
+        self.forget_icons();
+        self.request_icons();
+        self.popover_was_closed();
+    }
+
+    /// Something was typed, chosen or scrolled in the launcher.
+    fn launcher_used(&mut self, reaction: Reaction) {
+        match reaction {
+            Reaction::Nothing => {}
+            Reaction::Changed => {
+                self.request_icons();
+                self.render_popover();
+            }
+            Reaction::Close => self.close_popover(),
+            Reaction::Use(choice) => {
+                self.use_choice(choice);
+                self.close_popover();
+            }
+        }
+    }
+
+    fn use_choice(&mut self, choice: launcher_popover::Choice) {
+        use launcher_popover::Choice;
+        match choice {
+            Choice::Launch(app) => {
+                win_tracker::launch_app(app.launch_target(), app.aumid.as_deref());
+            }
+            Choice::Copy(result) => {
+                if let Err(error) = clipboard::set_text(self.window.hwnd(), &result) {
+                    tracing::warn!(%error, "cannot copy the result");
+                }
+            }
+            Choice::SearchWeb(query) => {
+                if let Some(url) = self.config.launcher_web_search.url(&query) {
+                    win_tracker::launch_app(&url, None);
+                }
+            }
         }
     }
 
@@ -1466,7 +1939,7 @@ impl App {
                 win_tracker::launch_program(&["wt.exe", "powershell.exe"], "", as_admin);
             }
             Command::Run => win_tracker::launch_program(&["explorer.exe"], RUN_DIALOG, false),
-            Command::Search => self.perform(UiAction::OpenLauncher),
+            Command::Search => self.toggle(Popover::Launcher),
             Command::Lock => system_controls::lock_screen(),
             Command::Sleep => self.sleep(),
             Command::SignOut => system_controls::end_session(SessionEnd::SignOut),
@@ -1474,6 +1947,27 @@ impl App {
             Command::ShutDown => system_controls::end_session(SessionEnd::ShutDown),
             Command::ShowDesktop => system_controls::show_desktop(),
             Command::Launch | Command::TogglePin | Command::CloseWindows => {}
+        }
+    }
+
+    // ----- displays -------------------------------------------------------
+
+    /// The pointer or a key did something in the choices for a second display.
+    fn project_used(&mut self, chosen: Option<project_popover::Choice>) {
+        use project_popover::Choice;
+        match chosen {
+            None => self.render_popover(),
+            Some(Choice::Switch(topology)) => {
+                if let Some(displays) = &self.displays {
+                    displays.request(topology);
+                }
+                self.render_popover();
+            }
+            Some(Choice::Settings) => {
+                self.close_popover();
+                win_tracker::launch_app("ms-settings:display", None);
+            }
+            Some(Choice::Close) => self.close_popover(),
         }
     }
 
@@ -1494,8 +1988,6 @@ impl App {
                     self.save_pins();
                 }
             }
-            // Until rust-dock has its own.
-            UiAction::OpenLauncher => system_controls::open_start_menu(),
             UiAction::OpenTray => self.open_tray(),
             UiAction::Toggle(popover) => self.toggle(popover),
         }
@@ -1574,40 +2066,61 @@ impl App {
                 self.state.set_user_hidden(!self.state.user_hidden());
                 self.sync_popover();
             }
-            TrayCommand::SetMode(mode) => {
-                self.config.visibility_mode = mode;
-                self.state.set_mode(mode);
-                self.persist("visibility_mode", &format!("\"{}\"", mode.as_str()));
-            }
-            TrayCommand::ToggleTaskbar => {
-                let hide = self.taskbar_guard.is_none();
-                self.set_taskbar_hidden(hide);
-                self.persist("hide_windows_taskbar", if hide { "true" } else { "false" });
-            }
+            TrayCommand::SetMode(mode) => self.change_config(Config {
+                visibility_mode: mode,
+                ..self.config.clone()
+            }),
+            TrayCommand::ToggleTaskbar => self.change_config(Config {
+                hide_windows_taskbar: self.taskbar_guard.is_none(),
+                ..self.config.clone()
+            }),
             TrayCommand::ToggleAutostart => {
                 if let Err(error) = tray::set_autostart(!tray::autostart_enabled()) {
                     tracing::error!(%error, "cannot change autostart");
                 }
+                self.refresh_settings();
             }
+            TrayCommand::OpenSettings => self.open_settings(Tab::General),
             TrayCommand::OpenConfig => match config::ensure_exists(&self.config_path) {
                 Ok(()) => win_tracker::launch_app(&self.config_path.to_string_lossy(), None),
                 Err(error) => tracing::error!(%error, "cannot create config.toml"),
             },
             TrayCommand::ReloadConfig => {
                 self.renderer.clear_icons();
-                self.requested_icons.clear();
-                self.apply_config(Config::load(&self.config_path));
+                self.forget_icons();
+                self.saved = Config::load(&self.config_path);
+                self.apply_config(self.saved.clone());
+                self.place_dock();
+                self.show_new_config();
             }
             TrayCommand::Exit => self.exiting = true,
         }
         self.dirty = true;
     }
 
-    fn persist(&self, key: &str, value: &str) {
-        match config::persist_key(&self.config_path, key, value) {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!(key, "config.toml is invalid, the change is temporary"),
-            Err(error) => tracing::error!(%error, key, "cannot update config.toml"),
+    /// Changes the settings from the tray menu.
+    fn change_config(&mut self, config: Config) {
+        self.apply_config(config);
+        self.save_config();
+        self.show_new_config();
+    }
+
+    /// The settings were changed, but not in their window.
+    fn show_new_config(&mut self) {
+        let status = self.settings_status();
+        if let Some(settings) = &mut self.settings {
+            settings.update(&self.config, status);
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Writes what has changed since the settings were read or written last.
+    fn save_config(&mut self) {
+        let changes = self.config.changes_since(&self.saved);
+        match config::persist_keys(&self.config_path, &changes) {
+            Ok(true) => self.saved = self.config.clone(),
+            Ok(false) => tracing::warn!("config.toml is invalid, the changes are temporary"),
+            Err(error) => tracing::error!(%error, "cannot update config.toml"),
         }
     }
 
@@ -1649,11 +2162,16 @@ impl Drop for App {
         // At once, not after the icon worker has finished a slow request. The
         // guard and its watchdog stay until the end.
         taskbar::restore_taskbar();
+        self.launcher_index.stop();
+        self.save_config();
         // Their GPU surfaces must go before the renderer does.
+        self.settings = None;
         self.preview.hide();
         self.control_center.hide(&mut self.renderer);
         self.calendar.hide();
         self.menu.hide();
+        self.project.hide();
+        self.launcher.hide();
     }
 }
 
@@ -1674,16 +2192,24 @@ fn content<'a>(
 }
 
 /// The shape of the dock, and the rectangle of its window in screen pixels.
+///
+/// A roomy window has space for a dock of any size. While the settings are open, the
+/// dock can grow in it as fast as the pointer moves.
 fn dock_place(
     config: &Config,
     monitor: &MonitorInfo,
     taskbar_hidden: bool,
     clock_width: f32,
+    is_roomy: bool,
 ) -> (DockFrame, RectPx) {
     let above_taskbar = monitor.has_taskbar_below(taskbar_hidden);
     let frame = DockFrame::of(config, above_taskbar, clock_width);
-    let canvas = dock_canvas_rect(monitor, frame.canvas_height(), above_taskbar);
-    (frame, canvas)
+    let height = if is_roomy {
+        DockFrame::max_canvas_height()
+    } else {
+        frame.canvas_height()
+    };
+    (frame, dock_canvas_rect(monitor, height, above_taskbar))
 }
 
 /// Room for every minute of this month, so that the dock never moves when one of

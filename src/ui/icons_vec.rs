@@ -56,11 +56,25 @@ pub enum Symbol {
     ChevronUp,
     Bell,
     Search,
+    Check,
     Play,
     Pause,
     Previous,
     Next,
     Music,
+    Calculator,
+    /// The web.
+    Globe,
+    Dock,
+    /// A drop of glass.
+    Drop,
+    /// A second display behind the first one.
+    Project,
+    /// The next four show the PC on the left, and the second display on the right.
+    PcScreen,
+    Duplicate,
+    Extend,
+    SecondScreen,
 }
 
 /// The inside of `Symbol::Battery` on the grid: left, top, width and height.
@@ -96,6 +110,12 @@ const ARCS: [&str; 3] = [
 ];
 const BLUETOOTH: &str = "M 7 7.5 L 17 16.5 L 12 21 V 3 L 17 7.5 L 7 16.5";
 const SLASH: Part = (Pen::Line, "M 4.2 4.2 L 19.8 19.8");
+/// Two displays side by side, and a window on each of them.
+const DISPLAYS: [&str; 2] = [
+    "R 2.4 6.2 8.5 7.4 1.7 M 6.65 13.6 V 17 M 4.5 17 H 8.8",
+    "R 13.1 6.2 8.5 7.4 1.7 M 17.35 13.6 V 17 M 15.2 17 H 19.5",
+];
+const SCREENS: [&str; 2] = ["R 4.35 8.3 4.6 3.2 0.7", "R 15.05 8.3 4.6 3.2 0.7"];
 
 /// The first `level` of `steps` are lit, the others only hinted at.
 fn meter(first: Part, steps: [&'static str; 3], level: u8) -> Vec<Part> {
@@ -198,6 +218,7 @@ impl Symbol {
             )],
             Self::ChevronUp => vec![(Line, "M 5.2 15.2 L 12 8.4 L 18.8 15.2")],
             Self::Search => vec![(Line, "O 10.8 10.8 6.8 M 15.8 15.8 L 20.6 20.6")],
+            Self::Check => vec![(Line, "M 4.2 12.8 L 9.4 18 L 19.8 6.4")],
             Self::Play => vec![(Fill, "M 8 5.2 L 18.8 12 L 8 18.8 Z")],
             Self::Pause => vec![(Fill, "R 6.8 5.4 3.6 13.2 1.2 R 13.6 5.4 3.6 13.2 1.2")],
             Self::Previous => vec![
@@ -211,6 +232,53 @@ impl Symbol {
             Self::Music => vec![(
                 Line,
                 "M 9.4 17.6 V 6 L 19.4 4 V 15.6 O 6.9 17.6 2.5 O 16.9 15.6 2.5",
+            )],
+            Self::Calculator => vec![(
+                Line,
+                "R 5 3 14 18 2.8 M 8.6 7.4 H 15.4 M 8.6 12 H 9.4 M 14.6 12 H 15.4 \
+                 M 8.6 16.6 H 9.4 M 14.6 16.6 H 15.4",
+            )],
+            Self::Globe => vec![(
+                Line,
+                "O 12 12 9 M 3 12 H 21 M 12 3 A 12.6 12.6 0 0 1 12 21 \
+                 A 12.6 12.6 0 0 1 12 3",
+            )],
+            Self::Dock => vec![
+                (Line, "R 2.8 7.4 18.4 9.2 3.4"),
+                (Fill, "O 8 12 1.3 O 12 12 1.3 O 16 12 1.3"),
+            ],
+            Self::Project => vec![(
+                Line,
+                "R 2.4 9 13 8.6 2.1 M 8.9 17.6 V 20.6 M 5.9 20.6 H 11.9 \
+                 M 8.4 5.8 A 2.1 2.1 0 0 1 10.5 3.7 H 19.5 A 2.1 2.1 0 0 1 21.6 5.8 \
+                 V 11 A 2.1 2.1 0 0 1 19.5 13.1 H 18.8",
+            )],
+            Self::PcScreen => vec![
+                (Line, DISPLAYS[0]),
+                (Fill, SCREENS[0]),
+                (Dim, DISPLAYS[1]),
+            ],
+            Self::Duplicate => vec![
+                (Line, DISPLAYS[0]),
+                (Fill, SCREENS[0]),
+                (Line, DISPLAYS[1]),
+                (Fill, SCREENS[1]),
+            ],
+            // One window that goes on from the first display to the second.
+            Self::Extend => vec![
+                (Line, DISPLAYS[0]),
+                (Fill, "M 10.9 8.3 V 11.5 H 6.3 A 0.7 0.7 0 0 1 5.6 10.8 V 9 A 0.7 0.7 0 0 1 6.3 8.3 Z"),
+                (Line, DISPLAYS[1]),
+                (Fill, "M 13.1 8.3 H 17.7 A 0.7 0.7 0 0 1 18.4 9 V 10.8 A 0.7 0.7 0 0 1 17.7 11.5 H 13.1 Z"),
+            ],
+            Self::SecondScreen => vec![
+                (Dim, DISPLAYS[0]),
+                (Line, DISPLAYS[1]),
+                (Fill, SCREENS[1]),
+            ],
+            Self::Drop => vec![(
+                Line,
+                "M 12 3 L 17.24 11.28 A 6.2 6.2 0 1 1 6.76 11.28 Z",
             )],
         }
     }
@@ -430,7 +498,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 36] = [
+    pub(crate) const ALL: [Symbol; 46] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -461,11 +529,21 @@ pub(crate) mod tests {
         Symbol::ChevronUp,
         Symbol::Bell,
         Symbol::Search,
+        Symbol::Check,
         Symbol::Play,
         Symbol::Pause,
         Symbol::Previous,
         Symbol::Next,
         Symbol::Music,
+        Symbol::Calculator,
+        Symbol::Globe,
+        Symbol::Dock,
+        Symbol::Drop,
+        Symbol::Project,
+        Symbol::PcScreen,
+        Symbol::Duplicate,
+        Symbol::Extend,
+        Symbol::SecondScreen,
         // Beyond the top of the scale.
         Symbol::Volume(9),
     ];

@@ -47,7 +47,8 @@ impl Signal {
         self.changed.notify_all();
     }
 
-    fn is_stopped(&self) -> bool {
+    /// Whether the thread has to end.
+    pub fn is_stopped(&self) -> bool {
         lock(&self.flags).stop
     }
 
@@ -239,6 +240,12 @@ impl<R: Send + 'static> Worker<R> {
 }
 
 impl<R> Worker<R> {
+    /// Leaves the thread behind sooner, for one that has nothing to finish.
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
+    }
+
     pub fn send(&self, request: R) {
         self.outbox.send(request);
     }
@@ -398,12 +405,12 @@ mod tests {
     fn a_call_that_cannot_be_interrupted_does_not_block_the_exit() {
         let (release, released) = channel::<()>();
         let (started, starts) = channel();
-        let mut worker = Worker::start("test", move |requests: Requests<u32>| {
+        let worker = Worker::start("test", move |requests: Requests<u32>| {
             requests.next();
             started.send(()).unwrap();
             let _ = released.recv();
-        });
-        worker.patience = Duration::from_millis(50);
+        })
+        .with_patience(Duration::from_millis(50));
         worker.send(1);
         starts.recv().unwrap();
         let start = Instant::now();

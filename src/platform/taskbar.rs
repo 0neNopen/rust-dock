@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
     INFINITE, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOW,
+    FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
 };
 
 use super::{trim_working_set, OwnedHandle};
@@ -197,9 +197,10 @@ fn find_taskbar() -> Option<HWND> {
 
 fn show_taskbar() {
     if let Some(taskbar) = find_taskbar() {
+        // Without the focus, which stays with the app that has it.
         // SAFETY: showing a window that vanished meanwhile fails harmlessly.
         unsafe {
-            let _ = ShowWindow(taskbar, SW_SHOW);
+            let _ = ShowWindow(taskbar, SW_SHOWNA);
         }
     }
 }

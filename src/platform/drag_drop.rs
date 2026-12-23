@@ -67,7 +67,7 @@ pub fn resolve_pin(path: &Path) -> Option<PinnedApp> {
     Some(pin_from_shortcut(file, display_name, link))
 }
 
-fn pin_from_shortcut(file: String, display_name: String, link: Shortcut) -> PinnedApp {
+pub(super) fn pin_from_shortcut(file: String, display_name: String, link: Shortcut) -> PinnedApp {
     // Only packaged apps have an AUMID of the form `family!app`.
     let packaged = link.aumid.as_deref().is_some_and(|id| id.contains('!'));
     if packaged {
@@ -125,13 +125,15 @@ fn squirrel_program(target: &str, arguments: &str) -> Option<String> {
     is_program.then(|| target.with_file_name(name).to_string_lossy().into_owned())
 }
 
-struct Shortcut {
-    target: String,
-    arguments: String,
-    aumid: Option<String>,
+/// What a shortcut opens.
+pub(super) struct Shortcut {
+    pub target: String,
+    pub arguments: String,
+    pub aumid: Option<String>,
 }
 
-fn read_shortcut(path: &Path) -> Result<Shortcut> {
+/// Requires COM on this thread.
+pub(super) fn read_shortcut(path: &Path) -> Result<Shortcut> {
     // SAFETY: COM is initialized by the caller. All buffers outlive their calls.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;

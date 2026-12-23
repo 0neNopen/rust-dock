@@ -1,6 +1,6 @@
 # Product Requirements Document (PRD) — `rust-dock`
 
-**Version:** 2.1 (Phase 1 & Phase 2A Shipped on `main` · Phase 2B & Phase 3 Blueprint)  
+**Version:** 2.2 (Phase 1, 2A & 2B Shipped on `main` · Phase 3 Blueprint)  
 **Date:** 2026-12-23  
 **Platform:** Windows 11 x86_64 (Primary target: Windows 11 Home 26H2)  
 **Author / Owner:** `0neNopen`  
@@ -96,14 +96,14 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
     3. **Clock & Date (`20:42` / `23 Des` in tabular figures `tnum`):** Wakes only once per minute on the minute boundary (`0.0%` idle CPU); clicking toggles the **Clear Liquid-Glass Calendar Popover** directly above the dock.
 - **Modular Liquid-Glass Control Center Popover (True Clear Glass + Per-Card Shadows):**
   - Rendered as **individual floating rounded glass pill/squircle cards** (`radius = 18 DIP`, `8 DIP` gaps) with **tight, subtle per-card shadows** (NEVER a single hollow outer-frame shadow box!) and **true clear glass optics** (default `glass_opacity = 0.06`, no forced `+0.04` dark-smoke darkening on cards, softer outer edge hairline so white & pastel backgrounds stay luminous instead of turning muddy gray). All GPU resources drop immediately on close (`0 MB` idle GPU) with a fast 3s post-close Working Set trim.
-  - **Top Utility Pills:** `Screenshot` (`ms-screenclip:`), `Project` (opens the Phase 2B Glass Display Projection popover), `Settings` (opens the built-in Phase 2B Visual Settings GUI).
+  - **Top Utility Pills:** `Screenshot` (`ms-screenclip:`), `Project` (opens the Phase 2B Glass Display Projection popover).
   - **Connectivity & Quick Toggle Pills:**
     - `Wi-Fi` pill (live SSID + active badge + WinRT `Radio` toggle + `>` `ms-availablenetworks:`).
     - `Bluetooth` pill (`On`/`Off` + WinRT `Radio` toggle + `>` `ms-settings:bluetooth`).
-    - Quick action tiles: **`Keep Awake`** (real 1-click native toggle via `SetThreadExecutionState` with active accent badge!), `Lock` (`LockWorkStation`), `Sleep` (`SetSuspendState` with Modern Standby display-off fallback).
+    - Quick action tiles: **`Keep Awake`** (real 1-click native toggle via `SetThreadExecutionState` with active accent badge!), `Lock` (`LockWorkStation`), `Sleep` (checks `GetPwrCapabilities` so Modern Standby S0 laptops enter instant display-off S0 sleep instead of silently hibernating via `SetSuspendState`).
   - **Optional Media Mini-Card** (`control_center_media = false` by default to avoid duplicating Nusa): WinRT SMTC playback controls + title/artist + FNV-1a artwork refresh (never displaying `Brave.UserData.Profile*`).
   - **Full-Width Glass Sliders:** **Display Brightness** (WMI `WmiMonitorBrightnessMethods`, gracefully hidden if unsupported) and **Sound Volume** + mute (Core Audio `IAudioEndpointVolume`, event-synced).
-  - **Compact Footer:** Battery percentage + charging state (`GetSystemPowerStatus`, `tnum`) + `Customize` pill (opens Settings → Appearance/Control Center).
+  - **Compact Footer:** Battery percentage + charging state (`GetSystemPowerStatus`, `tnum`) + single `Settings` pill (opens the built-in Phase 2B Visual Settings GUI; no duplicate Customize button).
 - **Clear Liquid-Glass Calendar Popover:**
   - Opens centered `10 DIP` above the dock pill (`y >= 240 DIP`, lazy GPU surface dropped on close): full local date + live clock header, `<` / `>` month navigation, `Today` jump button, 7-column monthly grid with `#0A84FF` today highlight, and a quick `Notifications` trigger (`Win+N`) at the bottom.
 - **Clear Liquid-Glass Power Menu (`Win+X` Replacement) & Dock Context Menus:**
@@ -144,32 +144,33 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
   - **Text & Icon Color Mode (`Auto | Dark | Light`):** Eliminates dark halos over bright backgrounds when switched to `Dark` or `Auto`.
   - **Dock & Taskbar:** `scale` (`0.70..=1.40`, default `0.88`), `bottom_margin_dip` (`0.0..=24.0`, default `6.0`), `visibility_mode`, `magnification_enabled` & `magnification_scale`, `hide_windows_taskbar` toggle, `Start with Windows` toggle, `control_pill_style` (`detached | attached`).
   - **Module & Hotkey Toggles:** Dedicated Tray `^`, Control Center, Clock & 24h format, Media card, Launcher icon, and hotkeys (`Alt+Space`, `Alt+X`, `Alt+P`).
+  - **Safe 2-Click `Reset to Defaults`:** In `General`, restores `Config::default()` live while preserving pinned apps (`dock.json`), disabled when already at defaults and armed in `#FF453A` red on 1st click.
   - **Live Mini Preview Strip** inside the Settings panel reflecting current glass opacity, tint, blur, and text mode.
 
 ---
 
-### Phase 3 — Optical, Audio & Hardware Polish (Strict `< 30 MB` Idle, `0.0%` Idle CPU)
+### Phase 3 — Optical, Audio & Anti-Mainstream Daily-Driver Polish (Strict `< 30 MB` Idle, `0.0%` Idle CPU)
 
 Every Phase 3 feature is **opt-in / event-driven** so idle overhead remains `0.0%` CPU and `< 30 MB` Working Set:
 
-- **FR-3.1: Clear Liquid-Glass Hardware `Fn` OSD (Event-Driven, Zero Keylogger Hooks):**
-  - Displays a sleek 1.5s Clear Liquid-Glass HUD pill `10 DIP` above the dock (lazy GPU surface dropped on hide) when hardware keys change system state via native OS events:
-    - **Volume / Mute:** Core Audio render `IAudioEndpointVolumeCallback` (already wired).
-    - **Microphone Mute:** Core Audio capture (`eCapture`) `IAudioEndpointVolumeCallback`.
-    - **Brightness:** WMI `WmiMonitorBrightnessEvent` subscription (0% polling).
-    - **Wi-Fi / Bluetooth Radio:** WinRT `Radio::StateChanged` callback.
-  - **Intentional Exclusions (Security & OEM Boundaries):** Caps/Num/Scroll Lock OSD is NOT implemented because detecting it without polling requires `WH_KEYBOARD_LL` or global keyboard Raw Input (keylogger heuristics / AV false positives). Proprietary OEM EC keys (e.g., Acer Quick Access keyboard backlight / touchpad toggle) have no public Win32 API and remain owned by hardware firmware. Media OSD remains owned by Nusa. Note: Windows 11 26H2's built-in XAML volume/brightness OSD cannot be suppressed without DLL injection.
-- **FR-3.2: Inline Per-App Volume Mixer (`IAudioSessionManager2`):**
-  - Clicking a subtle `>` chevron on the Control Center Volume slider expands an inline Clear Glass per-app volume list (Brave, Spotify, Discord, etc.) with per-session sliders & mute toggles — queried strictly while open (`0 MB` closed).
-- **FR-3.3: Opt-In Liquid Music Wave on Dock (`dock_audio_wave = false` default):**
-  - Uses Core Audio **WASAPI Loopback** (`AUDCLNT_STREAMFLAGS_LOOPBACK`) to drive a subtle, translucent white/glass liquid-surface specular wave along the bottom rim of the Main Dock Pill (strictly Anti-AI-Slop — **NO neon RGB equalizer bars**).
-  - Capped at `30 FPS` while music plays (`~+1–2 MB` RAM, `~1–2%` CPU, `~2–5%` iGPU) and **auto-sleeps to `0 FPS / 0.0% CPU`** immediately when audio is silent (`1.5s`), paused, or when Windows **Battery Saver** is active.
-- **FR-3.4: Opt-In Clear Glass Clipboard History (`Alt+V`):**
-  - Uses event-driven `AddClipboardFormatListener` (`0.0%` idle CPU, capped ring buffer `< 2 MB`) to open a Clear Liquid-Glass history popover above the dock replacing the opaque Windows 11 `Win+V` flyout.
-- **FR-3.5: Glass Notification Center (Optional Sparse MSIX Identity):**
-  - Optional local Sparse MSIX Package registration enabling native `UserNotificationListener` inside the Clear Liquid-Glass Calendar/Notification flyout without Windhawk.
-- **FR-3.6: AirPods Pro / Max BLE Battery Card & Optional Optical Edge Refraction:**
-  - Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity (`0x004C`, type `0x07`) into a Clear Liquid-Glass battery card above the dock; plus optional `glass_style = "liquid"` subtle D2D/D3D11 edge refraction highlight (`0%` idle GPU).
+- **FR-3.1: Sound Output Switcher & Inline Per-App Volume Mixer (`>` on Volume Slider):**
+  - Clicking `>` on the Control Center Volume slider expands a Clear Liquid-Glass Sound panel (`0 MB` closed) with: (1) 1-click **Audio Output Device Switcher** (*Speakers / Bluetooth / Headphones* via `IMMDeviceEnumerator`) and (2) **Per-App Volume Sliders + Mute** (`IAudioSessionManager2`) with app icons.
+- **FR-3.2: Opt-In Liquid Music Wave on Dock (`dock_audio_wave = false` default) & Unified Attached Dock Polish:**
+  - Stabilizes the right utility zone in `Attached` (unified 1-pill with divider) mode during left icon magnification so features scale smoothly in one bar.
+  - Uses Core Audio **WASAPI Loopback** (`AUDCLNT_STREAMFLAGS_LOOPBACK`) to drive a subtle, translucent white/glass liquid-surface specular wave along the bottom rim of the Dock Pill (strictly Anti-AI-Slop — **NO neon RGB equalizer bars**), capped at `30 FPS` while music plays and **auto-sleeping to `0 FPS / 0.0% CPU`** when silent (`1.5s`) or on Windows **Battery Saver**.
+- **FR-3.3: Clear Liquid-Glass Hardware `Fn` OSD (Event-Driven, Zero Keylogger Hooks):**
+  - Displays a sleek 1.5s Clear Liquid-Glass HUD pill `10 DIP` above the dock (lazy GPU surface dropped on hide) via native OS events: Volume (`IAudioEndpointVolumeCallback` render), Mic Mute (`IAudioEndpointVolumeCallback` capture), Brightness (`WmiMonitorBrightnessEvent`), and Wi-Fi/BT Radio (`Radio::StateChanged`).
+  - **Intentional Exclusions:** Caps/Num/Scroll Lock OSD (requires keylogger-pattern hooks) and OEM EC keys (Acer Quick Access backlight/touchpad) are intentionally excluded; Media OSD stays owned by Nusa.
+- **FR-3.4: Real-Time Screen-Edge Adaptive Auto-Contrast (Anti-Mainstream #1):**
+  - Event-driven (`EVENT_SYSTEM_FOREGROUND` / desktop changes, `0.0%` idle CPU) lightweight luminance sample directly behind the dock so `Auto` text/icon ink switches seamlessly between crisp dark ink over white windows (Browser/Word) and crisp light ink over dark windows (VS Code/Desktop) without heavy halos.
+- **FR-3.5: Drag-File-Onto-App-Icon (Anti-Mainstream #2 — macOS Native Behavior):**
+  - Complements Nusa's top File Shelf: dragging a file/folder over an existing dock app icon highlights the target app with a specular glass ring and launches/opens that file directly in the target app instead of pinning the file to the dock (dropping on empty dock slots still pins).
+- **FR-3.6: Battery & System Vitals / Power Mode Micro-Card (Anti-Mainstream #3):**
+  - Clicking the `Battery 100% ⚡` pill in Control Center reveals an inline Clear Glass vitals card (`0%` CPU closed) showing live **RAM usage** (`GlobalMemoryStatusEx`), battery time estimate, and a 1-click **Windows Power Mode switcher** (*Best Power Efficiency / Balanced / Best Performance* via `PowerSetActiveOverlayScheme`).
+- **FR-3.7: Opt-In Glass Clipboard History (`Alt+V`) + Quick Color Eyedropper (Anti-Mainstream #5):**
+  - Event-driven `AddClipboardFormatListener` (`0.0%` idle CPU, capped `< 2 MB` ring buffer) opening a Clear Liquid-Glass history popover via `Alt+V`, plus a 1-click **Screen Color Eyedropper** (`Pick Color`) that samples any pixel's `#RRGGBB` straight to the clipboard.
+- **FR-3.8: Optional Sparse MSIX Glass Notifications, AirPods BLE Battery Card (`0x004C`) & Optical Edge Refraction:**
+  - Optional local Sparse MSIX registration for `UserNotificationListener`, passive AirPods Pro/Max BLE battery popup, and optional `glass_style = "liquid"` subtle edge refraction (`0%` idle GPU).
 
 ---
 

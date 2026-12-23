@@ -1,8 +1,8 @@
 //! Human-edited settings in `%APPDATA%\rust-dock\config.toml`.
 //!
 //! The file belongs to the user. It is never rewritten as a whole: a corrupted
-//! file is left untouched and the defaults are used, and a tray toggle edits
-//! only the one line it changes.
+//! file is left untouched and the defaults are used, and the settings window edits
+//! only the lines that it changes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -39,13 +39,19 @@ glass_tint_rgb = "#121218"
 # dark on a bright and dense tint.
 text_color_mode = "auto"
 
-# The launcher symbol at the left end of the dock, and its hotkey.
+# The launcher symbol at the left end of the dock.
 enable_launcher = true
-launcher_hotkey = "Alt+Space"
 
-# Opens the power menu, like a right click on the launcher symbol. Windows keeps
-# Win+X for itself. "" for no hotkey.
+# Hotkeys that work in every app, "" for none: the launcher, the power menu, like
+# a right click on the launcher symbol, and the projection to another display.
+# Windows keeps Win+X and Win+P for itself.
+launcher_hotkey = "Alt+Space"
 power_menu_hotkey = "Alt+X"
+project_hotkey = "Alt+P"
+
+# Where the launcher can search the web for what is typed: "google", "bing",
+# "duckduckgo" or "off". Nothing is sent before that is chosen.
+launcher_web_search = "google"
 
 # The island on the right side: "detached" from the dock or "attached" to it.
 # It holds up to three buttons: the hidden tray icons, the Control Center with
@@ -114,6 +120,46 @@ impl Choice for TextColorMode {
     ];
 }
 
+/// Where the launcher searches the web, if the user chooses that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebSearch {
+    #[default]
+    Google,
+    Bing,
+    DuckDuckGo,
+    Off,
+}
+
+impl Choice for WebSearch {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("google", Self::Google),
+        ("bing", Self::Bing),
+        ("duckduckgo", Self::DuckDuckGo),
+        ("off", Self::Off),
+    ];
+}
+
+impl WebSearch {
+    /// The address of the results for `query`.
+    pub fn url(self, query: &str) -> Option<String> {
+        let mut url = match self {
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Off => return None,
+        }
+        .to_owned();
+        for byte in query.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                url.push(byte.into());
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        Some(url)
+    }
+}
+
 /// Where the Mini Control & Status Island is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlPillStyle {
@@ -156,7 +202,9 @@ pub struct Config {
     pub text_color_mode: TextColorMode,
     pub enable_launcher: bool,
     pub launcher_hotkey: String,
+    pub launcher_web_search: WebSearch,
     pub power_menu_hotkey: String,
+    pub project_hotkey: String,
     pub control_pill_style: ControlPillStyle,
     pub show_tray_button: bool,
     pub enable_control_center: bool,
@@ -181,7 +229,9 @@ impl Default for Config {
             text_color_mode: TextColorMode::default(),
             enable_launcher: true,
             launcher_hotkey: "Alt+Space".into(),
+            launcher_web_search: WebSearch::default(),
             power_menu_hotkey: "Alt+X".into(),
+            project_hotkey: "Alt+P".into(),
             control_pill_style: ControlPillStyle::default(),
             show_tray_button: true,
             enable_control_center: true,
@@ -242,7 +292,12 @@ impl Config {
             text_color_mode: choice(string("text_color_mode"), defaults.text_color_mode),
             enable_launcher: flag("enable_launcher", defaults.enable_launcher),
             launcher_hotkey: text("launcher_hotkey", defaults.launcher_hotkey),
+            launcher_web_search: choice(
+                string("launcher_web_search"),
+                defaults.launcher_web_search,
+            ),
             power_menu_hotkey: text("power_menu_hotkey", defaults.power_menu_hotkey),
+            project_hotkey: text("project_hotkey", defaults.project_hotkey),
             control_pill_style: choice(string("control_pill_style"), defaults.control_pill_style),
             show_tray_button: flag("show_tray_button", defaults.show_tray_button),
             enable_control_center: flag("enable_control_center", defaults.enable_control_center),
@@ -252,6 +307,53 @@ impl Config {
             hide_windows_taskbar: flag("hide_windows_taskbar", defaults.hide_windows_taskbar),
             debug_log: flag("debug_log", defaults.debug_log),
         })
+    }
+
+    /// Every key with its value, as they are written in the file.
+    pub fn entries(&self) -> Vec<(&'static str, String)> {
+        fn number(value: f32) -> String {
+            let text = format!("{value:.3}");
+            let digits = text.trim_end_matches('0');
+            let zero = if digits.ends_with('.') { "0" } else { "" };
+            format!("{digits}{zero}")
+        }
+        let text = |text: &str| toml::Value::from(text).to_string();
+        let flag = |flag: bool| flag.to_string();
+        vec![
+            ("scale", number(self.scale)),
+            ("bottom_margin_dip", number(self.bottom_margin_dip)),
+            ("visibility_mode", text(self.visibility_mode.as_str())),
+            ("magnification_enabled", flag(self.magnification_enabled)),
+            ("magnification_scale", number(self.magnification_scale)),
+            ("glass_opacity", number(self.glass_opacity)),
+            ("glass_blur_dip", number(self.glass_blur_dip)),
+            ("glass_tint_rgb", text(&format_rgb(self.glass_tint_rgb))),
+            ("text_color_mode", text(self.text_color_mode.as_str())),
+            ("enable_launcher", flag(self.enable_launcher)),
+            ("launcher_hotkey", text(&self.launcher_hotkey)),
+            (
+                "launcher_web_search",
+                text(self.launcher_web_search.as_str()),
+            ),
+            ("power_menu_hotkey", text(&self.power_menu_hotkey)),
+            ("project_hotkey", text(&self.project_hotkey)),
+            ("control_pill_style", text(self.control_pill_style.as_str())),
+            ("show_tray_button", flag(self.show_tray_button)),
+            ("enable_control_center", flag(self.enable_control_center)),
+            ("show_clock", flag(self.show_clock)),
+            ("clock_24h", flag(self.clock_24h)),
+            ("control_center_media", flag(self.control_center_media)),
+            ("hide_windows_taskbar", flag(self.hide_windows_taskbar)),
+            ("debug_log", flag(self.debug_log)),
+        ]
+    }
+
+    /// What has to be written into a file that has the settings `before`.
+    pub fn changes_since(&self, before: &Self) -> Vec<(&'static str, String)> {
+        let both = self.entries().into_iter().zip(before.entries());
+        both.filter(|(new, old)| new != old)
+            .map(|(new, _)| new)
+            .collect()
     }
 
     pub fn load(path: &Path) -> Self {
@@ -320,9 +422,12 @@ fn trailing_comment(line: &str) -> Option<&str> {
     None
 }
 
-/// Stores one key in the user's file, keeping its comments. Returns `false`
-/// when the file is corrupted, in which case it is left as it is.
-pub fn persist_key(path: &Path, key: &str, value: &str) -> io::Result<bool> {
+/// Stores some keys in the user's file with a single write, keeping its comments.
+/// Returns `false` when the file is corrupted, in which case it is left as it is.
+pub fn persist_keys(path: &Path, changes: &[(&str, String)]) -> io::Result<bool> {
+    if changes.is_empty() {
+        return Ok(true);
+    }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -331,7 +436,8 @@ pub fn persist_key(path: &Path, key: &str, value: &str) -> io::Result<bool> {
         }
         Err(error) => return Err(error),
     };
-    let Some(edited) = set_key(&text, key, value) else {
+    let edit = |text: String, (key, value): &(&str, String)| set_key(&text, key, value);
+    let Some(edited) = changes.iter().try_fold(text, edit) else {
         return Ok(false);
     };
     write_atomic(path, edited.as_bytes())?;
@@ -388,7 +494,8 @@ mod tests {
         let broken = "scale = = 1.2\n# my notes\n";
         fs::write(&path, broken).unwrap();
         assert_eq!(Config::load(&path), Config::default());
-        assert!(!persist_key(&path, "visibility_mode", "\"auto_hide\"").unwrap());
+        let changes = every_key().changes_since(&Config::default());
+        assert!(!persist_keys(&path, &changes).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
     }
 
@@ -405,7 +512,9 @@ glass_tint_rgb = "#F2F3f7"
 text_color_mode = "dark"
 enable_launcher = false
 launcher_hotkey = "Ctrl+Alt+K"
+launcher_web_search = "duckduckgo"
 power_menu_hotkey = "Ctrl+Shift+X"
+project_hotkey = ""
 control_pill_style = "attached"
 show_tray_button = false
 enable_control_center = false
@@ -429,7 +538,9 @@ debug_log = true
             text_color_mode: TextColorMode::Dark,
             enable_launcher: false,
             launcher_hotkey: "Ctrl+Alt+K".into(),
+            launcher_web_search: WebSearch::DuckDuckGo,
             power_menu_hotkey: "Ctrl+Shift+X".into(),
+            project_hotkey: String::new(),
             control_pill_style: ControlPillStyle::Attached,
             show_tray_button: false,
             enable_control_center: false,
@@ -474,7 +585,9 @@ debug_log = true
         assert!(config.show_tray_button && config.show_clock && config.clock_24h);
         assert!(!config.control_center_media);
         assert_eq!(config.launcher_hotkey, "Alt+Space");
+        assert_eq!(config.launcher_web_search, WebSearch::Google);
         assert_eq!(config.power_menu_hotkey, "Alt+X");
+        assert_eq!(config.project_hotkey, "Alt+P");
     }
 
     /// The file that Phase 1 created, with a key that has no use any more.
@@ -564,7 +677,9 @@ text_color_mode = "Dark"
 control_pill_style = 1
 enable_launcher = "no"
 launcher_hotkey = false
+launcher_web_search = "altavista"
 power_menu_hotkey = 7
+project_hotkey = []
 show_clock = 1
 clock_24h = "24"
 "#,
@@ -591,21 +706,137 @@ clock_24h = "24"
         check::<VisibilityMode>(3);
         check::<TextColorMode>(3);
         check::<ControlPillStyle>(2);
+        check::<WebSearch>(4);
     }
 
-    /// What a settings window will do: store one value after the other.
     #[test]
-    fn every_key_survives_being_stored_one_by_one() {
+    fn a_web_search_carries_the_text_and_nothing_else() {
+        let url = |text| WebSearch::Google.url(text);
+        let expected = |query| Some(format!("https://www.google.com/search?q={query}"));
+        assert_eq!(url("rust"), expected("rust"));
+        assert_eq!(url("a b"), expected("a%20b"));
+        // Characters with a meaning in an address, or in a command line.
+        let special = "1+1=2&x#y?z/%\"'<>|^";
+        let encoded = "1%2B1%3D2%26x%23y%3Fz%2F%25%22%27%3C%3E%7C%5E";
+        assert_eq!(url(special), expected(encoded));
+        assert_eq!(url("C++ \u{fc}ber"), expected("C%2B%2B%20%C3%BCber"));
+        assert_eq!(url("-_.~"), expected("-_.~"));
+        for (engine, start) in [
+            (WebSearch::Bing, "https://www.bing.com/search?q=x"),
+            (WebSearch::DuckDuckGo, "https://duckduckgo.com/?q=x"),
+        ] {
+            assert_eq!(engine.url("x").as_deref(), Some(start));
+        }
+        assert_eq!(WebSearch::Off.url("x"), None);
+    }
+
+    fn comments(text: &str) -> Vec<&str> {
+        text.lines().filter(|line| line.contains('#')).collect()
+    }
+
+    /// What the settings window does: store one value after the other, or all of
+    /// them together.
+    #[test]
+    fn every_key_survives_being_stored() {
+        for at_once in [1, 3, 100] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let changes = every_key().changes_since(&Config::default());
+            for part in changes.chunks(at_once) {
+                assert!(persist_keys(&path, part).unwrap());
+            }
+            assert_eq!(Config::load(&path), every_key());
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(comments(&text).len(), comments(TEMPLATE).len());
+            let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+            assert_eq!(left.len(), 1, "no temporary file is left");
+        }
+    }
+
+    #[test]
+    fn all_settings_are_written_as_they_are_read() {
+        let odd = Config {
+            launcher_hotkey: "a \"b\" \\ # \u{e4}".into(),
+            power_menu_hotkey: "line\nbreak".into(),
+            ..every_key()
+        };
+        let known: toml::Table = EVERY_KEY.parse().unwrap();
+        for config in [Config::default(), every_key(), odd] {
+            let entries = config.entries();
+            let lines = entries
+                .iter()
+                .map(|(key, value)| format!("{key} = {value}\n"));
+            assert_eq!(Config::parse(&lines.collect::<String>()).unwrap(), config);
+            let keys: Vec<_> = entries.iter().map(|(key, _)| *key).collect();
+            assert_eq!(keys.len(), known.len());
+            assert!(keys.iter().all(|key| known.contains_key(*key)));
+        }
+    }
+
+    #[test]
+    fn numbers_are_written_as_people_write_them() {
+        for (value, text) in [
+            (0.06, "0.06"),
+            (0.5, "0.5"),
+            (0.0, "0.0"),
+            (0.85, "0.85"),
+            (0.085, "0.085"),
+            (0.1 + 0.08, "0.18"),
+        ] {
+            let config = Config {
+                glass_opacity: value,
+                ..Config::default()
+            };
+            let entries = config.entries();
+            let entry = entries.iter().find(|(key, _)| *key == "glass_opacity");
+            assert_eq!(entry.unwrap().1, text);
+        }
+    }
+
+    #[test]
+    fn only_what_has_changed_is_written() {
+        let before = Config::default();
+        assert_eq!(before.changes_since(&before), []);
+        let after = Config {
+            glass_blur_dip: 4.5,
+            glass_tint_rgb: 0xFFFFFF,
+            text_color_mode: TextColorMode::Dark,
+            // Less than what is written makes no difference.
+            scale: before.scale + 0.000_01,
+            ..before.clone()
+        };
+        let changes = after.changes_since(&before);
+        let expected = [
+            ("glass_blur_dip", "4.5"),
+            ("glass_tint_rgb", "\"#FFFFFF\""),
+            ("text_color_mode", "\"dark\""),
+        ];
+        assert_eq!(
+            changes,
+            expected.map(|(key, value)| (key, value.to_owned()))
+        );
+    }
+
+    /// Someone may have edited the file since it was read.
+    #[test]
+    fn storing_leaves_everything_else_in_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let wanted: toml::Table = EVERY_KEY.parse().unwrap();
-        for (key, value) in &wanted {
-            assert!(persist_key(&path, key, &value.to_string()).unwrap());
-        }
-        assert_eq!(Config::load(&path), every_key());
-        let text = fs::read_to_string(&path).unwrap();
-        let comments = |text: &str| text.lines().filter(|l| l.starts_with('#')).count();
-        assert_eq!(comments(&text), comments(TEMPLATE));
+        let text = "# mine\r\nscale = 1.1 # big\r\nunknown = [1, 2]\r\nglass_opacity=0.1# clear\r\n\r\n[later]\r\nscale = 3\r\n";
+        fs::write(&path, text).unwrap();
+        let after = Config {
+            glass_opacity: 0.28,
+            show_clock: false,
+            ..Config::default()
+        };
+        assert!(persist_keys(&path, &after.changes_since(&Config::default())).unwrap());
+        let edited = fs::read_to_string(&path).unwrap();
+        let expected = "# mine\r\nscale = 1.1 # big\r\nunknown = [1, 2]\r\nglass_opacity = 0.28# clear\r\n\r\nshow_clock = false\r\n[later]\r\nscale = 3\r\n";
+        assert_eq!(edited, expected);
+        // Without a change, the file is not even touched.
+        fs::remove_file(&path).unwrap();
+        assert!(persist_keys(&path, &[]).unwrap());
+        assert!(!path.exists());
     }
 
     #[test]

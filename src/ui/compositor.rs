@@ -19,12 +19,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -38,9 +39,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -74,7 +77,7 @@ use crate::ui::dock_layout::DockLayoutSnapshot;
 use crate::ui::glass_effect::{Frost, FrostBrush};
 use crate::ui::icons_vec::{Glyphs, Symbol, DIM, GRID};
 use crate::ui::shadow::PaneShadow;
-use crate::ui::theme::{self, ColorRgba, GlassStyle, Ink};
+use crate::ui::theme::{self, ColorRgba, GlassStyle, Ink, Layer};
 
 /// GPU memory allowed for app icons.
 pub const BITMAP_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -121,6 +124,11 @@ impl<T> BitmapCache<T> {
     pub fn remove(&mut self, key: &str) -> bool {
         let index = self.entries.iter().position(|(k, ..)| k == key);
         index.map(|i| self.entries.remove(i)).is_some()
+    }
+
+    /// Keeps only the values that are still wanted.
+    pub fn retain(&mut self, is_wanted: impl Fn(&str) -> bool) {
+        self.entries.retain(|(key, ..)| is_wanted(key));
     }
 
     pub fn clear(&mut self) {
@@ -213,6 +221,8 @@ struct Gpu {
     /// For `Rim::Dock` and `Rim::Control`.
     rims: [ID2D1LinearGradientBrush; 2],
     sheen: ID2D1LinearGradientBrush,
+    /// White light that fades from the top to the bottom.
+    gleam: ID2D1LinearGradientBrush,
     round_stroke: ID2D1StrokeStyle,
     glyphs: Glyphs,
     dxgi_factory: IDXGIFactory2,
@@ -245,6 +255,7 @@ impl Gpu {
                 Self::vertical_gradient(&context, theme::GLASS_RIM_PILL_CONTROL)?,
             ];
             let sheen = Self::vertical_gradient(&context, theme::GLASS_SHEEN)?;
+            let gleam = Self::vertical_gradient(&context, theme::GLASS_GLEAM)?;
             let d2d_factory: &ID2D1Factory = &factory;
             let round_stroke = d2d_factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES {
@@ -262,6 +273,7 @@ impl Gpu {
                 solid,
                 rims,
                 sheen,
+                gleam,
                 round_stroke,
                 glyphs: Glyphs::new(d2d_factory.clone()),
                 dxgi_factory,
@@ -420,6 +432,47 @@ struct SwapChain {
     chain: IDXGISwapChain1,
 }
 
+impl SwapChain {
+    /// Shows what was painted last, and may wait until the display has the frame
+    /// before it.
+    fn present(&self, waits: bool) -> Result<()> {
+        // SAFETY: drawing has ended and the target is released.
+        let status = unsafe { self.chain.Present(waits.into(), DXGI_PRESENT(0)) };
+        if status == DXGI_STATUS_OCCLUDED {
+            return Ok(());
+        }
+        status.ok()
+    }
+}
+
+/// Something opaque that the glass above it blurs. The settings show their sample of
+/// glass on it.
+#[derive(Debug, Clone, Copy)]
+pub struct Picture {
+    pub rect: RectF,
+    pub radius: f32,
+    /// Paints it from its own top left corner, once for each size.
+    pub paint: fn(&mut Canvas, (f32, f32)),
+}
+
+struct PictureLayer {
+    visual: SpriteVisual,
+    geometry: CompositionRoundedRectangleGeometry,
+    _swap: SwapChain,
+    /// In pixels.
+    size: (u32, u32),
+}
+
+/// What an ordinary window shows. Its text is not on clear glass, so it has an ink
+/// of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct Dialog<'a> {
+    pub glass: &'a [Glass],
+    /// Between the first pane and the others.
+    pub picture: Option<Picture>,
+    pub ink: Ink,
+}
+
 /// The visual tree of one overlay window: glass panes below, content above.
 ///
 /// It has as many panes as were ever drawn at once. All of them show the same
@@ -431,10 +484,13 @@ pub struct GlassSurface {
     dpi: u32,
     foreground: SpriteVisual,
     panes: Vec<GlassPane>,
+    picture: Option<PictureLayer>,
     /// `None` where the effect does not exist. Glass is opaque there.
     frost: Option<FrostBrush>,
     /// The blur of `frost`, in pixels.
     blur: f32,
+    /// The frost of the first pane of a dialog.
+    dense_frost: Option<FrostBrush>,
     root: ContainerVisual,
     _target: DesktopWindowTarget,
 }
@@ -453,6 +509,7 @@ impl GlassSurface {
     /// Drops the swap chain, which belongs to a lost device.
     pub fn invalidate(&mut self) {
         self.swap = None;
+        self.picture = None;
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -483,10 +540,16 @@ pub enum TextStyle {
     Label,
     /// What is written below or beside a label.
     Caption,
+    /// The name of a page.
+    Title,
     Headline,
     /// The two lines of the clock on the dock.
     Time,
     Date,
+    /// Text that is typed.
+    Input,
+    /// The name below an icon. It is the only text that goes on in a second line.
+    App,
 }
 
 impl TextStyle {
@@ -494,9 +557,12 @@ impl TextStyle {
         match self {
             Self::Label => theme::FONT_SIZE_LABEL,
             Self::Caption => theme::FONT_SIZE_CAPTION,
+            Self::Title => theme::FONT_SIZE_TITLE,
             Self::Headline => theme::FONT_SIZE_HEADLINE,
             Self::Time => theme::FONT_SIZE_TIME,
             Self::Date => theme::FONT_SIZE_DATE,
+            Self::Input => theme::FONT_SIZE_INPUT,
+            Self::App => theme::FONT_SIZE_APP,
         }
     }
 }
@@ -576,8 +642,15 @@ impl Fonts {
                 TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if style == TextStyle::App {
+                let line = theme::LINE_HEIGHT_APP * scale;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
+                format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.8)?;
+            } else {
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            }
             let ellipsis = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
             format.SetTrimming(
                 &DWRITE_TRIMMING {
@@ -644,6 +717,8 @@ pub struct Renderer {
     fonts: Fonts,
     gpu: Gpu,
     style: GlassStyle,
+    /// See `set_waiting`.
+    waits: bool,
     transparency: bool,
     /// `None` when Windows cannot create the effect.
     frost: Option<Frost>,
@@ -670,6 +745,7 @@ impl Renderer {
             fonts: Fonts::new()?,
             gpu: Gpu::new()?,
             style: GlassStyle::of(&Config::default()),
+            waits: true,
             transparency: transparency_enabled(),
             frost: Frost::new(&compositor)
                 .map_err(|error| tracing::warn!(%error, "no live backdrop, glass is opaque"))
@@ -687,6 +763,17 @@ impl Renderer {
 
     pub fn style(&self) -> &GlassStyle {
         &self.style
+    }
+
+    /// The ink on everything that shows the desktop.
+    pub fn ink(&self) -> Ink {
+        self.style.ink(self.transparency && self.frost.is_some())
+    }
+
+    /// Every window that is drawn waits for the display. Where several are drawn for
+    /// the same frame, only the last one should, or they would share its rate.
+    pub fn set_waiting(&mut self, waits: bool) {
+        self.waits = waits;
     }
 
     /// Replaces a lost device. Surfaces must be resized and icons uploaded
@@ -720,23 +807,33 @@ impl Renderer {
         target.SetRoot(&root)?;
         let foreground = self.compositor.CreateSpriteVisual()?;
         root.Children()?.InsertAtTop(&foreground)?;
-        let frost = self.frost.as_ref().and_then(|frost| {
-            let brush = frost.brush(&self.compositor);
-            brush
-                .map_err(|error| tracing::warn!(%error, "no live backdrop, glass is opaque"))
-                .ok()
-        });
         Ok(GlassSurface {
             swap: None,
             size: (0, 0),
             dpi: 0,
             foreground,
             panes: Vec::new(),
-            frost,
+            picture: None,
+            frost: self.frost_brush(),
             blur: 0.0,
+            dense_frost: None,
             root,
             _target: target,
         })
+    }
+
+    /// The same for an ordinary window, whose first pane is frosted more.
+    pub fn create_dialog_surface(&self, window: HWND) -> Result<GlassSurface> {
+        let mut surface = self.create_surface(window)?;
+        surface.dense_frost = self.frost_brush();
+        Ok(surface)
+    }
+
+    fn frost_brush(&self) -> Option<FrostBrush> {
+        let brush = self.frost.as_ref()?.brush(&self.compositor);
+        brush
+            .map_err(|error| tracing::warn!(%error, "no live backdrop, glass is opaque"))
+            .ok()
     }
 
     /// A shadow for the panes of one window, in its own click-through window.
@@ -756,7 +853,20 @@ impl Renderer {
             return Ok(());
         }
         surface.swap = None;
-        let (width, height) = (width.max(1), height.max(1));
+        let size = (width.max(1), height.max(1));
+        surface.swap = Some(self.create_swap_chain(&surface.foreground, size, dpi)?);
+        surface.size = size;
+        surface.dpi = dpi;
+        Ok(())
+    }
+
+    /// Lets a visual show a new swap chain of the given pixel size.
+    fn create_swap_chain(
+        &self,
+        visual: &SpriteVisual,
+        (width, height): (u32, u32),
+        dpi: u32,
+    ) -> Result<SwapChain> {
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -790,15 +900,12 @@ impl Renderer {
             (chain, target, composed)
         };
         let brush = self.compositor.CreateSurfaceBrushWithSurface(&composed)?;
-        surface.foreground.SetBrush(&brush)?;
-        surface.foreground.SetSize(Vector2 {
+        visual.SetBrush(&brush)?;
+        visual.SetSize(Vector2 {
             X: width as f32,
             Y: height as f32,
         })?;
-        surface.swap = Some(SwapChain { target, chain });
-        surface.size = (width, height);
-        surface.dpi = dpi;
-        Ok(())
+        Ok(SwapChain { target, chain })
     }
 
     /// Stores an icon. `None` marks the app as having no usable icon.
@@ -840,6 +947,12 @@ impl Renderer {
         self.missing.remove(key);
     }
 
+    /// Frees all icons but the ones that are still wanted.
+    pub fn retain_icons(&mut self, is_wanted: impl Fn(&str) -> bool) {
+        self.bitmaps.retain(&is_wanted);
+        self.missing.retain(|key| is_wanted(key));
+    }
+
     pub fn clear_icons(&mut self) {
         self.bitmaps.clear();
         self.missing.clear();
@@ -860,14 +973,83 @@ impl Renderer {
         paint: impl FnOnce(&mut Canvas),
     ) -> Result<()> {
         self.place_glass(surface, glass)?;
-        self.paint(surface, scale, paint)?;
+        let ink = self.style.ink(self.is_blurred(surface));
         let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
-        // SAFETY: drawing has ended and the target is released.
-        let status = unsafe { swap.chain.Present(1, DXGI_PRESENT(0)) };
-        if status == DXGI_STATUS_OCCLUDED {
+        self.paint(swap, surface.dpi, ink, scale, paint)?;
+        swap.present(self.waits)
+    }
+
+    /// The same for an ordinary window. Its size does not follow that of the dock.
+    pub fn render_dialog(
+        &mut self,
+        surface: &mut GlassSurface,
+        dialog: &Dialog,
+        paint: impl FnOnce(&mut Canvas),
+    ) -> Result<()> {
+        self.place_glass(surface, dialog.glass)?;
+        self.place_picture(surface, dialog.picture.as_ref())?;
+        let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
+        self.paint(swap, surface.dpi, dialog.ink, 1.0, paint)?;
+        swap.present(self.waits)
+    }
+
+    fn place_picture(
+        &mut self,
+        surface: &mut GlassSurface,
+        picture: Option<&Picture>,
+    ) -> Result<()> {
+        let layers = surface.root.Children()?;
+        let Some(picture) = picture else {
+            if let Some(layer) = surface.picture.take() {
+                layers.Remove(&layer.visual)?;
+            }
             return Ok(());
+        };
+        let dpi = surface.dpi_scale();
+        // On the same pixels as the line that `Canvas::layer` draws around it.
+        let place = picture.rect.rounded(dpi).to_px(dpi);
+        let size = (place.width().max(1) as u32, place.height().max(1) as u32);
+        if !matches!(&surface.picture, Some(layer) if layer.size == size) {
+            if let Some(layer) = surface.picture.take() {
+                layers.Remove(&layer.visual)?;
+            }
+            let visual = self.compositor.CreateSpriteVisual()?;
+            let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
+            geometry.SetSize(Vector2 {
+                X: size.0 as f32,
+                Y: size.1 as f32,
+            })?;
+            let clip = self.compositor.CreateGeometricClipWithGeometry(&geometry)?;
+            visual.SetClip(&clip)?;
+            let swap = self.create_swap_chain(&visual, size, surface.dpi)?;
+            let area = (size.0 as f32 / dpi, size.1 as f32 / dpi);
+            self.paint(&swap, surface.dpi, Ink::LIGHT, 1.0, |canvas| {
+                (picture.paint)(canvas, area);
+            })?;
+            swap.present(false)?;
+            match surface.panes.first() {
+                Some(base) => layers.InsertAbove(&visual, &base.container)?,
+                None => layers.InsertAtBottom(&visual)?,
+            }
+            surface.picture = Some(PictureLayer {
+                visual,
+                geometry,
+                _swap: swap,
+                size,
+            });
         }
-        status.ok()
+        if let Some(layer) = &surface.picture {
+            layer.visual.SetOffset(Vector3 {
+                X: place.left as f32,
+                Y: place.top as f32,
+                Z: 0.0,
+            })?;
+            layer.geometry.SetCornerRadius(Vector2 {
+                X: picture.radius * dpi,
+                Y: picture.radius * dpi,
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether the glass of a surface shows the blurred desktop.
@@ -881,10 +1063,15 @@ impl Renderer {
         let blur = self.style.blur * dpi;
         if let Some(frost) = surface.frost.as_ref().filter(|_| surface.blur != blur) {
             frost.set_blur(blur)?;
+            if let Some(dense) = &surface.dense_frost {
+                dense.set_blur(theme::DIALOG_BLUR * dpi)?;
+            }
             surface.blur = blur;
         }
         while surface.panes.len() < glass.len() {
-            let pane = GlassPane::new(&self.compositor, surface.frost.as_ref())?;
+            let dense = surface.dense_frost.as_ref();
+            let frost = dense.filter(|_| surface.panes.is_empty());
+            let pane = GlassPane::new(&self.compositor, frost.or(surface.frost.as_ref()))?;
             let layers = surface.root.Children()?;
             layers.InsertBelow(&pane.container, &surface.foreground)?;
             surface.panes.push(pane);
@@ -904,18 +1091,18 @@ impl Renderer {
 
     fn paint(
         &mut self,
-        surface: &GlassSurface,
+        swap: &SwapChain,
+        dpi: u32,
+        ink: Ink,
         scale: f32,
         paint: impl FnOnce(&mut Canvas),
     ) -> Result<()> {
-        let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
-        let ink = self.style.ink(self.is_blurred(surface));
         let context = self.gpu.context.clone();
         // SAFETY: draw calls are enclosed by `BeginDraw` and `EndDraw`, and the
         // target belongs to the same device.
         unsafe {
             context.SetTarget(&swap.target);
-            context.SetDpi(surface.dpi as f32, surface.dpi as f32);
+            context.SetDpi(dpi as f32, dpi as f32);
             context.BeginDraw();
             context.Clear(Some(&D2D1_COLOR_F::default()));
             paint(&mut Canvas {
@@ -925,7 +1112,7 @@ impl Renderer {
                 fonts: &mut self.fonts,
                 ink,
                 scale,
-                dpi_scale: surface.dpi_scale(),
+                dpi_scale: dpi as f32 / 96.0,
             });
             let ended = context.EndDraw(None, None);
             context.SetTarget(None);
@@ -1152,6 +1339,14 @@ impl Canvas<'_> {
         self.scale
     }
 
+    /// Draws with another ink, at another scale.
+    pub fn with(&mut self, ink: Ink, scale: f32, draw: impl FnOnce(&mut Self)) {
+        let before = (self.ink, self.scale);
+        (self.ink, self.scale) = (ink, scale);
+        draw(self);
+        (self.ink, self.scale) = before;
+    }
+
     /// With the edges on whole pixels, where shapes and symbols are crisp.
     pub fn on_pixels(&self, rect: &RectF) -> RectF {
         rect.rounded(self.dpi_scale)
@@ -1180,26 +1375,52 @@ impl Canvas<'_> {
         }
     }
 
-    /// The optics of a glass pane: sheen, and an edge that is dark outside, and
-    /// inside it catches light at the top and, more weakly, at the bottom.
+    /// The optics of a glass pane: its sheen and its rim.
     pub fn glass(&self, glass: &Glass) {
-        let Glass { rect, radius, .. } = glass;
-        let width = self.hairline_width();
-        let shape = inset_shape(rect, *radius, 0.0);
-        let outer = inset_shape(rect, *radius, width * 0.5);
-        let inner = inset_shape(rect, *radius, width * 1.5);
-        let (gpu, context) = (self.gpu, &self.gpu.context);
-        let rim = match glass.rim {
-            Rim::Dock => &gpu.rims[0],
-            Rim::Control => &gpu.rims[1],
-        };
+        let (rect, sheen) = (&glass.rect, &self.gpu.sheen);
+        let shape = inset_shape(rect, glass.radius, 0.0);
         unsafe {
-            stretch(&gpu.sheen, rect);
-            context.FillRoundedRectangle(&shape, &gpu.sheen);
-            let dark = self.solid(theme::GLASS_EDGE_DARK);
-            context.DrawRoundedRectangle(&outer, dark, width, None);
-            stretch(rim, rect);
-            context.DrawRoundedRectangle(&inner, rim, width, None);
+            stretch(sheen, rect);
+            self.gpu.context.FillRoundedRectangle(&shape, sheen);
+        }
+        self.rim(rect, glass.radius, glass.rim);
+    }
+
+    /// The edge of glass. It is dark outside. Inside of that it catches light at the
+    /// top and, more weakly, at the bottom.
+    pub fn rim(&self, rect: &RectF, radius: f32, rim: Rim) {
+        let width = self.hairline_width();
+        self.outline(rect, radius, width, theme::GLASS_EDGE_DARK);
+        let light = match rim {
+            Rim::Dock => &self.gpu.rims[0],
+            Rim::Control => &self.gpu.rims[1],
+        };
+        let shape = inset_shape(rect, radius, width * 1.5);
+        unsafe {
+            stretch(light, rect);
+            let context = &self.gpu.context;
+            context.DrawRoundedRectangle(&shape, light, width, None);
+        }
+    }
+
+    /// A film of glass on the pane of a dialog. Its lines are on whole pixels.
+    pub fn layer(&self, rect: &RectF, radius: f32, layer: &Layer) {
+        let (rect, width) = (&self.on_pixels(rect), self.hairline_width());
+        self.fill(rect, radius, layer.fill);
+        self.outline(rect, radius, width, layer.line);
+        if layer.gleam == 0.0 {
+            return;
+        }
+        // On the line, or inside of a dark one. It ends together with the corners.
+        let is_dark = layer.line.luminance() < 0.5;
+        let shape = inset_shape(rect, radius, if is_dark { 1.5 } else { 0.5 } * width);
+        let top = RectF::new(rect.x, rect.y, rect.w, radius);
+        let gleam = &self.gpu.gleam;
+        unsafe {
+            stretch(gleam, &top);
+            gleam.SetOpacity(layer.gleam);
+            let context = &self.gpu.context;
+            context.DrawRoundedRectangle(&shape, gleam, width, None);
         }
     }
 
@@ -1289,7 +1510,32 @@ impl Canvas<'_> {
 
     /// Width of a label in DIPs, at the scale of this canvas.
     pub fn label_width(&mut self, text: &str) -> f32 {
-        self.fonts.width(text, TextStyle::Label, self.scale)
+        self.text_width(text, TextStyle::Label)
+    }
+
+    pub fn text_width(&mut self, text: &str, style: TextStyle) -> f32 {
+        self.fonts.width(text, style, self.scale)
+    }
+
+    /// Draws only what is inside of `rect`, for something that scrolls.
+    pub fn clipped(&mut self, rect: &RectF, draw: impl FnOnce(&mut Self)) {
+        let edges = d2d_rect(rect);
+        unsafe {
+            let context = &self.gpu.context;
+            context.PushAxisAlignedClip(&edges, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        draw(self);
+        unsafe { self.gpu.context.PopAxisAlignedClip() };
+    }
+
+    /// A line around a rectangle, on the inner side of its edge.
+    pub fn outline(&self, rect: &RectF, radius: f32, width: f32, color: ColorRgba) {
+        let shape = inset_shape(rect, radius, width / 2.0);
+        unsafe {
+            self.gpu
+                .context
+                .DrawRoundedRectangle(&shape, self.solid(color), width, None);
+        }
     }
 
     /// A close cross with round caps, above its shadow.
@@ -1318,7 +1564,8 @@ impl Canvas<'_> {
     /// A symbol on the glass, above its shadow, which fades with it.
     pub fn symbol(&self, symbol: Symbol, rect: &RectF, color: ColorRgba) {
         let shadow = self.ink.shadow(theme::SYMBOL_SHADOW * color.a);
-        self.draw_symbol(symbol, rect, color, Some(shadow));
+        let shadow = Some(shadow).filter(|shadow| shadow.a > 0.0);
+        self.draw_symbol(symbol, rect, color, shadow);
     }
 
     /// A symbol on something opaque, which needs no shadow.
@@ -1389,6 +1636,9 @@ impl Canvas<'_> {
         color: ColorRgba,
     ) {
         let ink = self.ink;
+        if ink.halo.a == 0.0 {
+            return self.plain_text(text, rect, style, align, color);
+        }
         let shadow = theme::TEXT_SHADOW.map(|(x, y, alpha)| (x, y, ink.shadow(alpha * color.a)));
         self.draw_text(text, rect, style, align, color, &shadow);
     }
@@ -1465,7 +1715,7 @@ impl Canvas<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1510,6 +1760,12 @@ mod tests {
         assert!(cache.remove("a"));
         assert!(!cache.remove("a"));
         assert_eq!(cache.bytes(), 0);
+        for key in ["a", "b", "c"] {
+            cache.insert(key, (), 30);
+        }
+        cache.retain(|key| key == "b");
+        assert_eq!((cache.len(), cache.bytes()), (1, 30));
+        assert!(cache.contains("b"));
     }
 
     use crate::config::{TextColorMode, VisibilityMode};
@@ -1519,17 +1775,29 @@ mod tests {
     use crate::platform::window::{EventQueue, OverlayWindow};
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::dock_layout::{compute_dock_layout, DockFrame};
+    use crate::ui::theme::Layers;
     use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ};
     use windows::Win32::Graphics::Dxgi::{
         IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
     };
 
     /// Premultiplied BGRA pixels of the last painted frame.
-    struct Frame(Vec<[u8; 4]>, u32);
+    pub(crate) struct Frame(Vec<[u8; 4]>, u32);
 
     impl Frame {
-        fn at(&self, x: f32, y: f32) -> [u8; 4] {
+        pub(crate) fn at(&self, x: f32, y: f32) -> [u8; 4] {
             self.0[y as usize * self.1 as usize + x as usize]
+        }
+
+        /// Where the pixels are that `wanted` accepts.
+        pub(crate) fn places(&self, wanted: impl Fn(&[u8; 4]) -> bool) -> Vec<(i32, i32)> {
+            let place = |index: usize| {
+                let width = self.1 as i32;
+                (index as i32 % width, index as i32 / width)
+            };
+            let pixels = self.0.iter().enumerate();
+            let wanted = pixels.filter(|(_, pixel)| wanted(pixel));
+            wanted.map(|(index, _)| place(index)).collect()
         }
 
         /// The smallest rectangle around all pixels that `wanted` accepts.
@@ -1556,6 +1824,30 @@ mod tests {
                 adapter.QueryVideoMemoryInfo(0, segment, &mut info).unwrap();
             }
             info.CurrentUsage
+        }
+
+        /// Paints without presenting, so that the frame can be read back.
+        fn draw(
+            &mut self,
+            surface: &GlassSurface,
+            scale: f32,
+            paint: impl FnOnce(&mut Canvas),
+        ) -> Result<()> {
+            let ink = self.style.ink(self.is_blurred(surface));
+            let swap = surface.swap.as_ref().unwrap();
+            self.paint(swap, surface.dpi, ink, scale, paint)
+        }
+
+        /// The pixels of something that is drawn with this ink.
+        pub(crate) fn pixels(
+            &mut self,
+            surface: &GlassSurface,
+            ink: Ink,
+            paint: impl FnOnce(&mut Canvas),
+        ) -> Frame {
+            let swap = surface.swap.as_ref().unwrap();
+            self.paint(swap, surface.dpi, ink, 1.0, paint).unwrap();
+            self.read_back(surface)
         }
 
         fn read_back(&self, surface: &GlassSurface) -> Frame {
@@ -1673,7 +1965,7 @@ mod tests {
                 let pill = layout.pill;
                 let glass = pane(pill, theme::GLASS_TINT_DARK);
                 renderer
-                    .paint(&surface, 1.0, |canvas| {
+                    .draw(&surface, 1.0, |canvas| {
                         canvas.glass(&glass);
                         canvas.icon("app1", "", &icon, 1.0);
                     })
@@ -1832,6 +2124,87 @@ mod tests {
         assert_eq!(visible(0), (9, 0));
     }
 
+    /// The settings show their sample of glass above a picture.
+    #[test]
+    fn a_picture_lies_between_the_first_pane_and_the_others() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static PAINTED: AtomicU32 = AtomicU32::new(0);
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::Settings, Rc::default()).unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        renderer
+            .resize_surface(&mut surface, 300, 200, 144)
+            .unwrap();
+        let picture = |width: f32| Picture {
+            rect: RectF::new(20.0, 10.0, width, 40.0),
+            radius: 8.0,
+            paint: |canvas, (width, height)| {
+                PAINTED.fetch_add(1, Ordering::Relaxed);
+                let all = RectF::new(0.0, 0.0, width, height);
+                canvas.fill(&all, 0.0, ColorRgba::hex(0xFF0000, 1.0));
+            },
+        };
+        let glass = [pane(SMALL, theme::GLASS_TINT_DARK); 3];
+        let mut show = |picture: Option<Picture>| {
+            let dialog = Dialog {
+                glass: &glass,
+                picture,
+                ink: Ink::DARK,
+            };
+            let mut ink = None;
+            let paint = |canvas: &mut Canvas| ink = Some(canvas.ink());
+            renderer
+                .render_dialog(&mut surface, &dialog, paint)
+                .unwrap();
+            assert_eq!(ink, Some(Ink::DARK));
+            let layers: Vec<_> = surface.root.Children().unwrap().into_iter().collect();
+            let place = |visual: &windows::UI::Composition::Visual| {
+                layers.iter().position(|layer| layer == visual).unwrap()
+            };
+            let panes = surface.panes.iter();
+            let panes: Vec<_> = panes
+                .map(|pane| place(&pane.container.cast().unwrap()))
+                .collect();
+            let picture = surface.picture.as_ref();
+            let picture = picture.map(|picture| place(&picture.visual.cast().unwrap()));
+            (panes, picture, PAINTED.load(Ordering::Relaxed))
+        };
+        assert_eq!(show(None), (vec![0, 1, 2], None, 0));
+        assert_eq!(show(Some(picture(60.0))), (vec![0, 2, 3], Some(1), 1));
+        // It is painted once, and not in every frame.
+        assert_eq!(show(Some(picture(60.0))), (vec![0, 2, 3], Some(1), 1));
+        assert_eq!(show(Some(picture(80.0))), (vec![0, 2, 3], Some(1), 2));
+        assert_eq!(show(None), (vec![0, 1, 2], None, 2));
+    }
+
+    /// The settings are full of text, so what lies behind them has to dissolve. Their
+    /// sample of glass has the blur of the dock.
+    #[test]
+    fn only_the_first_pane_of_a_dialog_is_frosted_more() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::Settings, Rc::default()).unwrap();
+        let mut surface = renderer.create_dialog_surface(window.hwnd()).unwrap();
+        renderer
+            .resize_surface(&mut surface, 300, 200, 144)
+            .unwrap();
+        let dialog = Dialog {
+            glass: &[pane(SMALL, theme::GLASS_TINT_DARK); 3],
+            picture: None,
+            ink: Ink::DARK,
+        };
+        let shown = renderer.render_dialog(&mut surface, &dialog, |_| ());
+        shown.unwrap();
+        let brush = |index: usize| surface.panes[index].backdrop.Brush().unwrap();
+        assert_ne!(brush(0), brush(1));
+        assert_eq!(brush(1), brush(2));
+        assert_eq!(surface.blur, theme::BACKDROP_BLUR * 1.5);
+        const { assert!(theme::DIALOG_BLUR > 3.0 * theme::BACKDROP_BLUR) };
+    }
+
     /// Blur, tint and ink follow the settings on the same window and swap chain.
     #[test]
     fn a_new_style_reaches_a_surface_that_exists() {
@@ -1909,9 +2282,7 @@ mod tests {
                     &|canvas| canvas.mark(&bar, 1.0, ink.primary),
                 ];
                 for (index, draw) in marks.iter().enumerate() {
-                    renderer
-                        .paint(&surface, 1.0, |canvas| draw(canvas))
-                        .unwrap();
+                    renderer.draw(&surface, 1.0, |canvas| draw(canvas)).unwrap();
                     let frame = renderer.read_back(&surface);
                     // Premultiplied: ink and outline are at opposite ends.
                     let is_ink = |pixel: &[u8; 4]| match mode {
@@ -1931,6 +2302,69 @@ mod tests {
                         assert!(fits, "{mode:?} {index} at {dpi}: {body:?} in {all:?}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Layers and rims have crisp lines of one pixel, which catch light at the top.
+    #[test]
+    fn the_edges_of_layers_are_crisp() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::Settings, Rc::default()).unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        for dpi in [96, 120, 144] {
+            let scale = dpi as f32 / 96.0;
+            let line = scale.round();
+            renderer
+                .resize_surface(&mut surface, 200, 160, dpi)
+                .unwrap();
+            // Not on whole pixels at 125 %.
+            let area = RectF::new(9.0, 11.0, 81.0, 53.0);
+            let px = area.rounded(scale);
+            let (left, top) = (px.x * scale, px.y * scale);
+            let (x, y) = (px.center_x() * scale, px.center_y() * scale);
+            let round = |v: f32| (v + 0.5).floor();
+            let (left, top) = (round(left), round(top));
+            for ink in [Ink::LIGHT, Ink::DARK] {
+                let layers = Layers::of(&ink);
+                for layer in [layers.sidebar, layers.card, layers.plate, layers.well] {
+                    let paint = |canvas: &mut Canvas| canvas.layer(&area, 12.0, &layer);
+                    let frame = renderer.pixels(&surface, ink, paint);
+                    let near = |pixel: [u8; 4], films: &[ColorRgba]| {
+                        // What the films add to black, and how much they cover.
+                        let light = films.iter().fold(0.0, |v, c| v * (1.0 - c.a) + c.r * c.a);
+                        let clear: f32 = films.iter().map(|c| 1.0 - c.a).product();
+                        let off = |byte: u8, share: f32| (f32::from(byte) - share * 255.0).abs();
+                        off(pixel[1], light) < 2.0 && off(pixel[3], 1.0 - clear) < 2.0
+                    };
+                    let outside = [frame.at(left - 1.0, y), frame.at(x, top - 1.0)];
+                    assert_eq!(outside, [[0; 4]; 2], "{layer:?} at {dpi}");
+                    let side = frame.at(left, y);
+                    assert!(near(side, &[layer.fill, layer.line]), "{side:?} {layer:?}");
+                    let inside = frame.at(left + 2.0 * line, y);
+                    assert!(near(inside, &[layer.fill]), "{inside:?} {layer:?}");
+                    // The light is on the line, or inside of a dark one.
+                    let is_dark = layer.line.r == 0.0;
+                    let row = if is_dark { line } else { 0.0 };
+                    let (lit, flank) = (frame.at(x, top + row), frame.at(left + row, y));
+                    let glow = i32::from(lit[1]) - i32::from(flank[1]);
+                    if layer.gleam == 0.0 {
+                        assert_eq!(glow, 0, "{layer:?}");
+                    } else {
+                        assert!(glow > 20, "{glow}: {layer:?} at {dpi}");
+                    }
+                }
+                let rim =
+                    |canvas: &mut Canvas| canvas.rim(&area.rounded(scale), 12.0, Rim::Control);
+                let frame = renderer.pixels(&surface, ink, rim);
+                let (outer, inner) = (frame.at(x, top), frame.at(x, top + line));
+                assert!(outer[0] == 0 && outer[3] > 30, "{outer:?}");
+                assert!(inner[0] > 100 && inner[0] == inner[3], "{inner:?}");
+                let middle = frame.at(left + line, y);
+                assert!((40..90).contains(&middle[0]), "{middle:?}");
+                assert_eq!(frame.at(x, y), [0; 4], "only an edge");
             }
         }
     }
@@ -1955,7 +2389,7 @@ mod tests {
             for symbol in ALL {
                 let color = theme::TEXT_PRIMARY;
                 renderer
-                    .paint(&surface, 1.0, |canvas| canvas.symbol(symbol, &area, color))
+                    .draw(&surface, 1.0, |canvas| canvas.symbol(symbol, &area, color))
                     .unwrap();
                 let frame = renderer.read_back(&surface);
                 let drawn = frame.extent(|pixel| pixel[3] > 8);

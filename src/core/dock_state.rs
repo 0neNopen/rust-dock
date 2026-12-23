@@ -77,10 +77,14 @@ pub enum Popover {
     Preview(String),
     ControlCenter,
     Calendar,
+    /// All apps, and a field to search them.
+    Launcher,
     /// The menu of the launcher.
     PowerMenu,
     /// The menu of the app with this key.
     AppMenu(String),
+    /// What a second display shows.
+    Project,
 }
 
 impl Popover {
@@ -92,9 +96,9 @@ impl Popover {
     /// The button that belongs to it. Icons of apps are no buttons.
     pub fn button(&self) -> Option<DockTarget> {
         match self {
-            Self::ControlCenter => Some(DockTarget::Controls),
+            Self::ControlCenter | Self::Project => Some(DockTarget::Controls),
             Self::Calendar => Some(DockTarget::Clock),
-            Self::PowerMenu => Some(DockTarget::Launcher),
+            Self::Launcher | Self::PowerMenu => Some(DockTarget::Launcher),
             Self::Preview(_) | Self::AppMenu(_) => None,
         }
     }
@@ -134,6 +138,7 @@ pub struct DockState {
     label_done: bool,
     popover: Option<Popover>,
     menu_open: bool,
+    held: bool,
     press: Option<Press>,
     drop_slot: Option<usize>,
     slide: Spring1D,
@@ -153,6 +158,7 @@ impl DockState {
             label_done: false,
             popover: None,
             menu_open: false,
+            held: false,
             press: None,
             drop_slot: None,
             slide: Spring1D::new(0.0, SLIDE_OMEGA, 0.002),
@@ -409,7 +415,7 @@ impl DockState {
             _ if press.moved => None,
             _ => match self.find(&press.on).filter(|on| over == Some(*on))? {
                 DockTarget::App(index) => self.click_action(index),
-                DockTarget::Launcher => Some(UiAction::OpenLauncher),
+                DockTarget::Launcher => Some(UiAction::Toggle(Popover::Launcher)),
                 DockTarget::Tray => Some(UiAction::OpenTray),
                 DockTarget::Controls => Some(UiAction::Toggle(Popover::ControlCenter)),
                 DockTarget::Clock => Some(UiAction::Toggle(Popover::Calendar)),
@@ -468,7 +474,11 @@ impl DockState {
         match popover {
             Popover::Preview(key) => self.has_windows(key),
             Popover::AppMenu(key) => self.index_of(key).is_some(),
-            Popover::ControlCenter | Popover::Calendar | Popover::PowerMenu => true,
+            Popover::ControlCenter
+            | Popover::Calendar
+            | Popover::Launcher
+            | Popover::PowerMenu
+            | Popover::Project => true,
         }
     }
 
@@ -500,7 +510,8 @@ impl DockState {
             None | Some(Popover::Preview(_)) => false,
             Some(Popover::ControlCenter) => target != Some(DockTarget::Controls),
             Some(Popover::Calendar) => target != Some(DockTarget::Clock),
-            Some(Popover::PowerMenu | Popover::AppMenu(_)) => true,
+            Some(Popover::Launcher) => target != Some(DockTarget::Launcher),
+            Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => true,
         }
     }
 
@@ -517,9 +528,10 @@ impl DockState {
     }
 
     /// Raw input is registered only while something can be dismissed by an
-    /// outside click.
+    /// outside click. The launcher has the focus, and closes when it loses it.
     pub fn raw_input_should_be_active(&self) -> bool {
-        self.popover.is_some() || self.menu_open
+        let popover = self.popover.as_ref();
+        popover.is_some_and(|open| *open != Popover::Launcher) || self.menu_open
     }
 
     pub fn mode(&self) -> VisibilityMode {
@@ -573,8 +585,19 @@ impl DockState {
         self.sync_slide();
     }
 
+    /// Keeps the dock up while the settings are in front, whatever the pointer does.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+        self.sync_slide();
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     pub fn is_engaged(&self) -> bool {
         self.engaged
+            || self.held
             || self.popover.is_some()
             || self.menu_open
             || self.drop_slot.is_some()
@@ -919,8 +942,10 @@ mod tests {
         for next in [
             preview("b"),
             Popover::Calendar,
+            Popover::Launcher,
             Popover::PowerMenu,
             Popover::AppMenu("a".into()),
+            Popover::Project,
         ] {
             assert!(state.open(next.clone()));
             assert_eq!(state.popover(), Some(&next));
@@ -935,8 +960,10 @@ mod tests {
         for (popover, button) in [
             (Popover::ControlCenter, Controls),
             (Popover::Calendar, Clock),
+            (Popover::Launcher, Launcher),
             (Popover::PowerMenu, Launcher),
             (Popover::AppMenu("a".into()), App(0)),
+            (Popover::Project, Controls),
         ] {
             let mut state = state(&["a"], &[], None);
             state.set_environment(false, true);
@@ -944,7 +971,10 @@ mod tests {
             state.pointer_entered();
             state.set_hovered(Some(button));
             assert!(state.open(popover.clone()));
-            assert!(state.is_engaged() && state.raw_input_should_be_active());
+            assert!(state.is_engaged());
+            // Windows tells the launcher when the user clicks somewhere else.
+            let takes_focus = popover == Popover::Launcher;
+            assert_eq!(state.raw_input_should_be_active(), !takes_focus);
             assert_eq!(state.tooltip(), None);
             state.reconcile(&[pin("a")], &[], None);
             assert_eq!(state.popover(), Some(&popover), "needs no window");
@@ -996,9 +1026,11 @@ mod tests {
         for (popover, button) in [
             (Popover::ControlCenter, Some(Controls)),
             (Popover::Calendar, Some(Clock)),
+            (Popover::Launcher, Some(Launcher)),
             // A left click on their icon means something else.
             (Popover::PowerMenu, None),
             (Popover::AppMenu("a".into()), None),
+            (Popover::Project, None),
         ] {
             let mut state = state(&["a"], &[window(1, "a")], None);
             assert!(state.open(popover));
@@ -1066,7 +1098,7 @@ mod tests {
     fn a_click_ends_where_it_began() {
         let mut state = state(&["a", "b"], &[], None);
         for (target, action) in [
-            (Launcher, UiAction::OpenLauncher),
+            (Launcher, UiAction::Toggle(Popover::Launcher)),
             (Tray, UiAction::OpenTray),
             (Controls, UiAction::Toggle(Popover::ControlCenter)),
             (Clock, UiAction::Toggle(Popover::Calendar)),
@@ -1195,6 +1227,28 @@ mod tests {
         assert_eq!(state.phase(), DockPhase::AutoHidden);
         state.set_menu_open(true);
         assert_eq!(state.phase(), DockPhase::Visible);
+    }
+
+    /// Every change in the settings can be seen on the dock.
+    #[test]
+    fn the_settings_hold_the_dock_up() {
+        for mode in [VisibilityMode::DodgeActive, VisibilityMode::AutoHide] {
+            let mut state = state(&["a"], &[], None);
+            state.set_mode(mode);
+            state.set_environment(false, true);
+            settle(&mut state);
+            assert!(state.is_fully_hidden());
+            state.set_held(true);
+            settle(&mut state);
+            assert_eq!(state.phase(), DockPhase::Visible);
+            state.leave_grace_elapsed();
+            assert_eq!(state.phase(), DockPhase::Visible);
+            state.set_held(false);
+            assert_eq!(state.phase(), DockPhase::AutoHidden);
+            state.set_held(true);
+            state.set_environment(true, true);
+            assert_eq!(state.phase(), DockPhase::FullscreenHidden, "a film wins");
+        }
     }
 
     #[test]

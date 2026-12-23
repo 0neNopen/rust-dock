@@ -81,6 +81,9 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Notifications Reality (Windows 11):** Unpackaged `.exe` processes cannot access `UserNotificationListener` without Sparse MSIX Package Identity. Phase 2 provides a 1-click `Notifications` (`Win+N`) trigger inside `CalendarPopover`; full native Glass Notification interception is explicitly scoped to optional Phase 3 Sparse MSIX packaging.
 - **Win+X / Power Menu Reality:** `Win+X` is reserved by `explorer.exe` (`RegisterHotKey` fails without `WH_KEYBOARD_LL`, which is banned). Phase 2 delivers a 100% Clear Liquid Glass Power Menu triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock AND via configurable **`Alt+X`** (`RegisterHotKey`), sharing a unified `ui/glass_menu.rs` component with Dock App right-click context menus. Destructive `Restart` and `Shut down` actions require a 2-click inline confirmation.
 - **Z-order from top to bottom:** Active overlay (`Launcher` / `ControlCenter` / `Calendar` / `GlassMenu` / `Project` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
+- **Alt Hotkeys & Focus:** After `Alt+Space` / `Alt+X` / `Alt+P`, a lone `Alt` release opens the menu of the app in front. Mask it with an unassigned key (`system_controls::mask_alt_key`), but only AFTER the popover has opened: sent earlier, it costs the dock the right to call `SetForegroundWindow`.
+- **Frame Pacing Across Windows:** Each swap chain that calls `Present(1)` waits for its own vsync, so Dock + Settings together would drop to 30 fps. Only the last window drawn for a frame waits (`Renderer::set_waiting`), the others use `Present(0)`.
+- **Modern Standby Sleep Safety (`platform/system_controls.rs`):** Always check `GetPwrCapabilities` before calling `SetSuspendState(false, false, false)`. On Modern Standby (`AoAc == true`) or S3-less laptops where Hibernate is enabled, `SetSuspendState` silently performs S4 Hibernate (feeling like a shutdown). Use `WM_SYSCOMMAND(SC_MONITORPOWER, 2)` on those systems so Windows enters instant S0 sleep.
 - **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`, mouse only — NEVER global keyboard Raw Input!) strictly while a non-activating popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search), use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL` or `WH_KEYBOARD_LL`.**
 
 ### Rule 2: Bulletproof Primary-Monitor Fullscreen Detection (Chromium/Brave Safe)
@@ -89,6 +92,7 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 
 ### Rule 3: Crash-Safe Windows Taskbar Hiding & Grounded Bottom Layout
 - `TaskbarGuard` hides `Shell_TrayWnd` ONLY after the detached trampoline watchdog (`rust-dock-watchdog.exe --taskbar-watchdog <dock_pid>`) signals `Ready`.
+- Bring `Shell_TrayWnd` back with `SW_SHOWNA`: `SW_SHOW` gives it the focus, which hides a dodging dock and takes the keyboard away from Settings.
 - Always restores `Shell_TrayWnd` on clean exit, panic hook, `WM_QUERYENDSESSION`/`WM_ENDSESSION` (re-recording `HIDDEN = true` if shutdown is cancelled), and process crash/kill (`< 60 ms`).
 - **Work-area note:** `rust-dock` intentionally does NOT mutate global `SPI_SETWORKAREA` (which risks corrupting app window placement if crashed). For full-height maximized windows with zero 48px bottom gap, pair `hide_windows_taskbar = true` with Windows' native *"Automatically hide the taskbar"* setting — `rust-dock` then sits grounded at `bottom_margin_dip` (default `6.0 DIP`) from the physical screen bottom while maximized apps use the full 1920×1200 display.
 
@@ -101,7 +105,7 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Bounded WinRT Async (`windows-future`):** NEVER block the UI message loop on WinRT `IAsyncOperation` (`Radio::GetRadiosAsync`, `Radio::SetStateAsync`, SMTC). Run on a dedicated lightweight worker thread with `AsyncOperationCompletedHandler` + `Condvar::wait_timeout` (e.g. 2–3s timeout) + `op.Cancel()` on shutdown.
 - **Core Audio (`IAudioEndpointVolume`):** Initialize COM audio endpoint on-demand or via lightweight notification callback (zero polling!); handle default audio device changes (`IMMNotificationClient`) cleanly without crashing when headphones plug/unplug.
 - **WMI Brightness (`WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`):** Execute on the system worker thread (never on the UI thread, as WMI COM calls take 10–40ms); debounce slider drags (`~30ms`) and gracefully hide/disable brightness slider if WMI returns unsupported (desktop/external monitors).
-- **App Indexer (`platform/launcher.rs`):** Scan `%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs`, `%APPDATA%\Microsoft\Windows\Start Menu\Programs`, and `shell:AppsFolder` UWP/MSIX entries asynchronously at `THREAD_PRIORITY_BELOW_NORMAL` into a compact in-memory list (`< 1 MB`), refreshing lazily on demand — zero startup freeze!
+- **App Indexer (`platform/launcher_index.rs`):** Scan `%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs`, `%APPDATA%\Microsoft\Windows\Start Menu\Programs`, and `shell:AppsFolder` UWP/MSIX entries asynchronously at `THREAD_PRIORITY_BELOW_NORMAL` into a compact in-memory list (`< 1 MB`), refreshing lazily on demand — zero startup freeze!
 - **Idle Working-Set Trim:** Keep throttled `SetProcessWorkingSetSize(-1, -1)` 3s after idle settle (min 30s cooldown), including right after closing Control Center, Launcher, or Settings GUI!
 
 ---
@@ -132,7 +136,8 @@ D:\rust-dock\
     │   ├── dock_state.rs               # Pinned + running reconciliation, hover, auto-hide, popovers
     │   ├── calendar.rs                 # Pure-Rust monthly calendar grid math (zero date crates)
     │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Battery/Media)
-    │   └── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid/search state
+    │   ├── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid/search state
+    │   └── settings_state.rs           # (Phase 2B) Settings pages: presets, sliders, toggles, hotkey fields
     ├── ui/
     │   ├── mod.rs
     │   ├── theme.rs                    # Clear Liquid Glass palette, adaptive ink & DIP tokens
@@ -168,6 +173,6 @@ D:\rust-dock\
         ├── display_project.rs          # (Phase 2B) Native QueryDisplayConfig / SetDisplayConfig wrapper
         ├── launcher_index.rs           # (Phase 2B) Async Start Menu .lnk + UWP/MSIX app indexer
         ├── audio_wave.rs               # (Phase 3 opt-in) WASAPI Loopback + auto-sleep liquid wave DSP
-        ├── clipboard.rs                # (Phase 3 opt-in) AddClipboardFormatListener ring buffer
+        ├── clipboard.rs                # (Phase 2B) Text to & from the clipboard; (Phase 3 opt-in) ring buffer
         └── airpods_ble.rs              # (Phase 3) Passive Apple Continuity 0x004C BLE battery parser
 ```

@@ -560,11 +560,11 @@ fn launch_directory<'a>(path: &'a str, aumid: Option<&str>) -> Option<&'a Path> 
     let is_shortcut = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
-    if is_shortcut || aumid.is_some_and(|id| !id.is_empty()) {
+    // Neither is there one for a web page or a page of the settings.
+    if is_shortcut || !path.is_absolute() || aumid.is_some_and(|id| !id.is_empty()) {
         return None;
     }
     path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
 }
 
 /// Something for the shell to start.
@@ -811,7 +811,9 @@ mod tests {
         assert_eq!(launch_directory(exe, Some("Family!App")), None);
         assert_eq!(launch_directory("C:\\Desktop\\Game.lnk", None), None);
         assert_eq!(launch_directory("C:\\Desktop\\Game.LNK", None), None);
-        assert_eq!(launch_directory("editor.exe", None), None);
+        for elsewhere in ["editor.exe", "ms-settings:about", "https://a.b/c?q=1"] {
+            assert_eq!(launch_directory(elsewhere, None), None);
+        }
     }
 
     #[test]

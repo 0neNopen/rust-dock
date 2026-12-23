@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::config::VisibilityMode;
+use crate::config::{Config, VisibilityMode};
 use crate::core::dock_state::Popover;
 
 /// An `HWND` value, kept as an integer so that core code stays platform-free.
@@ -16,6 +16,9 @@ pub enum Surface {
     ControlCenter,
     Calendar,
     Menu,
+    Project,
+    Launcher,
+    Settings,
 }
 
 /// A key that something above the dock takes from the app with the focus.
@@ -27,6 +30,29 @@ pub enum Key {
     Down,
     Left,
     Right,
+}
+
+/// A key that went down in a window of ours that has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KeyPress {
+    /// The virtual key code of Windows.
+    pub code: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub win: bool,
+}
+
+/// A hotkey from the settings. It works in every app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    PowerMenu,
+    Launcher,
+    Project,
+}
+
+impl Shortcut {
+    pub const ALL: [Self; 3] = [Self::PowerMenu, Self::Launcher, Self::Project];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +69,8 @@ pub enum TimerId {
     IdleTrim,
     /// The minute on the clock is over.
     Clock,
+    /// The settings have not changed for a moment, so they can be written.
+    SaveConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +79,7 @@ pub enum TrayCommand {
     SetMode(VisibilityMode),
     ToggleTaskbar,
     ToggleAutostart,
+    OpenSettings,
     OpenConfig,
     ReloadConfig,
     Exit,
@@ -87,8 +116,22 @@ pub enum AppEvent {
     TimeChanged,
     /// A key went down anywhere (only while something above the dock needs it).
     Key(Key),
-    /// The hotkey of the power menu.
-    PowerMenuKey,
+    Shortcut(Shortcut),
+    /// The next three come only from windows that take the focus.
+    Typed(Surface, char),
+    KeyDown(Surface, KeyPress),
+    /// The user works with an ordinary window of ours.
+    Activated(Surface),
+    /// The user went on in another window.
+    Deactivated(Surface),
+    /// An ordinary window was moved to a monitor with another DPI.
+    DpiChanged(Surface),
+    /// The user closes the window with Alt+F4 or from the taskbar.
+    CloseRequested(Surface),
+    /// A control of the settings window was moved. The dock follows at once.
+    ConfigPreviewChanged(Box<Config>),
+    /// The mouse wheel, in notches. Away from the user is positive.
+    Wheel(Surface, f32),
     TrayMenu,
     Timer(TimerId),
     SessionEnding,
@@ -109,7 +152,6 @@ pub enum UiAction {
         from: usize,
         to: usize,
     },
-    OpenLauncher,
     /// Shows the tray icons that Windows hides.
     OpenTray,
     /// Opens what a button stands for, or closes it again.

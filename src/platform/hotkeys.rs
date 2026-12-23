@@ -1,5 +1,7 @@
 //! Keys that work although the dock never has the focus.
 
+use std::fmt;
+
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -8,7 +10,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_UP,
 };
 
-use crate::core::events::{AppEvent, Key};
+use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
 
 /// The keys of a menu. Their identifiers begin at 1.
 const KEYS: [(Key, VIRTUAL_KEY); 6] = [
@@ -20,13 +22,14 @@ const KEYS: [(Key, VIRTUAL_KEY); 6] = [
     (Key::Right, VK_RIGHT),
 ];
 
-/// The identifier of the hotkey for the power menu.
-pub const POWER_MENU: i32 = 16;
+/// The identifier of the first hotkey from the settings.
+const FIRST_SHORTCUT: usize = 16;
 
 /// What the `wParam` of `WM_HOTKEY` stands for.
 pub fn event_of(id: usize) -> Option<AppEvent> {
-    if id == POWER_MENU as usize {
-        return Some(AppEvent::PowerMenuKey);
+    if let Some(index) = id.checked_sub(FIRST_SHORTCUT) {
+        let shortcut = Shortcut::ALL.get(index)?;
+        return Some(AppEvent::Shortcut(*shortcut));
     }
     let (key, _) = KEYS.get(id.checked_sub(1)?)?;
     Some(AppEvent::Key(*key))
@@ -126,6 +129,52 @@ impl Hotkey {
     }
 }
 
+impl Hotkey {
+    /// The hotkey that was just pressed. `None` while a key is missing, or if it
+    /// cannot be a hotkey.
+    pub fn of(press: KeyPress) -> Option<Self> {
+        let modifiers = [
+            (press.ctrl, "Ctrl+"),
+            (press.alt, "Alt+"),
+            (press.shift, "Shift+"),
+            (press.win, "Win+"),
+        ];
+        let held = modifiers.iter().filter(|(is_held, _)| *is_held);
+        let mut text: String = held.map(|(_, name)| *name).collect();
+        text.push_str(&key_name(VIRTUAL_KEY(press.code))?);
+        Self::parse(&text)
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for (modifier, name) in [
+            (MOD_CONTROL, "Ctrl+"),
+            (MOD_ALT, "Alt+"),
+            (MOD_SHIFT, "Shift+"),
+            (MOD_WIN, "Win+"),
+        ] {
+            if (self.modifiers & modifier).0 != 0 {
+                f.write_str(name)?;
+            }
+        }
+        f.write_str(&key_name(self.key).unwrap_or_default())
+    }
+}
+
+/// The opposite of `key_code`.
+fn key_name(key: VIRTUAL_KEY) -> Option<String> {
+    let letter = u8::try_from(key.0).ok().map(char::from);
+    match letter {
+        _ if key == VK_SPACE => Some("Space".to_owned()),
+        Some(letter @ ('A'..='Z' | '0'..='9')) => Some(letter.to_string()),
+        _ => {
+            let number = key.0.checked_sub(VK_F1.0)? + 1;
+            (number <= 24).then(|| format!("F{number}"))
+        }
+    }
+}
+
 fn key_code(name: &str) -> Option<VIRTUAL_KEY> {
     if name == "space" {
         return Some(VK_SPACE);
@@ -161,6 +210,72 @@ impl Drop for GlobalHotkey {
         unsafe {
             let _ = UnregisterHotKey(Some(self.window), self.id);
         }
+    }
+}
+
+/// Why a hotkey from the settings does not work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Problem {
+    NotAHotkey,
+    /// Another app has it, or Windows itself.
+    Taken,
+}
+
+/// The hotkeys from the settings, in the order of `Shortcut::ALL`.
+#[derive(Default)]
+pub struct Shortcuts([Entry; Shortcut::ALL.len()]);
+
+#[derive(Default)]
+struct Entry {
+    text: String,
+    /// `None` without a hotkey, or with a problem.
+    _key: Option<GlobalHotkey>,
+    problem: Option<Problem>,
+}
+
+impl Entry {
+    fn new(window: HWND, id: i32, text: &str) -> Self {
+        let register = || {
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            let hotkey = Hotkey::parse(text).ok_or(Problem::NotAHotkey)?;
+            let key = GlobalHotkey::register(window, id, hotkey);
+            key.map(Some).map_err(|_| Problem::Taken)
+        };
+        let result = register();
+        Self {
+            text: text.to_owned(),
+            problem: result.as_ref().err().copied(),
+            _key: result.unwrap_or_default(),
+        }
+    }
+}
+
+impl Shortcuts {
+    /// Takes the hotkeys that are wanted now. An empty text stands for none.
+    pub fn sync(&mut self, window: HWND, wanted: [&str; Shortcut::ALL.len()]) {
+        let entries = self.0.iter_mut().zip(wanted);
+        let mut changed: Vec<_> = entries
+            .enumerate()
+            .filter(|(_, (entry, text))| entry.text != *text || entry.problem.is_some())
+            .map(|(index, (entry, text))| (index, std::mem::take(entry), entry, text))
+            .collect();
+        // First, or two that are exchanged would be in the way of each other.
+        for (_, old, ..) in &mut changed {
+            old._key = None;
+        }
+        for (index, old, entry, text) in changed {
+            *entry = Entry::new(window, (FIRST_SHORTCUT + index) as i32, text);
+            if let Some(problem) = entry.problem.filter(|_| old.text != text) {
+                tracing::warn!(?problem, text, "a hotkey does not work");
+            }
+        }
+    }
+
+    pub fn problem(&self, shortcut: Shortcut) -> Option<Problem> {
+        let index = Shortcut::ALL.iter().position(|known| *known == shortcut);
+        self.0[index?].problem
     }
 }
 
@@ -205,6 +320,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hotkeys_are_recorded_from_the_keyboard() {
+        let press = |code: u16, ctrl, shift, alt, win| KeyPress {
+            code,
+            ctrl,
+            shift,
+            alt,
+            win,
+        };
+        let text = |press| Hotkey::of(press).map(|hotkey| hotkey.to_string());
+        for (press, expected) in [
+            (press(0x20, false, false, true, false), "Alt+Space"),
+            (press(0x58, false, false, true, false), "Alt+X"),
+            (press(0x4B, true, true, true, true), "Ctrl+Alt+Shift+Win+K"),
+            (press(0x74, true, true, false, false), "Ctrl+Shift+F5"),
+            (press(0x87, false, false, false, true), "Win+F24"),
+            (press(0x30, true, false, false, false), "Ctrl+0"),
+        ] {
+            assert_eq!(text(press).as_deref(), Some(expected));
+            // The settings read what was recorded.
+            assert_eq!(Hotkey::parse(expected), Hotkey::of(press));
+        }
+        for press in [
+            press(0x12, false, false, true, false), // Alt is not released yet.
+            press(0x58, false, false, false, false),
+            press(0x58, false, true, false, false),
+            press(0x0D, false, false, true, false),
+            press(0x26, true, false, false, false),
+        ] {
+            assert_eq!(text(press), None);
+        }
+        // Whatever the user has typed into the file, it is shown in one form.
+        let shown = Hotkey::parse(" shift + control+ f5 ").unwrap().to_string();
+        assert_eq!(shown, "Ctrl+Shift+F5");
+    }
+
     fn is_free(key: VIRTUAL_KEY) -> bool {
         // SAFETY: plain calls. The key is given back at once.
         unsafe {
@@ -246,15 +397,44 @@ mod tests {
         let _live = live_test_lock();
         let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
         let hotkey = Hotkey::parse("Ctrl+Alt+Shift+F22").unwrap();
-        let register = || GlobalHotkey::register(window.hwnd(), POWER_MENU, hotkey);
+        let register = || GlobalHotkey::register(window.hwnd(), 16, hotkey);
         let first = register().unwrap();
         // The setting may be loaded again. The same key works once more then.
         drop(first);
         let second = register().unwrap();
         let elsewhere = OverlayWindow::new(Surface::Popover, Rc::default()).unwrap();
-        assert!(GlobalHotkey::register(elsewhere.hwnd(), POWER_MENU, hotkey).is_err());
+        assert!(GlobalHotkey::register(elsewhere.hwnd(), 16, hotkey).is_err());
         drop(second);
-        assert!(GlobalHotkey::register(elsewhere.hwnd(), POWER_MENU, hotkey).is_ok());
+        assert!(GlobalHotkey::register(elsewhere.hwnd(), 16, hotkey).is_ok());
+    }
+
+    #[test]
+    fn the_settings_decide_which_hotkeys_are_taken() {
+        let _live = live_test_lock();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let (first, second) = ("Ctrl+Alt+Shift+F20", "Ctrl+Alt+Shift+F21");
+        let mut shortcuts = Shortcuts::default();
+        let mut sync = |wanted| {
+            shortcuts.sync(window.hwnd(), wanted);
+            Shortcut::ALL.map(|shortcut| shortcuts.problem(shortcut))
+        };
+        let (taken, wrong) = (Some(Problem::Taken), Some(Problem::NotAHotkey));
+        assert_eq!(sync(["", " ", ""]), [None; 3], "all are switched off");
+        assert_eq!(sync([first, "", "Alt"]), [None, None, wrong]);
+        assert_eq!(sync([first, first, second]), [None, taken, None]);
+        // Two of them change places.
+        assert_eq!(sync([second, "", first]), [None; 3]);
+        assert_eq!(sync(["", second, first]), [None; 3]);
+        // Another app has it for a while.
+        let elsewhere = OverlayWindow::new(Surface::Popover, Rc::default()).unwrap();
+        let hotkey = Hotkey::parse("Ctrl+Alt+Shift+F22").unwrap();
+        let other = GlobalHotkey::register(elsewhere.hwnd(), 1, hotkey).unwrap();
+        let wanted = ["Ctrl+Alt+Shift+F22", "", ""];
+        assert_eq!(sync(wanted), [taken, None, None]);
+        drop(other);
+        assert_eq!(sync(wanted), [None; 3], "it is asked for again");
+        drop(shortcuts);
+        assert!(GlobalHotkey::register(elsewhere.hwnd(), 1, hotkey).is_ok());
     }
 
     #[test]
@@ -262,8 +442,9 @@ mod tests {
         assert_eq!(event_of(1), Some(AppEvent::Key(Key::Escape)));
         let keys: Vec<_> = (1..=6).filter_map(event_of).collect();
         assert_eq!(keys, KEYS.map(|(key, _)| AppEvent::Key(key)));
-        assert_eq!(event_of(POWER_MENU as usize), Some(AppEvent::PowerMenuKey));
-        for unknown in [0, 7, 99] {
+        let shortcuts: Vec<_> = (16..=18).filter_map(event_of).collect();
+        assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
+        for unknown in [0, 7, 15, 19, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

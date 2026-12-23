@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 
@@ -11,7 +12,7 @@ use crate::platform::window::{cursor_position, EventQueue};
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign};
 use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::Painter;
-use crate::ui::popover::{Buttons, Placement, PopoverWindow};
+use crate::ui::popover::{Placement, PopoverWindow, Selection};
 use crate::ui::theme;
 
 /// What a choice does.
@@ -35,6 +36,17 @@ pub enum Command {
     TogglePin,
     CloseWindows,
 }
+
+impl Command {
+    /// Whether a slip of the pointer would cost work that is not saved.
+    fn needs_confirmation(self) -> bool {
+        matches!(self, Self::Restart | Self::ShutDown)
+    }
+}
+
+/// Two clicks that are closer than this are one double click. The second one was not
+/// made because of what the menu says after the first.
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 /// One line of a menu, or the buttons that stand side by side in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,11 +239,9 @@ impl Layout {
 struct Page {
     entries: Vec<Entry>,
     layout: Layout,
-    /// By index. The keys move what the pointer has marked, and the other way
-    /// round.
-    buttons: Buttons<usize>,
-    /// Where the pointer was seen last, in pixels.
-    pointer: Option<(i32, i32)>,
+    selection: Selection,
+    /// The button that is waiting for its second click, and since when.
+    armed: Option<(usize, Instant)>,
 }
 
 impl Page {
@@ -239,8 +249,8 @@ impl Page {
         Self {
             entries,
             layout,
-            buttons: Buttons::default(),
-            pointer: None,
+            selection: Selection::default(),
+            armed: None,
         }
     }
 
@@ -248,36 +258,62 @@ impl Page {
         self.layout.choices[index].command
     }
 
-    fn chosen(&self) -> Option<Command> {
-        self.buttons.hovered().map(|index| self.command(index))
+    /// Changes what is chosen. A button that is not chosen any more needs two clicks
+    /// again.
+    fn select<T>(&mut self, change: impl FnOnce(&mut Selection) -> T) -> T {
+        let result = change(&mut self.selection);
+        let chosen = self.selection.chosen();
+        self.armed = self.armed.filter(|(index, _)| chosen == Some(*index));
+        result
     }
 
-    /// Returns whether something looks different.
-    fn moved(&mut self, pointer: (i32, i32), on: Option<usize>) -> bool {
-        // Windows also reports a pointer that rests, as soon as the menu opens
-        // below it. That was not a choice, and Enter must not confirm it.
-        if self.pointer.replace(pointer) == Some(pointer) {
-            return false;
+    /// Returns what a click or Enter does. The first one on a button that needs two
+    /// of them only arms it.
+    fn confirm(&mut self, index: usize, now: Instant) -> Option<Command> {
+        let command = self.command(index);
+        if command.needs_confirmation() {
+            let armed = self.armed.replace((index, now));
+            let (_, since) = armed.filter(|(armed, _)| *armed == index)?;
+            if now.duration_since(since) < DOUBLE_CLICK {
+                return None;
+            }
         }
-        self.buttons.moved(on)
+        Some(command)
     }
 
     /// Returns what Enter has confirmed.
-    fn key(&mut self, key: Key) -> Option<Command> {
+    fn key(&mut self, key: Key, now: Instant) -> Option<Command> {
+        let chosen = self.selection.chosen();
         match key {
-            Key::Enter => return self.chosen(),
+            Key::Enter => return self.confirm(chosen?, now),
             Key::Escape => {}
             Key::Up | Key::Down | Key::Left | Key::Right => {
-                let next = self.layout.step(self.buttons.hovered(), key);
-                self.buttons.moved(next);
+                let next = self.layout.step(chosen, key);
+                self.select(|selection| selection.choose(next));
             }
         }
         None
     }
 
+    fn is_armed(&self, index: usize) -> bool {
+        self.armed.is_some_and(|(armed, _)| armed == index)
+    }
+
+    /// What the line below the buttons says about the chosen one.
+    fn hint(&self) -> Option<Cow<'_, str>> {
+        let (index, _) = self.selection.active()?;
+        let choice = &self.layout.choices[index];
+        choice.symbol?;
+        Some(if self.is_armed(index) {
+            format!("Click again to {}", choice.label).into()
+        } else {
+            (&*choice.label).into()
+        })
+    }
+
     fn draw(&self, painter: &mut Painter, glass: &Glass) {
         let (layout, ink, s) = (&self.layout, painter.ink, painter.s);
-        let active = self.buttons.active();
+        let active = self.selection.active();
         let state = |index: usize| active.filter(|(on, _)| *on == index);
         let choices = || layout.choices.iter().enumerate();
 
@@ -294,7 +330,6 @@ impl Page {
             painter.canvas.rule(rule);
         }
 
-        let mut named = None;
         for (index, choice) in choices() {
             let area = &choice.area;
             let Some(symbol) = choice.symbol else {
@@ -305,16 +340,23 @@ impl Page {
             };
             let (x, y) = (area.center_x(), area.center_y());
             let circle = painter.square(x, y, BUTTON_DIAMETER);
+            if self.is_armed(index) {
+                painter.badge(symbol, &circle, 18.0, theme::ACCENT_RED);
+                if let Some((_, true)) = state(index) {
+                    painter.highlight(&circle, circle.w / 2.0, false);
+                }
+                continue;
+            }
             painter.canvas.recess(&circle, circle.w / 2.0);
             if let Some((_, is_pressed)) = state(index) {
                 painter.highlight(&circle, circle.w / 2.0, is_pressed);
-                named = Some(&*choice.label);
             }
             let square = painter.square(x, y, 18.0);
             painter.canvas.symbol(symbol, &square, ink.primary);
         }
-        if let Some((line, hint)) = &layout.hint {
-            painter.caption(named.unwrap_or(hint), line, TextAlign::Center);
+        if let Some((line, all)) = &layout.hint {
+            let hint = self.hint().unwrap_or((*all).into());
+            painter.caption(&hint, line, TextAlign::Center);
         }
     }
 }
@@ -361,7 +403,8 @@ impl GlassMenu {
                 let mut page = Page::new(entries, layout);
                 let bounds = self.window.bounds();
                 let cursor = cursor_position();
-                page.pointer = cursor.map(|(x, y)| (x - bounds.left, y - bounds.top));
+                let cursor = cursor.map(|(x, y)| (x - bounds.left, y - bounds.top));
+                page.selection = Selection::around(cursor);
                 self.page = Some(page);
             }
         }
@@ -381,7 +424,7 @@ impl GlassMenu {
     pub fn press(&mut self, x: i32, y: i32) {
         let on = self.hit_test(x, y);
         if let Some(page) = &mut self.page {
-            page.buttons.press(on);
+            page.select(|selection| selection.press(on));
         }
     }
 
@@ -389,32 +432,33 @@ impl GlassMenu {
     pub fn moved(&mut self, x: i32, y: i32) -> bool {
         let on = self.hit_test(x, y);
         let page = self.page.as_mut();
-        page.is_some_and(|page| page.moved((x, y), on))
+        page.is_some_and(|page| page.select(|selection| selection.moved((x, y), on)))
     }
 
     /// Returns what was clicked.
     pub fn release(&mut self, x: i32, y: i32) -> Option<Command> {
         let on = self.hit_test(x, y);
         let page = self.page.as_mut()?;
-        let index = page.buttons.release(on)?;
-        Some(page.command(index))
+        let index = page.select(|selection| selection.release(on))?;
+        page.confirm(index, Instant::now())
     }
 
     /// Returns whether something looks different.
     pub fn left(&mut self) -> bool {
-        self.page.as_mut().is_some_and(|page| page.buttons.left())
+        let page = self.page.as_mut();
+        page.is_some_and(|page| page.select(Selection::left))
     }
 
     /// The pointer was taken away in the middle of a press.
     pub fn cancel(&mut self) {
         if let Some(page) = &mut self.page {
-            page.buttons.cancel();
+            page.selection.cancel();
         }
     }
 
     /// Follows the arrow keys, and returns what Enter has confirmed.
     pub fn key(&mut self, key: Key) -> Option<Command> {
-        self.page.as_mut()?.key(key)
+        self.page.as_mut()?.key(key, Instant::now())
     }
 
     pub fn tick(&mut self, dt: f32) {
@@ -586,39 +630,44 @@ mod tests {
         assert_eq!(Layout::new(&power_menu(), &place(96, 1200, 1.0)).scale, 1.0);
     }
 
+    fn chosen(page: &Page) -> Option<Command> {
+        let chosen = page.selection.chosen();
+        chosen.map(|index| page.command(index))
+    }
+
     #[test]
     fn arrow_keys_reach_everything_and_start_over() {
-        let mut page = page(power_menu());
+        let (mut page, now) = (page(power_menu()), Instant::now());
         let count = page.layout.choices.len();
         assert_eq!(count, 8 + 2 + 5 + 5 + 1);
-        assert_eq!(page.chosen(), None, "nothing is chosen in advance");
+        assert_eq!(chosen(&page), None, "nothing is chosen in advance");
         for index in (0..count).chain([0, 1]) {
-            assert_eq!(page.key(Key::Down), None);
-            assert_eq!(page.buttons.hovered(), Some(index));
+            assert_eq!(page.key(Key::Down, now), None);
+            assert_eq!(page.selection.chosen(), Some(index));
         }
-        page.key(Key::Up);
-        page.key(Key::Up);
-        assert_eq!(page.chosen(), Some(Command::ShowDesktop), "backwards");
-        page.key(Key::Up);
-        assert_eq!(page.chosen(), Some(Command::ShutDown));
+        page.key(Key::Up, now);
+        page.key(Key::Up, now);
+        assert_eq!(chosen(&page), Some(Command::ShowDesktop), "backwards");
+        page.key(Key::Up, now);
+        assert_eq!(chosen(&page), Some(Command::ShutDown));
 
         let mut page = super::tests::page(app_menu(true, 1));
-        page.key(Key::Up);
-        assert_eq!(page.chosen(), Some(Command::CloseWindows), "from the end");
+        page.key(Key::Up, now);
+        assert_eq!(chosen(&page), Some(Command::CloseWindows), "from the end");
     }
 
     #[test]
     fn left_and_right_stay_among_the_buttons() {
-        let mut page = page(power_menu());
-        page.key(Key::Right);
-        assert_eq!(page.chosen(), None);
-        page.key(Key::Down);
+        let (mut page, now) = (page(power_menu()), Instant::now());
+        page.key(Key::Right, now);
+        assert_eq!(chosen(&page), None);
+        page.key(Key::Down, now);
         for key in [Key::Right, Key::Left] {
-            page.key(key);
-            assert_eq!(page.buttons.hovered(), Some(0), "an item is not in a row");
+            page.key(key, now);
+            assert_eq!(page.selection.chosen(), Some(0), "an item is not in a row");
         }
         let lock = index_of(&page, Command::Lock);
-        page.buttons.moved(Some(lock));
+        page.selection.choose(Some(lock));
         for expected in [
             Command::Sleep,
             Command::SignOut,
@@ -626,40 +675,111 @@ mod tests {
             Command::ShutDown,
             Command::ShutDown,
         ] {
-            page.key(Key::Right);
-            assert_eq!(page.chosen(), Some(expected));
+            page.key(Key::Right, now);
+            assert_eq!(chosen(&page), Some(expected));
         }
         for _ in 0..6 {
-            page.key(Key::Left);
+            page.key(Key::Left, now);
         }
-        assert_eq!(page.chosen(), Some(Command::Lock));
+        assert_eq!(chosen(&page), Some(Command::Lock));
     }
 
     #[test]
     fn enter_confirms_what_is_chosen_and_nothing_else() {
-        let mut page = page(app_menu(false, 1));
-        assert_eq!(page.key(Key::Enter), None);
-        page.key(Key::Down);
-        page.key(Key::Down);
-        assert_eq!(page.key(Key::Enter), Some(Command::TogglePin));
-        assert_eq!(page.key(Key::Escape), None, "that is not a choice");
+        let (mut page, now) = (page(app_menu(false, 1)), Instant::now());
+        assert_eq!(page.key(Key::Enter, now), None);
+        page.key(Key::Down, now);
+        page.key(Key::Down, now);
+        assert_eq!(page.key(Key::Enter, now), Some(Command::TogglePin));
+        assert_eq!(page.key(Key::Escape, now), None, "that is not a choice");
     }
 
-    /// The menu may open below the pointer. Enter would then shut the PC down.
+    const SECOND: Duration = Duration::from_secs(1);
+
     #[test]
-    fn a_pointer_that_rests_chooses_nothing() {
-        let mut page = page(power_menu());
-        page.pointer = Some((90, 500));
-        assert!(!page.moved((90, 500), Some(3)));
-        assert_eq!(page.chosen(), None);
-        assert!(page.moved((91, 500), Some(3)));
-        assert_eq!(page.buttons.hovered(), Some(3));
-        // The keys win until the pointer moves again.
-        page.key(Key::Down);
-        assert!(!page.moved((91, 500), Some(3)));
-        assert_eq!(page.buttons.hovered(), Some(4));
-        assert!(page.moved((91, 501), Some(3)));
-        assert_eq!(page.buttons.hovered(), Some(3));
+    fn restart_and_shut_down_need_a_second_click() {
+        let start = Instant::now();
+        for (command, hint) in [
+            (Command::Restart, "Click again to Restart"),
+            (Command::ShutDown, "Click again to Shut down"),
+        ] {
+            let mut page = page(power_menu());
+            let index = index_of(&page, command);
+            page.select(|selection| selection.choose(Some(index)));
+            let name = page.hint().unwrap().into_owned();
+            assert!(!page.is_armed(index) && hint.ends_with(&name));
+            assert_eq!(page.confirm(index, start), None);
+            assert!(page.is_armed(index));
+            assert_eq!(page.hint().unwrap(), hint);
+            assert_eq!(page.confirm(index, start + SECOND), Some(command));
+        }
+        for command in [Command::Lock, Command::Sleep, Command::SignOut] {
+            let mut page = page(power_menu());
+            let index = index_of(&page, command);
+            assert_eq!(page.confirm(index, start), Some(command), "one is enough");
+        }
+    }
+
+    /// Nobody has read the warning between the two clicks of a double click.
+    #[test]
+    fn a_double_click_is_no_confirmation() {
+        let (mut page, start) = (page(power_menu()), Instant::now());
+        let index = index_of(&page, Command::ShutDown);
+        page.select(|selection| selection.choose(Some(index)));
+        let mut now = start;
+        for _ in 0..5 {
+            assert_eq!(page.confirm(index, now), None);
+            now += Duration::from_millis(150);
+        }
+        now += DOUBLE_CLICK;
+        assert_eq!(page.confirm(index, now), Some(Command::ShutDown));
+    }
+
+    #[test]
+    fn whatever_else_is_chosen_disarms_the_button() {
+        let start = Instant::now();
+        let menu = || {
+            let mut page = page(power_menu());
+            let index = index_of(&page, Command::ShutDown);
+            page.select(|selection| selection.moved((200, 560), Some(index)));
+            assert_eq!(page.confirm(index, start), None);
+            // It is still the same button.
+            page.select(|selection| selection.moved((201, 560), Some(index)));
+            assert!(page.is_armed(index));
+            (page, index)
+        };
+        type Leave = fn(&mut Page, usize, Instant);
+        let ways: [Leave; 5] = [
+            |page, index, _| {
+                page.select(|selection| selection.moved((160, 560), Some(index - 1)));
+            },
+            |page, _, _| {
+                page.select(|selection| selection.moved((100, 590), None));
+            },
+            |page, _, _| {
+                page.select(Selection::left);
+            },
+            |page, _, now| {
+                page.key(Key::Left, now);
+            },
+            // The other button has to be armed itself.
+            |page, index, now| {
+                page.select(|selection| selection.choose(Some(index - 1)));
+                assert_eq!(page.confirm(index - 1, now), None);
+            },
+        ];
+        for leave in ways {
+            let (mut page, index) = menu();
+            leave(&mut page, index, start + SECOND);
+            assert!(!page.is_armed(index));
+            page.select(|selection| selection.choose(Some(index)));
+            assert_eq!(page.hint().unwrap(), "Shut down");
+            assert_eq!(page.confirm(index, start + 2 * SECOND), None);
+        }
+        // The keys work in the same way.
+        let (mut page, _) = menu();
+        let confirmed = page.key(Key::Enter, start + SECOND);
+        assert_eq!(confirmed, Some(Command::ShutDown));
     }
 
     #[test]
@@ -697,8 +817,23 @@ mod tests {
             assert_eq!(menu.release(x, y), None, "without a press");
             assert!(menu.left() && !menu.left());
 
+            // The menu only names a command, and not even that after one click here.
+            menu.show(&renderer, &place, power_menu()).unwrap();
+            let layout = Layout::new(&power_menu(), &place);
+            let mut choices = layout.choices.iter();
+            let button = choices.find(|choice| choice.command == Command::ShutDown);
+            let area = button.unwrap().area;
+            let (x, y) = ((area.center_x() * k) as i32, (area.center_y() * k) as i32);
+            menu.press(x, y);
+            assert_eq!(menu.release(x, y), None);
+            menu.render(&mut renderer).unwrap();
+
             menu.hide();
             assert!(!menu.window().is_open() && !menu.window().has_gpu_resources());
+            menu.show(&renderer, &place, power_menu()).unwrap();
+            let armed = menu.page.as_ref().unwrap().armed;
+            assert_eq!(armed, None, "closing forgets the first click");
+            menu.hide();
             assert!(!menu.moved(x, y + 1));
             assert_eq!(menu.key(Key::Down), None);
             menu.render(&mut renderer).unwrap();

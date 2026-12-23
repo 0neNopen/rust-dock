@@ -25,6 +25,39 @@ impl ColorRgba {
         Self { a, ..self }
     }
 
+    /// Between this color and another one. Keeps the alpha.
+    fn mixed(self, other: Self, share: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * share;
+        Self {
+            r: mix(self.r, other.r),
+            g: mix(self.g, other.g),
+            b: mix(self.b, other.b),
+            a: self.a,
+        }
+    }
+
+    /// What is seen where this color covers an opaque one.
+    fn over(self, below: Self) -> Self {
+        below.mixed(self, self.a)
+    }
+
+    /// The contrast of two opaque colors, as defined by the WCAG.
+    fn contrast(self, other: Self) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let light = |color: Self| {
+            let (r, g, b) = (linear(color.r), linear(color.g), linear(color.b));
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(self), light(other));
+        a.max(b) / a.min(b)
+    }
+
     /// How bright the color looks, from 0 to 1. Ignores the alpha.
     pub fn luminance(self) -> f32 {
         0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
@@ -58,6 +91,12 @@ pub const GLASS_SHEEN: [ColorRgba; 3] = [
     ColorRgba::hex(0xFFFFFF, 0.08),
     ColorRgba::hex(0xFFFFFF, 0.0),
     ColorRgba::hex(0xFFFFFF, 0.03),
+];
+/// The upper edge of a layer in the settings. `Layer::gleam` scales it.
+pub const GLASS_GLEAM: [ColorRgba; 3] = [
+    ColorRgba::hex(0xFFFFFF, 1.0),
+    ColorRgba::hex(0xFFFFFF, 0.4),
+    ColorRgba::hex(0xFFFFFF, 0.0),
 ];
 /// An engraved line: dark on its left side, light on its right side.
 pub const GLASS_SEPARATOR: [ColorRgba; 2] = [
@@ -175,6 +214,85 @@ impl Ink {
 const BRIGHT_TINT: f32 = 0.55;
 const DENSE_TINT: f32 = 0.25;
 
+/// How dense the smoked glass of the settings is, and how much it blurs. Bright and
+/// colorful places behind it stay a soft light. Text behind it dissolves.
+const DIALOG_OPACITY: f32 = 0.70;
+pub const DIALOG_BLUR: f32 = 14.0;
+
+/// A film of glass on the pane of a dialog.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layer {
+    pub fill: ColorRgba,
+    /// The line all around it.
+    pub line: ColorRgba,
+    /// How much white light its upper edge catches.
+    pub gleam: f32,
+}
+
+impl Layer {
+    const fn new(fill: ColorRgba, line: ColorRgba, gleam: f32) -> Self {
+        Self { fill, line, gleam }
+    }
+}
+
+/// What lies on the pane of a dialog. Light and shade tell the layers apart, not
+/// colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layers {
+    pub sidebar: Layer,
+    /// Rows that belong together.
+    pub card: Layer,
+    /// The chosen one of several, or a button. On the sidebar, a card or a well.
+    pub plate: Layer,
+    /// Cut into a card: a field, or the ground of a few options.
+    pub well: Layer,
+    /// Below the pointer.
+    pub wash: ColorRgba,
+    /// The bright or dark rim of what is chosen, or typed into.
+    pub rim: ColorRgba,
+}
+
+impl Layers {
+    /// On dark glass, which carries light ink.
+    const SMOKE: Self = {
+        const fn white(a: f32) -> ColorRgba {
+            ColorRgba::hex(0xFFFFFF, a)
+        }
+        Self {
+            sidebar: Layer::new(white(0.04), white(0.14), 0.24),
+            card: Layer::new(white(0.04), white(0.07), 0.22),
+            plate: Layer::new(white(0.10), white(0.10), 0.30),
+            well: Layer::new(ColorRgba::hex(0x000000, 0.20), white(0.10), 0.0),
+            wash: white(0.05),
+            rim: white(0.65),
+        }
+    };
+    /// On bright glass, which carries dark ink. Its films are a bit less than white:
+    /// brighter than the glass above a dark window, where it turns gray, but still
+    /// there above a white one.
+    const FROST: Self = {
+        const fn black(a: f32) -> ColorRgba {
+            ColorRgba::hex(0x000000, a)
+        }
+        Self {
+            sidebar: Layer::new(ColorRgba::hex(0xEEEEEE, 0.45), black(0.08), 0.90),
+            card: Layer::new(ColorRgba::hex(0xF0F0F0, 0.50), black(0.07), 0.90),
+            plate: Layer::new(ColorRgba::hex(0xFFFFFF, 0.80), black(0.10), 0.90),
+            well: Layer::new(black(0.07), black(0.10), 0.0),
+            wash: black(0.045),
+            rim: black(0.35),
+        }
+    };
+
+    pub fn of(ink: &Ink) -> Self {
+        if ink.primary.luminance() > 0.5 {
+            Self::SMOKE
+        } else {
+            Self::FROST
+        }
+    }
+}
+
 /// How all glass looks. It follows the settings while the dock runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlassStyle {
@@ -212,6 +330,59 @@ impl GlassStyle {
             b: lift(self.tint.b),
             a: (self.tint.a + DENSER).min(0.85),
         }
+    }
+
+    /// The pane of a window full of text, and the ink on it. The pane has the hue of
+    /// the tint, and is as dark or bright as the text needs. The ink that was chosen
+    /// for clear glass does not matter here.
+    pub fn dialog(&self) -> (ColorRgba, Ink) {
+        /// Of small text, as the WCAG wants it.
+        const CONTRAST: f32 = 4.5;
+        let mut pane = self.tint.with_alpha(DIALOG_OPACITY);
+        let white = ColorRgba::hex(0xFFFFFF, 1.0);
+        let black = ColorRgba::hex(0x000000, 1.0);
+        let is_bright = pane.luminance() > BRIGHT_TINT;
+        // The desktop that is worst for the ink, and the way out.
+        let (ink, desktop, better) = if is_bright {
+            (Ink::DARK, black, white)
+        } else {
+            (Ink::LIGHT, white, black)
+        };
+        // What text stands on, from the bottom to the top.
+        let layers = Layers::of(&ink);
+        let (sidebar, card) = (layers.sidebar.fill, layers.card.fill);
+        let (plate, well, wash) = (layers.plate.fill, layers.well.fill, layers.wash);
+        let titles: [&[ColorRgba]; 6] = [
+            &[],
+            &[sidebar, wash],
+            &[sidebar, plate],
+            &[card, plate],
+            &[card, well, wash],
+            &[card, well, plate],
+        ];
+        let notes: [&[ColorRgba]; 4] = [&[], &[sidebar], &[card], &[card, well]];
+        let is_readable = |pane: ColorRgba, text: ColorRgba, places: &[&[ColorRgba]]| {
+            places.iter().all(|films| {
+                let glass = pane.over(desktop);
+                let below = films.iter().fold(glass, |below, film| film.over(below));
+                text.over(below).contrast(below) >= CONTRAST
+            })
+        };
+        while !is_readable(pane, ink.primary, &titles) && pane != better.with_alpha(pane.a) {
+            pane = pane.mixed(better, 0.08);
+        }
+        // Small text is as quiet as it can be.
+        let mut share = 0.66;
+        let secondary = |share: f32| ink.primary.with_alpha(ink.primary.a * share);
+        while !is_readable(pane, secondary(share), &notes) && share < 1.0 {
+            share += 0.02;
+        }
+        let ink = Ink {
+            secondary: secondary(share.min(1.0)),
+            halo: ink.halo.with_alpha(0.0),
+            ..ink
+        };
+        (pane, ink)
     }
 
     /// The ink for panes that show a live blur, or for opaque ones.
@@ -285,10 +456,21 @@ pub const ZONE_PAD_X: f32 = 14.0;
 pub const PANE_RADIUS: f32 = 20.0;
 pub const CALENDAR_WIDTH: f32 = 312.0;
 pub const GLASS_MENU_WIDTH: f32 = 236.0;
+pub const PROJECT_POPOVER_WIDTH: f32 = 276.0;
 /// Between the dock and what a click opens above it. The scale does not change it.
 pub const POPOVER_GAP: f32 = 10.0;
 /// Between the largest icon and a live preview.
 pub const PREVIEW_GAP: f32 = 8.0;
+
+/// The launcher is as high as this, or less on a low monitor.
+pub const LAUNCHER_WIDTH: f32 = 580.0;
+pub const LAUNCHER_MAX_HEIGHT: f32 = 440.0;
+
+/// The settings, an ordinary window. It is less high on a low monitor.
+pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (760.0, 540.0);
+pub const SETTINGS_SIDEBAR_WIDTH: f32 = 190.0;
+/// The corners that Windows 11 gives to every window.
+pub const WINDOW_RADIUS: f32 = 8.0;
 
 pub const CONTROL_CENTER_WIDTH: f32 = 348.0;
 /// Between the cards of the Control Center.
@@ -309,11 +491,18 @@ pub const FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const FONT_FALLBACK: &str = "Segoe UI";
 pub const FONT_SIZE_LABEL: f32 = 12.5;
 pub const FONT_SIZE_CAPTION: f32 = 11.0;
+/// The name of a page in the settings.
+pub const FONT_SIZE_TITLE: f32 = 17.0;
 /// The clock in the calendar.
 pub const FONT_SIZE_HEADLINE: f32 = 28.0;
 /// The clock on the island, which gets smaller together with the dock.
 pub const FONT_SIZE_TIME: f32 = 14.5;
 pub const FONT_SIZE_DATE: f32 = 12.0;
+/// What is typed, and the result of a sum.
+pub const FONT_SIZE_INPUT: f32 = 15.0;
+/// The names below the icons of the launcher, in two lines at most.
+pub const FONT_SIZE_APP: f32 = 11.5;
+pub const LINE_HEIGHT_APP: f32 = 15.0;
 
 #[cfg(test)]
 mod tests {
@@ -552,6 +741,188 @@ mod tests {
                 let best = contrast(dark(glass), glass).max(contrast(dark(light), light));
                 assert!(best >= wanted, "{tint} at {opacity} on {step}: {best}");
             }
+        }
+    }
+
+    /// What is seen of films above a gray desktop, from the bottom to the top.
+    fn stacked(films: &[ColorRgba], desktop: f32) -> ColorRgba {
+        let desktop = ColorRgba {
+            r: desktop,
+            g: desktop,
+            b: desktop,
+            a: 1.0,
+        };
+        films.iter().fold(desktop, |below, film| film.over(below))
+    }
+
+    fn contrast_on(films: &[ColorRgba], ink: ColorRgba, desktop: f32) -> f32 {
+        let below = stacked(films, desktop);
+        ink.over(below).contrast(below)
+    }
+
+    #[test]
+    fn contrast_is_measured_like_the_wcag_does() {
+        let (white, black) = (ColorRgba::hex(0xFFFFFF, 1.0), ColorRgba::hex(0, 1.0));
+        assert!((white.contrast(black) - 21.0).abs() < 0.01);
+        assert_eq!(black.contrast(white), white.contrast(black));
+        // The usual example of a gray that just passes on white.
+        let gray = ColorRgba::hex(0x767676, 1.0);
+        assert!((4.5..4.6).contains(&white.contrast(gray)));
+        assert_eq!(stacked(&[white.with_alpha(0.25)], 0.2).g, 0.4);
+    }
+
+    fn every_tint() -> Vec<u32> {
+        let steps = [0x00, 0x33, 0x66, 0x99, 0xCC, 0xFF];
+        let mut tints = vec![GLASS_TINT_RGB, 0x64748B, 0x8C8C8C, 0x8D8D8D, 0x1A2A4A];
+        for r in steps {
+            for g in steps {
+                tints.extend(steps.map(|b| r << 16 | g << 8 | b));
+            }
+        }
+        tints
+    }
+
+    /// The desktop breathes through the settings. They are no opaque slab.
+    #[test]
+    fn dialogs_are_smoked_glass() {
+        assert!((12.0..=14.0).contains(&DIALOG_BLUR));
+        for rgb in every_tint() {
+            let (pane, ink) = style(rgb, 0.06, TextColorMode::Auto).dialog();
+            assert!((0.66..=0.70).contains(&pane.a), "#{rgb:06X}: {}", pane.a);
+            let through = |desktop| stacked(&[pane], desktop).luminance();
+            assert!(through(1.0) - through(0.0) >= 0.299, "#{rgb:06X}");
+            assert_eq!(ink.shadow(1.0).a, 0.0, "it needs no outline");
+        }
+    }
+
+    /// A window full of text has to be readable with every tint that the user can
+    /// choose in it, on each of its layers, whatever lies behind.
+    #[test]
+    fn dialogs_are_readable_with_every_tint() {
+        for rgb in every_tint() {
+            for mode in [
+                TextColorMode::Auto,
+                TextColorMode::Dark,
+                TextColorMode::Light,
+            ] {
+                let (pane, ink) = style(rgb, 0.06, mode).dialog();
+                let Layers {
+                    sidebar,
+                    card,
+                    plate,
+                    well,
+                    wash,
+                    ..
+                } = Layers::of(&ink);
+                let films = |films: &[ColorRgba]| [&[pane], films].concat();
+                let titles = [
+                    films(&[]),
+                    films(&[sidebar.fill]),
+                    films(&[sidebar.fill, wash]),
+                    films(&[sidebar.fill, plate.fill]),
+                    films(&[card.fill]),
+                    films(&[card.fill, plate.fill]),
+                    films(&[card.fill, well.fill]),
+                    films(&[card.fill, well.fill, wash]),
+                    films(&[card.fill, well.fill, plate.fill]),
+                ];
+                let notes = [
+                    films(&[]),
+                    films(&[sidebar.fill]),
+                    films(&[card.fill]),
+                    films(&[card.fill, well.fill]),
+                ];
+                // The worst case is a desktop that is white, or black, everywhere.
+                for desktop in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let check = |films: &[ColorRgba], ink, wanted| {
+                        let contrast = contrast_on(films, ink, desktop);
+                        let place = &films[1..];
+                        assert!(
+                            contrast >= wanted,
+                            "#{rgb:06X} on {desktop}: {contrast} on {place:?}"
+                        );
+                    };
+                    for place in &titles {
+                        check(place, ink.primary, 4.5);
+                    }
+                    for place in &notes {
+                        check(place, ink.secondary, 4.5);
+                    }
+                    // Something in between, like most windows and photos.
+                    if (0.25..=0.75).contains(&desktop) {
+                        check(&films(&[card.fill]), ink.primary, 6.5);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window shows which tint was chosen.
+    #[test]
+    fn dialogs_keep_the_hue_of_the_tint() {
+        let pane = |rgb| style(rgb, 0.2, TextColorMode::Auto).dialog().0;
+        let near = |color: ColorRgba, rgb: u32| {
+            let wanted = ColorRgba::hex(rgb, 1.0);
+            let off = (color.r - wanted.r).abs() + (color.g - wanted.g).abs();
+            off + (color.b - wanted.b).abs() < 0.01
+        };
+        for rgb in [GLASS_TINT_RGB, 0xFFFFFF, 0x101016] {
+            assert!(near(pane(rgb), rgb), "{:?}", pane(rgb));
+        }
+        let (midnight, forest, wine) = (pane(0x1A2A4A), pane(0x1C3A30), pane(0x40202C));
+        assert!(midnight.b > midnight.r + 0.08);
+        assert!(forest.g > forest.r + 0.04);
+        assert!(wine.r > wine.g + 0.05);
+    }
+
+    /// Light and shade make the layers of a dialog, but no color does.
+    #[test]
+    fn the_layers_of_a_dialog_are_restrained() {
+        let (white, black) = (0xFFFFFF, 0x000000);
+        let (smoke, frost) = (Layers::of(&Ink::LIGHT), Layers::of(&Ink::DARK));
+        assert_ne!(smoke, frost);
+        assert_eq!(smoke.sidebar.line, ColorRgba::hex(white, 0.14));
+        assert_eq!(frost.sidebar.line, ColorRgba::hex(black, 0.08));
+        assert_eq!(smoke.rim, ColorRgba::hex(white, 0.65));
+        assert_eq!(frost.rim, ColorRgba::hex(black, 0.35));
+        for (layers, desktop) in [(smoke, 0.1), (frost, 0.9)] {
+            let Layers {
+                sidebar,
+                card,
+                plate,
+                well,
+                wash,
+                rim,
+            } = layers;
+            for layer in [sidebar, card, plate, well] {
+                assert!(layer.line.a <= 0.16, "a line, but no outline: {layer:?}");
+                for color in [layer.fill, layer.line] {
+                    assert!(color.r == color.g && color.g == color.b, "{color:?}");
+                }
+            }
+            assert!(rim.r == rim.g && rim.g == rim.b);
+            // All that lies on the glass catches light. What is cut into it does not.
+            for layer in [sidebar, card, plate] {
+                assert!(layer.gleam > 0.0);
+            }
+            assert_eq!(well.gleam, 0.0);
+            let base = stacked(&[sidebar.fill], desktop).r;
+            let lift = |film: ColorRgba| (stacked(&[sidebar.fill, film], desktop).r - base).abs();
+            assert!(lift(plate.fill) > lift(wash), "the pointer is quieter");
+            assert!(lift(wash) > 0.02, "but it can be seen");
+        }
+    }
+
+    /// White glass is gray above a black window. What lies on it is brighter there, and
+    /// a bit darker above a white one, so it can be seen on both.
+    #[test]
+    fn frosted_layers_can_be_seen_on_every_desktop() {
+        let (pane, ink) = style(0xFFFFFF, 0.18, TextColorMode::Dark).dialog();
+        let layers = Layers::of(&ink);
+        for film in [layers.sidebar.fill, layers.card.fill] {
+            let lift = |desktop| stacked(&[pane, film], desktop).r - stacked(&[pane], desktop).r;
+            assert!(lift(0.0) > 0.08, "{}", lift(0.0));
+            assert!((-0.05..-0.02).contains(&lift(1.0)), "{}", lift(1.0));
         }
     }
 

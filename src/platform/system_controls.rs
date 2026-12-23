@@ -35,8 +35,8 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS,
-    ES_DISPLAY_REQUIRED, SYSTEM_POWER_STATUS,
+    GetPwrCapabilities, GetSystemPowerStatus, SetSuspendState, SetThreadExecutionState,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_HYBRID_SHUTDOWN, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
@@ -685,17 +685,35 @@ pub fn lock_screen() {
     log_failure("cannot lock the PC", unsafe { LockWorkStation() });
 }
 
+/// Modern Standby (S0) PCs have no S3 sleep: calling `SetSuspendState(false, ..)`
+/// while Hibernate is enabled silently puts them into S4 Hibernate (which powers
+/// off and boots back up like a shutdown). Turning the display off enters S0 sleep.
+fn prefers_display_off_sleep(aoac: bool, system_s3: bool) -> bool {
+    aoac || !system_s3
+}
+
+fn modern_standby_only() -> bool {
+    let mut capabilities = SYSTEM_POWER_CAPABILITIES::default();
+    // SAFETY: `capabilities` is an initialized out struct for the call.
+    if unsafe { GetPwrCapabilities(&mut capabilities) } {
+        prefers_display_off_sleep(capabilities.AoAc, capabilities.SystemS3)
+    } else {
+        false
+    }
+}
+
 /// Puts the PC to sleep. Returns at once.
 pub fn sleep(window: WindowId) {
     std::thread::spawn(move || {
         std::thread::sleep(SLEEP_DELAY);
-        // Returns only after the PC has woken up.
-        let Err(error) = suspend() else {
-            return;
-        };
-        // PCs with Modern Standby know no other sleep. They fall asleep when their
-        // display turns off.
-        tracing::debug!(%error, "turning the display off instead");
+        if !modern_standby_only() {
+            // Returns only after the PC has woken up.
+            match suspend() {
+                Ok(()) => return,
+                Err(error) => tracing::debug!(%error, "turning the display off instead"),
+            }
+        }
+        // PCs with Modern Standby fall into S0 sleep when their display turns off.
         const TURN_OFF: isize = 2;
         let command = WPARAM(SC_MONITORPOWER as usize);
         // SAFETY: posting to a window that is gone fails harmlessly.
@@ -815,11 +833,6 @@ pub fn show_desktop() {
 pub fn mask_alt_key() {
     const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
     press(&[UNASSIGNED]);
-}
-
-/// Opens the Start menu.
-pub fn open_start_menu() {
-    press(&[VK_LWIN]);
 }
 
 /// A flag that is set as long as this exists.
@@ -1169,6 +1182,28 @@ mod tests {
             start.elapsed() < Duration::from_secs(1),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn modern_standby_uses_display_off_instead_of_hibernate() {
+        // Modern Standby (AoAc) and S3-less laptops must avoid SetSuspendState
+        // so Windows enters S0 sleep rather than silently hibernating (S4).
+        assert!(prefers_display_off_sleep(true, false));
+        assert!(prefers_display_off_sleep(true, true));
+        assert!(prefers_display_off_sleep(false, false));
+        // Classic desktop/laptop with S3 and no Modern Standby uses SetSuspendState.
+        assert!(!prefers_display_off_sleep(false, true));
+    }
+
+    #[test]
+    fn power_capabilities_can_be_queried() {
+        let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+        // SAFETY: `caps` is a valid out struct for `GetPwrCapabilities`.
+        assert!(unsafe { GetPwrCapabilities(&mut caps) });
+        assert_eq!(
+            modern_standby_only(),
+            prefers_display_off_sleep(caps.AoAc, caps.SystemS3)
         );
     }
 }

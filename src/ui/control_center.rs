@@ -28,6 +28,8 @@ pub const ARTWORK_KEY: &str = "\0artwork";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
     Screenshot,
+    /// Opens the choices for a second display.
+    Project,
     Settings,
     Wifi,
     /// Opens the list of networks.
@@ -44,7 +46,6 @@ pub enum Control {
     Brightness,
     Mute,
     Volume,
-    Customize,
 }
 
 impl Control {
@@ -127,6 +128,7 @@ fn bluetooth_detail(radio: Radio) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
     Screenshot,
+    Project,
     Settings,
     Wifi,
     Bluetooth,
@@ -137,19 +139,18 @@ enum Card {
     Brightness,
     Volume,
     Battery,
-    Customize,
 }
 
 /// The rows from top to bottom, with their heights. The cards of a row share its
 /// width equally.
 const ROWS: [(f32, &[Card]); 7] = [
-    (36.0, &[Card::Screenshot, Card::Settings]),
+    (36.0, &[Card::Screenshot, Card::Project]),
     (56.0, &[Card::Wifi, Card::Bluetooth]),
     (52.0, &[Card::KeepAwake, Card::Lock, Card::Sleep]),
     (72.0, &[Card::Media]),
     (44.0, &[Card::Brightness]),
     (44.0, &[Card::Volume]),
-    (36.0, &[Card::Battery, Card::Customize]),
+    (36.0, &[Card::Battery, Card::Settings]),
 ];
 
 /// The cards that not every PC or user has.
@@ -237,6 +238,7 @@ impl Layout {
         let mut add = |control, area| self.parts.push((control, area));
         match card {
             Card::Screenshot => add(Control::Screenshot, *rect),
+            Card::Project => add(Control::Project, *rect),
             Card::Settings => add(Control::Settings, *rect),
             Card::Wifi | Card::Bluetooth => {
                 let (switch, more) = if card == Card::Wifi {
@@ -266,7 +268,6 @@ impl Layout {
                 add(Control::Volume, slider(rect, s).area);
             }
             Card::Battery => {}
-            Card::Customize => add(Control::Customize, *rect),
         }
     }
 
@@ -630,13 +631,13 @@ impl Panel {
             let on = |control| active.filter(|(hover, _)| *hover == control);
             let whole = match card {
                 Card::Screenshot => on(Control::Screenshot),
+                Card::Project => on(Control::Project),
                 Card::Settings => on(Control::Settings),
                 Card::Wifi => on(Control::Wifi),
                 Card::Bluetooth => on(Control::Bluetooth),
                 Card::KeepAwake => on(Control::KeepAwake),
                 Card::Lock => on(Control::Lock),
                 Card::Sleep => on(Control::Sleep),
-                Card::Customize => on(Control::Customize),
                 Card::Media | Card::Brightness | Card::Volume | Card::Battery => None,
             };
             if let Some((_, is_pressed)) = whole {
@@ -662,6 +663,7 @@ impl Panel {
                     let badge = Some(theme::ACCENT_GREEN);
                     painter.button(rect, Symbol::Screenshot, badge, "Screenshot");
                 }
+                Card::Project => painter.button(rect, Symbol::Project, None, "Project"),
                 Card::Settings => painter.button(rect, Symbol::Settings, None, "Settings"),
                 Card::Wifi => {
                     let (symbol, detail) = (wifi_symbol(status), wifi_detail(status));
@@ -707,7 +709,6 @@ impl Panel {
                         painter.battery(rect, battery);
                     }
                 }
-                Card::Customize => painter.button(rect, Symbol::Sliders, None, "Customize"),
             }
         }
     }
@@ -841,6 +842,7 @@ mod tests {
     use crate::platform::icons::IconImage;
     use crate::platform::media::Artwork;
     use crate::platform::{live_test_lock, OleGuard};
+    use crate::ui::compositor::TextStyle;
     use crate::ui::popover::tests::place;
     use std::sync::Arc;
 
@@ -861,6 +863,7 @@ mod tests {
     };
     const CONTROLS: [Control; 16] = [
         Control::Screenshot,
+        Control::Project,
         Control::Settings,
         Control::Wifi,
         Control::Networks,
@@ -875,7 +878,6 @@ mod tests {
         Control::Brightness,
         Control::Mute,
         Control::Volume,
-        Control::Customize,
     ];
 
     fn every_combination() -> impl Iterator<Item = Modules> {
@@ -921,13 +923,35 @@ mod tests {
         }
     }
 
-    /// The tray has a button of its own on the dock.
+    /// The tray has a button of its own on the dock, and Settings sits in the footer.
     #[test]
     fn the_top_row_has_two_equal_pills() {
+        for dpi in [96, 120, 144] {
+            let layout = Layout::new(EVERYTHING, &place(dpi, 1200, 1.0));
+            let top = layout.cards.iter().filter(|(_, rect)| rect.y == 0.0);
+            let (cards, widths): (Vec<_>, Vec<_>) = top.map(|(card, rect)| (*card, rect.w)).unzip();
+            assert_eq!(cards, [Card::Screenshot, Card::Project]);
+            let half = (348.0 - 8.0) / 2.0;
+            let pixel = 96.0 / dpi as f32;
+            assert!(widths.iter().all(|width| (width - half).abs() <= pixel));
+        }
+    }
+
+    #[test]
+    fn no_button_is_too_narrow_for_its_name() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
         let layout = Layout::new(EVERYTHING, &place(96, 1200, 1.0));
-        let top = layout.cards.iter().filter(|(_, rect)| rect.y == 0.0);
-        let top: Vec<_> = top.map(|(card, rect)| (*card, rect.w)).collect();
-        assert_eq!(top, [(Card::Screenshot, 170.0), (Card::Settings, 170.0)]);
+        for (card, name) in [
+            (Card::Screenshot, "Screenshot"),
+            (Card::Project, "Project"),
+            (Card::Settings, "Settings"),
+        ] {
+            let width = renderer.measure(name, TextStyle::Label);
+            let room = Painter::button_room(&layout.card(card).unwrap(), 1.0);
+            assert!(width <= room, "{name}: {width} of {room}");
+        }
     }
 
     #[test]
@@ -946,7 +970,7 @@ mod tests {
         };
         assert_eq!(height(desktop), 256.0);
         let layout = Layout::new(desktop, &place(96, 1200, 1.0));
-        assert_eq!(layout.card(Card::Customize).unwrap().w, 348.0);
+        assert_eq!(layout.card(Card::Settings).unwrap().w, 348.0);
         assert_eq!(layout.card(Card::Battery), None);
     }
 

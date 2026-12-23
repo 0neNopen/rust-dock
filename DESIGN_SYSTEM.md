@@ -48,8 +48,9 @@
 | `GLASS_OPAQUE_FALLBACK` | alpha `0.96` | Fallback opacity when live blur is unavailable |
 | `GLASS_EDGE_DARK` | `#000000` @ `0.18` | Subtle outer 1px separation hairline (restrained so bright backgrounds never show harsh dark outlines) |
 | `GLASS_RIM` | `#FFFFFF` @ `0.42` / `0.14` / `0.24` | Inner 1px specular rim: top / sides / bottom |
-| `GLASS_RIM_PILL_CONTROL` | `#FFFFFF` @ `0.48` / `0.20` / `0.30` | Crisp liquid-glass rim on modular Control Center / Calendar / GlassMenu pills |
+| `GLASS_RIM_PILL_CONTROL` | `#FFFFFF` @ `0.48` / `0.20` / `0.30` | Crisp liquid-glass rim on modular Control Center / Calendar / GlassMenu pills and on the Launcher search field |
 | `GLASS_SHEEN` | `#FFFFFF` @ `0.08` / `0.0` / `0.03` | Vertical sheen inside the pane: top / middle / bottom |
+| `GLASS_GLEAM` | `#FFFFFF` @ `1.00` / `0.40` / `0.0`, scaled by `Layer::gleam` | Specular light on the upper `1px` edge of every Settings layer; it ends where the round corners end |
 | `SHADOW` / `SHADOW_TILE` | `#000000` @ `0.30` (`18 DIP` blur, `y=6`) / `#000000` @ `0.20` (`8 DIP` blur, `y=2`) | Ambient shadow for large panes vs tight per-card shadow for modular Control Center pills |
 | `GLASS_SEPARATOR` | `#000000` @ `0.16` + `#FFFFFF` @ `0.16` | Engraved divider (`height = 30 DIP`) |
 | `CARD_HIGHLIGHT` / `CARD_EDGE` | `#F5F5F7` @ `0.10` / `#000000` @ `0.16` | Hovered preview/launcher/control card |
@@ -58,12 +59,23 @@
 | `TEXT_SECONDARY` | `#A1A1A6` @ `1.00` | Subtitles, secondary Control Center labels (SSID, "Off") |
 | `TEXT_ON_GLASS` | `#F5F5F7` @ `0.92` | Inactive labels directly on clear glass |
 | `DOT_ACTIVE` / `DOT_RUNNING` | `#F5F5F7` @ `0.95` / `0.50` | Active (`4 DIP`) / background (`3.5 DIP`) running dots |
-| `ACCENT_BLUE` | `#0A84FF` @ `1.00` | Active Wi-Fi / Bluetooth toggle badge, active slider fill, Launcher focus ring |
+| `ACCENT_BLUE` | `#0A84FF` @ `1.00` | Functional states only: active Wi-Fi / Bluetooth badge, switches that are on, active slider fill, text caret, keyboard `Tab` focus ring, active display arrangement. Never the resting edge of a tab, card, swatch or field |
 | `ACCENT_GREEN` | `#30D158` @ `1.00` | Charging battery, Screenshot badge, healthy AirPods ring |
 | `ACCENT_AMBER` | `#FF9F0A` @ `1.00` | Battery `< 30%` warning |
-| `ACCENT_RED` | `#FF453A` @ `1.00` | Close hover / critical battery `< 15%` |
+| `ACCENT_RED` | `#FF453A` @ `1.00` | Close hover / critical battery `< 15%` / armed `Restart` & `Shut down` |
 
 **Default Backdrop Effect:** `BACKDROP_BLUR = 3.5 DIP` (user-tunable `2.0..=8.0 DIP`, multiplied by DPI scale) and `BACKDROP_SATURATION = 1.25`.
+
+**Settings: Smoked Liquid Glass.** The pane of the Settings window uses `DIALOG_OPACITY = 0.70` and `DIALOG_BLUR = 14 DIP`, so bright and colorful wallpapers stay visible as soft light while text behind it dissolves. `GlassStyle::dialog` moves the tint toward black (or white) and picks the secondary ink until all text has a contrast of at least `4.5:1` on every layer, even above a desktop that is entirely white or black. Light and shade tell the layers apart (`Layers`), never colors:
+
+| Layer | Smoked glass (light ink) | Frosted glass (dark ink) | Usage |
+| :--- | :--- | :--- | :--- |
+| `sidebar` | `#FFFFFF` @ `0.04`, line `#FFFFFF` @ `0.14` | `#EEEEEE` @ `0.45`, line `#000000` @ `0.08` | Floating pane, `8 DIP` away from the window edges, `14 DIP` corners |
+| `card` | `#FFFFFF` @ `0.04`, line `#FFFFFF` @ `0.07` | `#F0F0F0` @ `0.50`, line `#000000` @ `0.07` | Groups of rows, preset tiles |
+| `plate` | `#FFFFFF` @ `0.10`, line `#FFFFFF` @ `0.10` | `#FFFFFF` @ `0.80`, line `#000000` @ `0.10` | Active tab, chosen segment, buttons |
+| `well` | `#000000` @ `0.20`, line `#FFFFFF` @ `0.10` | `#000000` @ `0.07`, line `#000000` @ `0.10` | Text fields, ground of segments (no gleam) |
+| `wash` | `#FFFFFF` @ `0.05` | `#000000` @ `0.045` | Hover, always quieter than what is chosen |
+| `rim` | `#FFFFFF` @ `0.65`, `1.25 DIP` | `#000000` @ `0.35`, `1.25 DIP` | Chosen preset (plus a check badge), field that is typed into, thin line outside of the blue keyboard focus ring |
 
 ---
 
@@ -94,7 +106,7 @@
 | `PROJECT_POPOVER_WIDTH` | `276.0` | Clear Liquid-Glass Display Projection popover (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`, `More Display settings`) |
 | `CONTROL_PILL_RADIUS` | `18.0` (sliders: full pill `h/2`) | Crisp Liquid Glass capsules matching Simple Island aesthetic |
 | `LAUNCHER_WIDTH × MAX_H` | `580.0 × 440.0` | Centered Liquid Glass search + app grid (`y >= 240 DIP`, clamped cleanly above Dock) |
-| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Clean two-pane Control Panel window (`190 DIP` left sidebar + scrollable controls + 1-click theme presets + live preview) |
+| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Smoked Liquid Glass Control Panel window (floating inset sidebar that ends at `190 DIP` + page title with a one-line subtitle + scrollable cards + 1-click theme presets + live preview) |
 
 ### Typography
 - **Font Family:** `Segoe UI Variable Text` (`Segoe UI` fallback).

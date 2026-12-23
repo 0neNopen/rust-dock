@@ -7,6 +7,11 @@ use crate::ui::theme::{self, ColorRgba, Ink};
 
 pub const WHITE: ColorRgba = ColorRgba::hex(0xFFFFFF, 1.0);
 
+/// Around the symbol and the label of a button.
+const BUTTON_PAD: f32 = 10.0;
+const BUTTON_ICON: f32 = 20.0;
+const BUTTON_GAP: f32 = 7.0;
+
 /// Draws in the scale of its popover.
 pub struct Painter<'a, 'b> {
     pub canvas: &'a mut Canvas<'b>,
@@ -40,6 +45,18 @@ impl<'a, 'b> Painter<'a, 'b> {
             .text(text, rect, TextStyle::Caption, align, color);
     }
 
+    /// Where the next letter goes. It has sharp edges, and is always equally wide.
+    pub fn caret(&mut self, x: f32, y: f32, height: f32) {
+        const WIDTH: f32 = 2.0;
+        let (width, height) = (WIDTH * self.s, height * self.s);
+        let line = RectF::new(x, y - height / 2.0, width, height);
+        let line = self.canvas.on_pixels(&line);
+        // Two edges that are rounded on their own can be a pixel further apart.
+        let still = self.canvas.on_pixels(&RectF::new(0.0, 0.0, width, height));
+        let line = RectF::new(line.x, line.y, still.w, still.h);
+        self.canvas.mark(&line, 0.0, theme::ACCENT_BLUE);
+    }
+
     /// Marks what is under the pointer, below the rim of its card.
     pub fn highlight(&mut self, rect: &RectF, radius: f32, is_pressed: bool) {
         self.canvas.highlight(rect, radius);
@@ -61,11 +78,16 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.canvas.plain_symbol(symbol, &square, WHITE);
     }
 
+    /// How wide the label of a button can be on this card.
+    pub fn button_room(card: &RectF, s: f32) -> f32 {
+        card.w - (2.0 * BUTTON_PAD + BUTTON_ICON + BUTTON_GAP) * s
+    }
+
     /// A symbol and a label, together in the middle of the card.
     pub fn button(&mut self, card: &RectF, symbol: Symbol, badge: Option<ColorRgba>, label: &str) {
-        const ICON: f32 = 20.0;
-        let (icon, gap) = (ICON * self.s, 7.0 * self.s);
-        let room = card.w - 20.0 * self.s - icon - gap;
+        const ICON: f32 = BUTTON_ICON;
+        let (icon, gap) = (ICON * self.s, BUTTON_GAP * self.s);
+        let room = Self::button_room(card, self.s);
         let width = self.canvas.label_width(label).min(room);
         let x = card.center_x() - (icon + gap + width) / 2.0;
         let (center_x, center_y) = (x + icon / 2.0, card.center_y());

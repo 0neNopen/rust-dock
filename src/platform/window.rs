@@ -8,15 +8,20 @@ use std::sync::Once;
 
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
     SetWindowRgn, HRGN, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_DIFF, RGN_OR,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -24,20 +29,24 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, KillTimer, LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_ARROW, MA_NOACTIVATE, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN,
-    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsIconic, IsWindow, KillTimer, LoadCursorW, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
+    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WHEEL_DELTA, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMECHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_SYSMENU,
 };
 
 use super::{hotkeys, taskbar, win_tracker};
-use crate::core::events::{AppEvent, Surface, TimerId};
+use crate::core::events::{AppEvent, KeyPress, Surface, TimerId};
 use crate::core::geometry::RectPx;
 
 /// Posted by the icon worker when results are waiting.
@@ -62,12 +71,15 @@ pub struct EventQueue(RefCell<VecDeque<AppEvent>>);
 impl EventQueue {
     pub fn push(&self, event: AppEvent) {
         let mut queue = self.0.borrow_mut();
-        if let (Some(AppEvent::PointerMove(last, ..)), AppEvent::PointerMove(next, ..)) =
-            (queue.back(), &event)
-        {
-            if last == next {
-                queue.pop_back();
+        let is_outdated = match (queue.back(), &event) {
+            (Some(AppEvent::PointerMove(last, ..)), AppEvent::PointerMove(next, ..)) => {
+                last == next
             }
+            (Some(AppEvent::ConfigPreviewChanged(_)), AppEvent::ConfigPreviewChanged(_)) => true,
+            _ => false,
+        };
+        if is_outdated {
+            queue.pop_back();
         }
         queue.push_back(event);
     }
@@ -161,9 +173,25 @@ struct WindowState {
     queue: Rc<EventQueue>,
     /// `None` for a click-through window, which reports no pointer events.
     surface: Option<Surface>,
+    kind: Kind,
+    /// Where a dialog can be moved: its first rows, without the button on the
+    /// right. In pixels.
+    drag_area: Cell<(i32, i32)>,
+    /// The first half of a character that comes in two messages.
+    half_typed: Cell<Option<u16>>,
     /// `TrackMouseEvent` is armed.
     tracking: Cell<bool>,
     taskbar_created: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// It never takes the focus.
+    Overlay,
+    /// An overlay that is typed into.
+    Typed,
+    /// An ordinary window, which can be moved and is in Alt+Tab.
+    Dialog,
 }
 
 /// The part of a window that exists for the user, in client pixels.
@@ -215,7 +243,8 @@ impl Region {
     }
 }
 
-/// A borderless topmost overlay that never takes the focus.
+/// A borderless topmost overlay, or a dialog. Only the windows that are typed into
+/// take the focus.
 pub struct OverlayWindow {
     hwnd: HWND,
     region: Option<Region>,
@@ -226,15 +255,44 @@ pub struct OverlayWindow {
 
 impl OverlayWindow {
     pub fn new(surface: Surface, queue: Rc<EventQueue>) -> Result<Self> {
-        Self::create(Some(surface), queue)
+        Self::create(Some(surface), Kind::Overlay, w!("rust-dock"), queue)
+    }
+
+    /// A window that is typed into. It reports keys, text and the mouse wheel.
+    pub fn with_focus(surface: Surface, queue: Rc<EventQueue>) -> Result<Self> {
+        Self::create(Some(surface), Kind::Typed, w!("rust-dock"), queue)
+    }
+
+    /// An ordinary window of a fixed size, without a title bar. Windows gives it
+    /// round corners and a shadow.
+    pub fn dialog(surface: Surface, title: PCWSTR, queue: Rc<EventQueue>) -> Result<Self> {
+        let window = Self::create(Some(surface), Kind::Dialog, title, queue)?;
+        let set = |attribute, value: u32| {
+            // SAFETY: the value has the size that is given. Where Windows does not
+            // know the attribute, nothing happens.
+            unsafe {
+                let (value, size) = ((&raw const value).cast(), size_of::<u32>() as u32);
+                let _ = DwmSetWindowAttribute(window.hwnd, attribute, value, size);
+            }
+        };
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+        set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32);
+        // It draws its own rim.
+        set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+        Ok(window)
     }
 
     /// A window that lets every click through, to windows of any process.
     pub fn click_through(queue: Rc<EventQueue>) -> Result<Self> {
-        Self::create(None, queue)
+        Self::create(None, Kind::Overlay, w!("rust-dock"), queue)
     }
 
-    fn create(surface: Option<Surface>, queue: Rc<EventQueue>) -> Result<Self> {
+    fn create(
+        surface: Option<Surface>,
+        kind: Kind,
+        title: PCWSTR,
+        queue: Rc<EventQueue>,
+    ) -> Result<Self> {
         static REGISTER: Once = Once::new();
         // SAFETY: the class and its procedure live as long as the process, and
         // the state box outlives the window because `drop` destroys the window
@@ -255,11 +313,18 @@ impl OverlayWindow {
             let state = Box::new(WindowState {
                 queue,
                 surface,
+                kind,
+                drag_area: Cell::new((0, 0)),
+                half_typed: Cell::new(None),
                 tracking: Cell::new(false),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
-            let mut style =
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+            let mut style = WS_EX_NOREDIRECTIONBITMAP;
+            style |= match kind {
+                Kind::Overlay => WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                Kind::Typed => WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                Kind::Dialog => WS_EX_APPWINDOW,
+            };
             if surface.is_none() {
                 // Unlike `HTTRANSPARENT`, these two work across processes.
                 style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
@@ -267,8 +332,13 @@ impl OverlayWindow {
             let hwnd = CreateWindowExW(
                 style,
                 CLASS_NAME,
-                w!("rust-dock"),
-                WS_POPUP,
+                title,
+                if kind == Kind::Dialog {
+                    // The caption is not drawn, but Windows casts a shadow for it.
+                    WS_POPUP | WS_CAPTION | WS_SYSMENU
+                } else {
+                    WS_POPUP
+                },
                 0,
                 0,
                 1,
@@ -293,6 +363,29 @@ impl OverlayWindow {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// See `WindowState::drag_area`.
+    pub fn set_drag_area(&self, height: i32, button: i32) {
+        self._state.drag_area.set((height, button));
+    }
+
+    /// Brings the window to the front and lets the user type. Windows allows it
+    /// after a click or a hotkey. Returns whether it did.
+    pub fn activate(&self) -> bool {
+        // SAFETY: plain calls with our own window.
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(self.hwnd).as_bool()
+        }
+    }
+
+    /// The DPI of the monitor that shows the window.
+    pub fn dpi(&self) -> u32 {
+        // SAFETY: plain call with our own window.
+        unsafe { GetDpiForWindow(self.hwnd) }.max(96)
     }
 
     /// Moves the window and raises it above other topmost windows.
@@ -345,6 +438,18 @@ impl OverlayWindow {
             let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
             let _ = SetWindowPos(self.hwnd, Some(above), 0, 0, 0, 0, flags);
         }
+    }
+
+    /// Follows a press to its end, also outside of the window. A press does that by
+    /// itself, until the focus goes to another app.
+    pub fn capture_pointer(&self) {
+        // SAFETY: plain call with our own window.
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    pub fn has_pointer(&self) -> bool {
+        // SAFETY: no preconditions.
+        unsafe { GetCapture() == self.hwnd }
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -419,13 +524,14 @@ impl Drop for OverlayWindow {
     }
 }
 
-const TIMERS: [TimerId; 6] = [
+const TIMERS: [TimerId; 7] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
     TimerId::Geometry,
     TimerId::IdleTrim,
     TimerId::Clock,
+    TimerId::SaveConfig,
 ];
 
 fn timer_code(timer: TimerId) -> usize {
@@ -503,6 +609,111 @@ unsafe fn try_state<'a>(hwnd: HWND) -> Option<&'a WindowState> {
     (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState).as_ref()
 }
 
+/// The key of a `WM_KEYDOWN`, and which modifiers are held down with it.
+fn key_press(wparam: WPARAM) -> KeyPress {
+    // SAFETY: no preconditions. The highest bit is set while the key is down.
+    let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
+    KeyPress {
+        code: wparam.0 as u16,
+        ctrl: is_down(VK_CONTROL),
+        shift: is_down(VK_SHIFT),
+        alt: is_down(VK_MENU),
+        win: is_down(VK_LWIN) || is_down(VK_RWIN),
+    }
+}
+
+/// Puts together a character from one message, or from two.
+fn typed_character(state: &WindowState, wparam: WPARAM) -> Option<char> {
+    let unit = wparam.0 as u16;
+    let before = state.half_typed.take();
+    if (0xD800..0xDC00).contains(&unit) {
+        state.half_typed.set(Some(unit));
+        return None;
+    }
+    let units = before.into_iter().chain([unit]);
+    char::decode_utf16(units).last()?.ok()
+}
+
+/// Answers the messages about the frame of a dialog, which it does not have.
+///
+/// # Safety
+/// The parameters must be those of the message.
+unsafe fn dialog_message(
+    hwnd: HWND,
+    state: &WindowState,
+    surface: Surface,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    match message {
+        WM_CLOSE => {
+            state.queue.push(AppEvent::CloseRequested(surface));
+            Some(LRESULT(0))
+        }
+        WM_ACTIVATE if wparam.0 as u32 & 0xFFFF != WA_INACTIVE => {
+            state.queue.push(AppEvent::Activated(surface));
+            None // Windows sets the focus.
+        }
+        WM_DPICHANGED => {
+            state.queue.push(AppEvent::DpiChanged(surface));
+            Some(LRESULT(0))
+        }
+        // Everything belongs to the client area.
+        WM_NCCALCSIZE if wparam.0 != 0 => Some(LRESULT(0)),
+        // Otherwise, Windows would draw a caption over it.
+        WM_NCACTIVATE => Some(DefWindowProcW(hwnd, message, wparam, LPARAM(-1))),
+        WM_NCHITTEST => {
+            let (x, y) = client_point(lparam);
+            let window = window_rect(hwnd)?;
+            let (x, y) = (x - window.left, y - window.top);
+            let (height, button) = state.drag_area.get();
+            let is_caption = (0..height).contains(&y) && (0..window.width() - button).contains(&x);
+            let part = if is_caption { HTCAPTION } else { HTCLIENT };
+            Some(LRESULT(part as isize))
+        }
+        _ => None,
+    }
+}
+
+/// Answers the messages that only a window with the focus gets.
+fn focus_message(
+    state: &WindowState,
+    surface: Surface,
+    message: u32,
+    wparam: WPARAM,
+) -> Option<LRESULT> {
+    let push = |event| state.queue.push(event);
+    match message {
+        WM_CHAR => {
+            if let Some(c) = typed_character(state, wparam) {
+                push(AppEvent::Typed(surface, c));
+            }
+        }
+        // Not to Windows: Alt+F4 would close the dock.
+        WM_KEYDOWN | WM_SYSKEYDOWN => push(AppEvent::KeyDown(surface, key_press(wparam))),
+        // Alt alone opens the menu of a window, which this one does not have.
+        WM_SYSKEYUP | WM_SYSCHAR => {}
+        WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU => {}
+        WM_MOUSEWHEEL => {
+            let delta = (wparam.0 >> 16) as u16 as i16;
+            push(AppEvent::Wheel(
+                surface,
+                f32::from(delta) / WHEEL_DELTA as f32,
+            ));
+        }
+        WM_MOUSEACTIVATE => return Some(LRESULT(MA_ACTIVATE as isize)),
+        WM_ACTIVATE => {
+            if wparam.0 as u32 & 0xFFFF == WA_INACTIVE {
+                push(AppEvent::Deactivated(surface));
+            }
+            return None; // Windows sets the focus.
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
 fn client_point(lparam: LPARAM) -> (i32, i32) {
     // Signed: captured coordinates may be negative.
     let x = (lparam.0 & 0xFFFF) as i16;
@@ -531,6 +742,17 @@ unsafe extern "system" fn window_proc(
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);
     };
+    if state.kind == Kind::Dialog {
+        let reply = dialog_message(hwnd, state, surface, message, wparam, lparam);
+        if let Some(reply) = reply {
+            return reply;
+        }
+    }
+    if state.kind != Kind::Overlay {
+        if let Some(reply) = focus_message(state, surface, message, wparam) {
+            return reply;
+        }
+    }
     match message {
         WM_MOUSEMOVE => {
             if !state.tracking.replace(true) {
@@ -639,11 +861,15 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::events::Key;
+    use crate::config::Config;
+    use crate::core::events::{Key, KeyPress, Shortcut};
     use crate::platform::live_test_lock;
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DOWN, VK_F4};
     use windows::Win32::UI::WindowsAndMessaging::*;
+
+    use windows::core::w;
 
     fn monitor(left: i32, w: i32, h: i32, dpi: u32) -> MonitorInfo {
         let bounds = RectPx::new(left, 0, left + w, h);
@@ -652,6 +878,25 @@ mod tests {
             work: bounds,
             dpi,
         }
+    }
+
+    /// The dock shows the latest settings, not every step on the way.
+    #[test]
+    fn consecutive_settings_are_coalesced() {
+        let queue = EventQueue::default();
+        let preview = |scale: f32| {
+            AppEvent::ConfigPreviewChanged(Box::new(Config {
+                scale,
+                ..Config::default()
+            }))
+        };
+        queue.push(preview(0.9));
+        queue.push(preview(1.0));
+        queue.push(AppEvent::CaptureLost);
+        queue.push(preview(1.1));
+        queue.push(preview(1.2));
+        let events: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(events, [preview(1.0), AppEvent::CaptureLost, preview(1.2)]);
     }
 
     #[test]
@@ -763,19 +1008,170 @@ mod tests {
     }
 
     #[test]
+    fn a_window_can_take_the_pointer_back() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let window = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
+        assert!(!window.has_pointer());
+        window.capture_pointer();
+        assert!(window.has_pointer());
+        // SAFETY: plain call.
+        unsafe { ReleaseCapture() }.unwrap();
+        assert_eq!(queue.pop(), Some(AppEvent::CaptureLost));
+        assert!(!window.has_pointer());
+        window.capture_pointer();
+        assert!(window.has_pointer() && queue.pop().is_none());
+    }
+
+    #[test]
     fn a_watched_key_arrives_as_an_event() {
         let _live = live_test_lock();
         let queue = Rc::new(EventQueue::default());
         let window = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
         for (id, event) in [
             (1, Some(AppEvent::Key(Key::Escape))),
-            (hotkeys::POWER_MENU as usize, Some(AppEvent::PowerMenuKey)),
+            (16, Some(AppEvent::Shortcut(Shortcut::PowerMenu))),
+            (17, Some(AppEvent::Shortcut(Shortcut::Launcher))),
+            (18, Some(AppEvent::Shortcut(Shortcut::Project))),
             (99, None),
         ] {
             // SAFETY: a plain message to our own window.
             unsafe { SendMessageW(window.hwnd(), WM_HOTKEY, Some(WPARAM(id)), None) };
             assert_eq!(queue.pop(), event);
         }
+    }
+
+    #[test]
+    fn a_window_with_the_focus_reports_what_is_typed() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let surface = Surface::Launcher;
+        let window = OverlayWindow::with_focus(surface, queue.clone()).unwrap();
+        let send = |message, wparam: usize| unsafe {
+            let reply = SendMessageW(window.hwnd(), message, Some(WPARAM(wparam)), None);
+            (reply.0, queue.pop())
+        };
+        // SAFETY: a read-only query of our own window.
+        let style = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) } as u32;
+        assert_eq!(style & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(style & WS_EX_TOOLWINDOW.0, 0, "not in Alt+Tab");
+
+        let typed = |c| Some(AppEvent::Typed(surface, c));
+        assert_eq!(send(WM_CHAR, 'a' as usize).1, typed('a'));
+        assert_eq!(send(WM_CHAR, 0xE9).1, typed('é'));
+        // Characters beyond the first 65536 arrive in two halves.
+        assert_eq!(send(WM_CHAR, 0xD83D).1, None);
+        assert_eq!(send(WM_CHAR, 0xDE00).1, typed('\u{1F600}'));
+        assert_eq!(send(WM_CHAR, 0xDE00).1, None, "half of a character");
+        assert_eq!(send(WM_CHAR, 'b' as usize).1, typed('b'));
+
+        for (message, key) in [
+            (WM_KEYDOWN, VK_DOWN),
+            (WM_KEYDOWN, VK_BACK),
+            (WM_SYSKEYDOWN, VK_F4),
+        ] {
+            let press = KeyPress {
+                code: key.0,
+                ..KeyPress::default()
+            };
+            let expected = Some(AppEvent::KeyDown(surface, press));
+            assert_eq!(send(message, key.0.into()), (0, expected));
+        }
+        // Alt would open a menu that does not exist, and take the next key.
+        assert_eq!(send(WM_SYSCOMMAND, SC_KEYMENU as usize), (0, None));
+
+        let wheel = |delta: i16| (delta as u16 as usize) << 16;
+        for (delta, notches) in [(120, 1.0), (-120, -1.0), (-30, -0.25)] {
+            let expected = Some(AppEvent::Wheel(surface, notches));
+            assert_eq!(send(WM_MOUSEWHEEL, wheel(delta)).1, expected);
+        }
+        let inactive = send(WM_ACTIVATE, WA_INACTIVE as usize).1;
+        assert_eq!(inactive, Some(AppEvent::Deactivated(surface)));
+        assert_eq!(send(WM_ACTIVATE, WA_ACTIVE as usize).1, None);
+        assert_ne!(send(WM_MOUSEACTIVATE, 0).0, MA_NOACTIVATE as isize);
+    }
+
+    #[test]
+    fn a_dialog_can_be_moved_and_closed_on_its_own() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let surface = Surface::Settings;
+        let window = OverlayWindow::dialog(surface, w!("test"), queue.clone()).unwrap();
+        window.move_to(&RectPx::new(100, 300, 500, 600));
+        window.set_drag_area(40, 60);
+        let send = |message, wparam: usize, x: i32, y: i32| unsafe {
+            let point = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+            SendMessageW(window.hwnd(), message, Some(WPARAM(wparam)), Some(point)).0 as u32
+        };
+        // SAFETY: read-only queries of our own window.
+        let (style, ex) = unsafe {
+            let long = |index| GetWindowLongPtrW(window.hwnd(), index) as u32;
+            (long(GWL_STYLE), long(GWL_EXSTYLE))
+        };
+        assert_eq!(
+            ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0,
+            0
+        );
+        assert_eq!(style & WS_THICKFRAME.0, 0, "it has a fixed size");
+        // The client area is the whole window.
+        let mut client = RECT::default();
+        unsafe { GetClientRect(window.hwnd(), &mut client) }.unwrap();
+        assert_eq!((client.right, client.bottom), (400, 300));
+        for (x, y, expected) in [
+            (110, 310, HTCAPTION),
+            (430, 339, HTCAPTION),
+            (450, 310, HTCLIENT), // the button that closes it
+            (110, 341, HTCLIENT),
+        ] {
+            assert_eq!(send(WM_NCHITTEST, 0, x, y), expected, "{x}, {y}");
+        }
+        while queue.pop().is_some() {}
+        send(WM_CLOSE, 0, 0, 0);
+        assert_eq!(queue.pop(), Some(AppEvent::CloseRequested(surface)));
+        // SAFETY: plain call.
+        assert!(unsafe { IsWindow(Some(window.hwnd())) }.as_bool());
+        send(WM_CHAR, 'a' as usize, 0, 0);
+        assert_eq!(queue.pop(), Some(AppEvent::Typed(surface, 'a')));
+        for (state, expected) in [
+            (WA_CLICKACTIVE, AppEvent::Activated(surface)),
+            (WA_INACTIVE, AppEvent::Deactivated(surface)),
+            (WA_ACTIVE, AppEvent::Activated(surface)),
+        ] {
+            send(WM_ACTIVATE, state as usize, 0, 0);
+            assert_eq!(queue.pop(), Some(expected));
+            // Windows may really give it the focus now.
+            while queue.pop().is_some() {}
+        }
+        // Not `DisplayChanged`, which is for the dock.
+        send(WM_DPICHANGED, 0x0090_0090, 0, 0);
+        assert_eq!(queue.pop(), Some(AppEvent::DpiChanged(surface)));
+        // Another program may minimize every window.
+        // SAFETY: plain calls with our own window.
+        unsafe {
+            let _ = ShowWindow(window.hwnd(), SW_MINIMIZE);
+            assert!(IsIconic(window.hwnd()).as_bool());
+            window.activate();
+            assert!(!IsIconic(window.hwnd()).as_bool());
+        }
+    }
+
+    #[test]
+    fn other_windows_take_no_keys() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let window = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
+        for (message, wparam) in [
+            (WM_CHAR, 'a' as usize),
+            (WM_KEYDOWN, VK_DOWN.0.into()),
+            (WM_ACTIVATE, WA_INACTIVE as usize),
+        ] {
+            // SAFETY: a plain message to our own window.
+            unsafe { SendMessageW(window.hwnd(), message, Some(WPARAM(wparam)), None) };
+            assert_eq!(queue.pop(), None);
+        }
+        // SAFETY: the same.
+        let reply = unsafe { SendMessageW(window.hwnd(), WM_MOUSEACTIVATE, None, None) };
+        assert_eq!(reply.0, MA_NOACTIVATE as isize);
     }
 
     #[test]

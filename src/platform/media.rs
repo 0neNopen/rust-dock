@@ -16,15 +16,9 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::Foundation::E_INVALIDARG;
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand, WICRect,
-};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows_future::IAsyncOperation;
 
-use super::icons::IconImage;
+use super::icons::{decode_square, IconImage};
 use super::worker::{Board, Outbox, Requests, Signal, Worker};
 use crate::core::events::WindowId;
 
@@ -202,7 +196,7 @@ impl Session {
             if let Some(known) = known.filter(|known| known.hash == hash) {
                 return Some(known.clone());
             }
-            let mut image = decode(&picture)
+            let mut image = decode_square(&picture, |_| ARTWORK_PX)
                 .map_err(|error| tracing::debug!(%error, "cannot decode the artwork"))
                 .ok()?;
             round_corners(&mut image, ARTWORK_RADIUS);
@@ -358,58 +352,6 @@ fn read_picture(picture: &IRandomAccessStreamReference, signal: &Arc<Signal>) ->
     Ok(bytes)
 }
 
-/// The largest square from the middle of a picture, scaled to `ARTWORK_PX`.
-fn decode(picture: &[u8]) -> Result<IconImage> {
-    // SAFETY: plain COM calls on a thread that has initialized COM. The stream
-    // reads from `picture`, which outlives it, and the pixels fit their buffer.
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = factory.CreateStream()?;
-        stream.InitializeFromMemory(picture)?;
-        let decoder = factory.CreateDecoderFromStream(
-            &stream,
-            std::ptr::null(),
-            WICDecodeMetadataCacheOnDemand,
-        )?;
-        let frame = decoder.GetFrame(0)?;
-        let (mut width, mut height) = (0, 0);
-        frame.GetSize(&mut width, &mut height)?;
-        let side = width.min(height);
-        let square = WICRect {
-            X: ((width - side) / 2) as i32,
-            Y: ((height - side) / 2) as i32,
-            Width: side as i32,
-            Height: side as i32,
-        };
-        let clipper = factory.CreateBitmapClipper()?;
-        clipper.Initialize(&frame, &square)?;
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(
-            &clipper,
-            ARTWORK_PX,
-            ARTWORK_PX,
-            WICBitmapInterpolationModeFant,
-        )?;
-        let converter = factory.CreateFormatConverter()?;
-        converter.Initialize(
-            &scaler,
-            &GUID_WICPixelFormat32bppPBGRA,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )?;
-        let mut bgra = vec![0; (ARTWORK_PX * ARTWORK_PX * 4) as usize];
-        converter.CopyPixels(std::ptr::null(), ARTWORK_PX * 4, &mut bgra)?;
-        Ok(IconImage {
-            width: ARTWORK_PX,
-            height: ARTWORK_PX,
-            bgra,
-        })
-    }
-}
-
 /// Fades the corners out along a circle, with premultiplied alpha.
 fn round_corners(image: &mut IconImage, radius: f32) {
     let (width, height) = (image.width as f32, image.height as f32);
@@ -506,7 +448,7 @@ mod tests {
     fn artwork_becomes_a_small_square_from_the_middle() {
         let _ole = OleGuard::new().unwrap();
         for (width, height) in [(320, 180), (100, 100)] {
-            let image = decode(&bitmap(width, height)).unwrap();
+            let image = decode_square(&bitmap(width, height), |_| ARTWORK_PX).unwrap();
             assert_eq!((image.width, image.height), (ARTWORK_PX, ARTWORK_PX));
             assert_eq!(image.bgra.len(), (ARTWORK_PX * ARTWORK_PX * 4) as usize);
             let middle = (ARTWORK_PX * ARTWORK_PX / 2 + ARTWORK_PX / 2) as usize * 4;
@@ -514,8 +456,9 @@ mod tests {
             let near_the_edge = 4 * 4;
             assert_eq!(image.bgra[near_the_edge], 200, "the sides are cut off");
         }
-        assert!(decode(b"this is no picture").is_err());
-        assert!(decode(&[]).is_err());
+        for garbage in [b"this is no picture".as_slice(), b""] {
+            assert!(decode_square(garbage, |_| ARTWORK_PX).is_err());
+        }
     }
 
     #[test]

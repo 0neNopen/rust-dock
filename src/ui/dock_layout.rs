@@ -15,6 +15,7 @@ use crate::config::{Config, ControlPillStyle};
 use crate::core::animation::{largest_growth, magnified_sizes_at};
 use crate::core::dock_state::{DockState, DockTarget, Popover, ICON_REST};
 use crate::core::geometry::{RectF, RectPx};
+use crate::core::settings_state::Slider;
 use crate::ui::theme;
 
 /// Free space kept between the row and the monitor edges.
@@ -95,6 +96,15 @@ impl DockFrame {
         let tallest =
             theme::ICON_BOTTOM_INSET + ICON_REST * MAX_MAGNIFICATION + theme::TOOLTIP_RISE + 4.0;
         (self.margin() + tallest * self.scale).ceil()
+    }
+
+    /// The same for the largest dock that the settings allow.
+    pub fn max_canvas_height() -> f32 {
+        let mut config = Config::default();
+        for slider in [Slider::Scale, Slider::BottomMargin] {
+            slider.set_share(&mut config, 1.0);
+        }
+        Self::of(&config, true, 0.0).canvas_height()
     }
 }
 
@@ -930,6 +940,26 @@ mod tests {
             let holds = |pill: &RectF| part.x >= pill.x + 4.0 && part.right() <= pill.right() - 4.0;
             assert!(pills.iter().any(holds), "{context}: {part:?}");
         }
+    }
+
+    /// The settings change the dock while the window keeps its size.
+    #[test]
+    fn a_roomy_canvas_fits_every_dock() {
+        let most = DockFrame::max_canvas_height();
+        for scale in [0.7, 0.88, 1.4] {
+            for bottom_margin_dip in [0.0, 6.0, 24.0] {
+                for above_taskbar in [true, false] {
+                    let config = Config {
+                        scale,
+                        bottom_margin_dip,
+                        ..Config::default()
+                    };
+                    let height = DockFrame::of(&config, above_taskbar, 60.0).canvas_height();
+                    assert!(height <= most, "{height} at {scale}");
+                }
+            }
+        }
+        assert!(most < 240.0, "it is not larger than it has to be: {most}");
     }
 
     #[test]

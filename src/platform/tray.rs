@@ -19,11 +19,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, IsWindow,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
-    CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, ICONINFO, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NCCREATE, WM_NULL,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenu, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU, ICONINFO, ICON_BIG, ICON_SMALL,
+    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXICON,
+    SM_CXSMICON, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NCCREATE, WM_NULL, WM_SETICON, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::wide;
@@ -37,13 +38,14 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RustDock");
 
 /// In menu ID order, starting at 1.
-const COMMANDS: [TrayCommand; 9] = [
+const COMMANDS: [TrayCommand; 10] = [
     TrayCommand::ToggleDock,
     TrayCommand::SetMode(VisibilityMode::DodgeActive),
     TrayCommand::SetMode(VisibilityMode::AutoHide),
     TrayCommand::SetMode(VisibilityMode::AlwaysVisible),
     TrayCommand::ToggleTaskbar,
     TrayCommand::ToggleAutostart,
+    TrayCommand::OpenSettings,
     TrayCommand::OpenConfig,
     TrayCommand::ReloadConfig,
     TrayCommand::Exit,
@@ -157,10 +159,42 @@ fn uses_light_taskbar() -> bool {
     value != 0
 }
 
+/// The icon of an ordinary window, for Alt+Tab and the taskbar.
+pub struct WindowIcon(HICON);
+
+impl WindowIcon {
+    /// Shows the icon of the dock for `window`, for as long as this exists.
+    pub fn set(window: HWND, dpi: u32) -> Result<Self> {
+        // SAFETY: plain call.
+        let size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
+        let icon = create_icon(size)?;
+        for kind in [ICON_SMALL, ICON_BIG] {
+            let (kind, handle) = (WPARAM(kind as usize), LPARAM(icon.0 as isize));
+            // SAFETY: the window only borrows the icon.
+            unsafe { SendMessageW(window, WM_SETICON, Some(kind), Some(handle)) };
+        }
+        Ok(Self(icon))
+    }
+}
+
+impl Drop for WindowIcon {
+    fn drop(&mut self) {
+        // SAFETY: created in `set`, and not used after its window is closed.
+        unsafe {
+            let _ = DestroyIcon(self.0);
+        }
+    }
+}
+
 fn create_tray_icon(dpi: u32) -> Result<HICON> {
+    // SAFETY: plain call.
+    create_icon(unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) })
+}
+
+fn create_icon(size: i32) -> Result<HICON> {
     // SAFETY: both bitmaps are created here and copied by `CreateIconIndirect`.
     unsafe {
-        let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        let size = size.max(16);
         let pixels = tray_glyph(size as u32, uses_light_taskbar());
         let color = CreateBitmap(size, size, 1, 32, Some(pixels.as_ptr().cast()));
         // The alpha channel decides visibility. The mask only has to exist.
@@ -249,6 +283,7 @@ pub fn tray_menu(state: &TrayMenuState) -> Vec<MenuEntry> {
         item(TrayCommand::ToggleTaskbar, "Hide Windows Taskbar").checked(state.taskbar_hidden),
         item(TrayCommand::ToggleAutostart, "Start with Windows").checked(state.autostart),
         MenuEntry::Separator,
+        item(TrayCommand::OpenSettings, "Settings..."),
         item(TrayCommand::OpenConfig, "Open Config"),
         item(TrayCommand::ReloadConfig, "Reload Config"),
         MenuEntry::Separator,

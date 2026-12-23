@@ -1,10 +1,13 @@
 //! Win32 and COM integration.
 
+pub mod clipboard;
 pub mod clock;
+pub mod display_project;
 pub mod drag_drop;
 pub mod fullscreen;
 pub mod hotkeys;
 pub mod icons;
+pub mod launcher_index;
 pub mod media;
 pub mod system_controls;
 pub mod taskbar;

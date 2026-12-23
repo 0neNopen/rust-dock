@@ -6,3 +6,5 @@ pub mod control_state;
 pub mod dock_state;
 pub mod events;
 pub mod geometry;
+pub mod launcher_state;
+pub mod settings_state;
