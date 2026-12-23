@@ -43,14 +43,14 @@
 
 | Token | Hex / Alpha | Usage |
 | :--- | :--- | :--- |
-| `GLASS_TINT_DARK` | `#121218` @ `0.10` | Default clear glass tint (`glass_opacity` `0.0..=0.85`; popovers `+0.04`, tooltips `+0.06`) |
-| `GLASS_TINT_ELEVATED` | `#1A1A20` @ `0.16` | Tooltip pill, elevated card surface |
+| `GLASS_TINT_DARK` | `#121218` @ `0.06` | Default clear glass tint (`glass_opacity` `0.0..=0.85`; Control Center cards use `glass_opacity` directly without dark `+0.04` boost so white/pastel backgrounds stay clear, not muddy gray; tooltips use `+0.04`) |
+| `GLASS_TINT_ELEVATED` | `#1A1A20` @ `0.10` | Tooltip pill, elevated hover surface |
 | `GLASS_OPAQUE_FALLBACK` | alpha `0.96` | Fallback opacity when live blur is unavailable |
-| `GLASS_EDGE_DARK` | `#000000` @ `0.35` | Outer 1px separation hairline |
-| `GLASS_RIM` | `#FFFFFF` @ `0.36` / `0.12` / `0.22` | Inner 1px specular rim: top / sides / bottom |
-| `GLASS_RIM_PILL_CONTROL` | `#FFFFFF` @ `0.42` / `0.18` / `0.28` | Crisp rim on ultra-clear Control Center modular pills |
-| `GLASS_SHEEN` | `#FFFFFF` @ `0.06` / `0.0` / `0.025` | Vertical sheen inside the pane: top / middle / bottom |
-| `SHADOW` | `#000000` @ `0.35` | Ambient shadow, blur `18 DIP`, offset `(0, 6)` |
+| `GLASS_EDGE_DARK` | `#000000` @ `0.18` | Subtle outer 1px separation hairline (restrained so bright backgrounds never show harsh dark outlines) |
+| `GLASS_RIM` | `#FFFFFF` @ `0.42` / `0.14` / `0.24` | Inner 1px specular rim: top / sides / bottom |
+| `GLASS_RIM_PILL_CONTROL` | `#FFFFFF` @ `0.48` / `0.20` / `0.30` | Crisp liquid-glass rim on modular Control Center / Calendar / GlassMenu pills |
+| `GLASS_SHEEN` | `#FFFFFF` @ `0.08` / `0.0` / `0.03` | Vertical sheen inside the pane: top / middle / bottom |
+| `SHADOW` / `SHADOW_TILE` | `#000000` @ `0.30` (`18 DIP` blur, `y=6`) / `#000000` @ `0.20` (`8 DIP` blur, `y=2`) | Ambient shadow for large panes vs tight per-card shadow for modular Control Center pills |
 | `GLASS_SEPARATOR` | `#000000` @ `0.16` + `#FFFFFF` @ `0.16` | Engraved divider (`height = 30 DIP`) |
 | `CARD_HIGHLIGHT` / `CARD_EDGE` | `#F5F5F7` @ `0.10` / `#000000` @ `0.16` | Hovered preview/launcher/control card |
 | `TEXT_PRIMARY` | `#F5F5F7` @ `1.00` | Primary light text on glass |
@@ -70,26 +70,30 @@
 ## 4. Center-Axis Geometry & Proportions (Logical DIPs)
 
 ```text
-    ╭─────────┬──────────────────────────┬──────────╮  ╭─────────────────╮
-    │ [⊞ App] │  [Pinned Apps]  │ [Open] │  (wave)  │  │  Wi-Fi · Vol · ≡ │
-    ╰─────────┴──────────────────────────┴──────────╯  ╰─────────────────╯
-                  Main Dock Pill        <-- 10 DIP --> Mini Control Island
-                                         (detached)    (no wave wobble!)
+    ╭─────────┬────────────────────────┬────────╮  ╭────┬──────────┬─────────────╮
+    │ [⊞ App] │  [Pinned]  │  [Open]   │ (wave) │  │ ^  │ 📶 🔊 ≡  │ 20:42 23 Des│
+    ╰─────────┴────────────────────────┴────────╯  ╰────┴──────────┴─────────────╯
+                  Main Dock Pill       <--10 DIP--> Mini Control & Status Island
+               (default scale 0.88,                 (3 clickable zones: Tray ^,
+                compact 8 DIP gaps)                  Control Center, Clock/Calendar)
 ```
 
 | Dimension | Default Value (DIPs) | Notes |
 | :--- | :--- | :--- |
-| `DOCK_PILL_HEIGHT` | `62.0` | Balanced macOS-grade height on 1920×1200 |
-| `DOCK_BOTTOM_MARGIN` | `6.0` *(configurable `0.0..=24.0`)* | Grounded close to bottom bezel when Windows taskbar is hidden (uses `10.0` min clearance only if an always-visible taskbar sits below, or user value) |
+| `scale` (default) | `0.88` *(configurable `0.70..=1.40`)* | Sleek, balanced proportions on 14" 1920×1200 (~`54.5 DIP` rendered pill height) |
+| `DOCK_PILL_HEIGHT` | `62.0` *(at `scale = 1.0`)* | Scales proportionally with `config.scale` |
+| `DOCK_BOTTOM_MARGIN` | `6.0` *(configurable `0.0..=24.0`)* | Grounded close to bottom bezel when Windows taskbar is hidden (`>= 10.0` only above visible taskbar) |
 | `DOCK_CORNER_RADIUS` | `20.0` | Smooth squircle-like rounded pill |
-| `CONTROL_ISLAND_GAP` | `10.0` | Horizontal gap between Main Dock Pill and Detached Mini Control Island |
+| `CONTROL_ISLAND_GAP` | `10.0` | Horizontal gap between Main Dock Pill and Detached Mini Control & Status Island |
 | `CONTROL_ISLAND_HEIGHT` | `62.0` | Matches Main Dock Pill height exactly for clean horizontal alignment |
-| `ICON_BASE_SIZE` / `MAX` | `44.0` / `62.0` (`1.41×`) | Crisp icon resting/magnified size (`MAGNIFY_RADIUS = 110.0`) |
-| `LAUNCHER_ICON_SIZE` | `38.0` (inside `44.0` slot) | Monochrome vector grid icon on far-left of Main Dock Pill; subtle hover highlight, no wave displacement |
-| `CONTROL_CENTER_WIDTH` | `348.0` | Compact modular two-column pill grid centered above Dock (`gap = 8 DIP` between cards, `y >= 240 DIP`) |
+| `ICON_BASE_SIZE` / `MAX` | `44.0` / `58.0` (`1.32×` default, `1.0..=1.6`) | Compact resting `8 DIP` gaps — never stretch resting dock with excessive pre-allocated wave voids |
+| `LAUNCHER_ICON_SIZE` | `36.0` (inside `44.0` slot) | Monochrome vector grid icon on far-left; left-click = Glass Launcher, right-click = Glass Power Menu (`Win+X`) |
+| `CONTROL_CENTER_WIDTH` | `348.0` | Compact modular two-column pill grid centered `10 DIP` above Dock pill (`gap = 8 DIP`, `y >= 240 DIP`) |
+| `CALENDAR_WIDTH` | `312.0` | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`) |
+| `GLASS_MENU_WIDTH` | `236.0` | Clear Liquid-Glass Power Menu (`Win+X` style) & App Context Menu |
 | `CONTROL_PILL_RADIUS` | `18.0` (sliders: full pill `h/2`) | Crisp Liquid Glass capsules matching Simple Island aesthetic |
 | `LAUNCHER_WIDTH × MAX_H` | `580.0 × 440.0` | Centered Liquid Glass search + app grid (`y >= 240 DIP`, clamped cleanly above Dock) |
-| `SETTINGS_WINDOW_SIZE` | `720.0 × 520.0` | Clean two-pane window (`190 DIP` left sidebar + scrollable right panel + live preview card) |
+| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Clean two-pane Control Panel window (`190 DIP` left sidebar + scrollable controls + live preview) |
 
 ### Typography
 - **Font Family:** `Segoe UI Variable Text` (`Segoe UI` fallback).

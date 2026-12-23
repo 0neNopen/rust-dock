@@ -420,7 +420,7 @@ impl TrayIcon {
     }
 
     /// Shows a menu whose bottom edge is centered on a screen position.
-    pub fn popup(&self, entries: &[MenuEntry], x: i32, y: i32) -> Option<u32> {
+    fn popup(&self, entries: &[MenuEntry], x: i32, y: i32) -> Option<u32> {
         // SAFETY: the menu is destroyed below, on every path after creation.
         unsafe {
             let menu = CreatePopupMenu().ok()?;

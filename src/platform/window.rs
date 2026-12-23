@@ -23,19 +23,20 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, KillTimer,
-    LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_INPUT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, KillTimer, LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_ARROW, MA_NOACTIVATE, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::{taskbar, win_tracker};
+use super::{hotkeys, taskbar, win_tracker};
 use crate::core::events::{AppEvent, Surface, TimerId};
 use crate::core::geometry::RectPx;
 
@@ -43,6 +44,8 @@ use crate::core::geometry::RectPx;
 pub const WM_ICONS_READY: u32 = WM_APP + 1;
 /// Posted by the window event hook. See `win_tracker::take_pending_events`.
 pub const WM_WIN_EVENTS: u32 = WM_APP + 2;
+/// A report from `SystemControls` is ready. `WM_APP + 3` is the tray icon.
+pub const WM_SYSTEM_CHANGED: u32 = WM_APP + 4;
 
 pub const WIN_EVENT_WINDOWS: u32 = 1;
 pub const WIN_EVENT_FOREGROUND: u32 = 2;
@@ -85,10 +88,34 @@ impl MonitorInfo {
     pub fn dpi_scale(&self) -> f32 {
         self.dpi as f32 / 96.0
     }
+
+    /// Whether the dock stands on a taskbar that is always visible.
+    ///
+    /// A taskbar that rust-dock hides keeps its work area, so `taskbar_hidden`
+    /// has to be known separately.
+    pub fn has_taskbar_below(&self, taskbar_hidden: bool) -> bool {
+        !taskbar_hidden && self.bounds.bottom - self.work.bottom >= TASKBAR_MIN_INSET
+    }
 }
 
 pub fn rect_px(rect: &RECT) -> RectPx {
     RectPx::new(rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// Where the pointer is on the screen, in pixels. `None` while the PC is locked.
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: valid out pointer.
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    Some((point.x, point.y))
+}
+
+/// `None` if there is no such window.
+pub fn window_rect(window: HWND) -> Option<RectPx> {
+    let mut rect = RECT::default();
+    // SAFETY: valid out pointer.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some(rect_px(&rect))
 }
 
 pub fn primary_monitor() -> MonitorInfo {
@@ -113,15 +140,11 @@ pub fn primary_monitor() -> MonitorInfo {
 /// Work area insets smaller than this are not a visible taskbar.
 pub const TASKBAR_MIN_INSET: i32 = 8;
 
-/// The overlay canvas: full monitor width and `height_dip` tall.
-///
-/// It stands on a taskbar that is always visible, and otherwise on the bottom
-/// edge of the monitor. A taskbar that rust-dock hides keeps its work area, so
-/// `taskbar_hidden` has to be known separately.
-pub fn dock_canvas_rect(monitor: &MonitorInfo, height_dip: f32, taskbar_hidden: bool) -> RectPx {
+/// The overlay canvas: full monitor width and `height_dip` tall. It ends at the
+/// top of a taskbar, or at the bottom edge of the monitor.
+pub fn dock_canvas_rect(monitor: &MonitorInfo, height_dip: f32, above_taskbar: bool) -> RectPx {
     let MonitorInfo { bounds, work, .. } = *monitor;
-    let has_taskbar = !taskbar_hidden && bounds.bottom - work.bottom >= TASKBAR_MIN_INSET;
-    let bottom = if has_taskbar {
+    let bottom = if above_taskbar {
         work.bottom
     } else {
         bounds.bottom
@@ -147,13 +170,15 @@ struct WindowState {
 #[derive(Debug, Clone, PartialEq)]
 enum Region {
     Union(Vec<RectPx>),
-    /// Everything but a rounded rectangle.
+    /// Everything but some rounded rectangles.
     Around {
         size: (i32, i32),
-        hole: RectPx,
-        radius: i32,
+        holes: Vec<Hole>,
     },
 }
+
+/// A rounded rectangle in client pixels, and the radius of its corners.
+pub type Hole = (RectPx, i32);
 
 impl Region {
     /// # Safety
@@ -169,19 +194,21 @@ impl Region {
                 }
                 region
             }
-            Self::Around { size, hole, radius } => {
+            Self::Around { size, holes } => {
                 let region = CreateRectRgn(0, 0, size.0, size.1);
-                // Rounded regions exclude their last row and column.
-                let hole = CreateRoundRectRgn(
-                    hole.left,
-                    hole.top,
-                    hole.right + 1,
-                    hole.bottom + 1,
-                    radius * 2,
-                    radius * 2,
-                );
-                CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
-                let _ = DeleteObject(hole.into());
+                for (hole, radius) in holes {
+                    // Rounded regions exclude their last row and column.
+                    let hole = CreateRoundRectRgn(
+                        hole.left,
+                        hole.top,
+                        hole.right + 1,
+                        hole.bottom + 1,
+                        radius * 2,
+                        radius * 2,
+                    );
+                    CombineRgn(Some(region), Some(region), Some(hole), RGN_DIFF);
+                    let _ = DeleteObject(hole.into());
+                }
                 region
             }
         }
@@ -336,9 +363,9 @@ impl OverlayWindow {
         self.apply_region(Region::Union(rects.to_vec()));
     }
 
-    /// Cuts a rounded hole into a window of the given client size.
-    pub fn set_region_around(&mut self, size: (i32, i32), hole: RectPx, radius: i32) {
-        self.apply_region(Region::Around { size, hole, radius });
+    /// Cuts rounded holes into a window of the given client size.
+    pub fn set_region_around(&mut self, size: (i32, i32), holes: Vec<Hole>) {
+        self.apply_region(Region::Around { size, holes });
     }
 
     fn apply_region(&mut self, region: Region) {
@@ -392,12 +419,13 @@ impl Drop for OverlayWindow {
     }
 }
 
-const TIMERS: [TimerId; 5] = [
+const TIMERS: [TimerId; 6] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
     TimerId::Geometry,
     TimerId::IdleTrim,
+    TimerId::Clock,
 ];
 
 fn timer_code(timer: TimerId) -> usize {
@@ -552,6 +580,18 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_ICONS_READY => push(AppEvent::IconsReady),
+        WM_SYSTEM_CHANGED => push(AppEvent::SystemChanged),
+        WM_HOTKEY => {
+            if let Some(event) = hotkeys::event_of(wparam.0) {
+                push(event);
+            }
+        }
+        WM_POWERBROADCAST => {
+            if surface == Surface::Dock {
+                push(AppEvent::PowerChanged);
+            }
+            return LRESULT(1);
+        }
         WM_WIN_EVENTS => {
             let bits = win_tracker::take_pending_events();
             for (bit, event) in [
@@ -570,6 +610,7 @@ unsafe extern "system" fn window_proc(
             push(AppEvent::DisplayChanged);
         }
         WM_SETTINGCHANGE if surface == Surface::Dock => push(AppEvent::SettingsChanged),
+        WM_TIMECHANGE if surface == Surface::Dock => push(AppEvent::TimeChanged),
         WM_CLOSE => push(AppEvent::Exit),
         // The process may be terminated right after these return, so the taskbar
         // is restored here rather than from the event queue.
@@ -598,6 +639,7 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::events::Key;
     use crate::platform::live_test_lock;
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
@@ -633,20 +675,22 @@ mod tests {
                 work: RectPx::new(0, 0, 1920, bottom),
                 ..monitor(0, 1920, 1200, dpi)
             };
-            let bottom =
-                |work, hidden| dock_canvas_rect(&with_work_bottom(work), 127.0, hidden).bottom;
+            let canvas = |monitor: &MonitorInfo, hidden| {
+                dock_canvas_rect(monitor, 127.0, monitor.has_taskbar_below(hidden))
+            };
+            let bottom = |work, hidden| canvas(&with_work_bottom(work), hidden).bottom;
             assert_eq!(bottom(1152, false), 1152, "always visible");
             assert_eq!(bottom(1152, true), 1200, "hidden by rust-dock");
             assert_eq!(bottom(1200, false), 1200, "auto-hidden");
             assert_eq!(bottom(1198, false), 1200, "auto-hidden, with its strip");
-            let rect = dock_canvas_rect(&with_work_bottom(1152), 127.0, false);
-            assert_eq!(rect.height(), (127.0 * dpi as f32 / 96.0).ceil() as i32);
+            let height = canvas(&with_work_bottom(1152), false).height();
+            assert_eq!(height, (127.0 * dpi as f32 / 96.0).ceil() as i32);
         }
         let top_taskbar = MonitorInfo {
             work: RectPx::new(0, 48, 1920, 1200),
             ..monitor(0, 1920, 1200, 96)
         };
-        assert_eq!(dock_canvas_rect(&top_taskbar, 127.0, false).bottom, 1200);
+        assert!(!top_taskbar.has_taskbar_below(false));
     }
 
     #[test]
@@ -692,6 +736,45 @@ mod tests {
             }
             drop(window);
             assert!(!IsWindow(Some(hwnd)).as_bool());
+        }
+    }
+
+    #[test]
+    fn news_about_the_system_arrives_once() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let dock = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
+        let popover = OverlayWindow::new(Surface::ControlCenter, queue.clone()).unwrap();
+        let send = |window: &OverlayWindow, message, wparam| unsafe {
+            let reply = SendMessageW(window.hwnd(), message, Some(WPARAM(wparam)), None);
+            (reply.0, queue.pop())
+        };
+        let power = PBT_APMPOWERSTATUSCHANGE as usize;
+        let agrees = 1; // Zero would refuse a request to suspend.
+        assert_eq!(
+            send(&dock, WM_POWERBROADCAST, power),
+            (agrees, Some(AppEvent::PowerChanged))
+        );
+        assert_eq!(send(&popover, WM_POWERBROADCAST, power), (agrees, None));
+        assert_eq!(
+            send(&dock, WM_SYSTEM_CHANGED, 0),
+            (0, Some(AppEvent::SystemChanged))
+        );
+    }
+
+    #[test]
+    fn a_watched_key_arrives_as_an_event() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let window = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
+        for (id, event) in [
+            (1, Some(AppEvent::Key(Key::Escape))),
+            (hotkeys::POWER_MENU as usize, Some(AppEvent::PowerMenuKey)),
+            (99, None),
+        ] {
+            // SAFETY: a plain message to our own window.
+            unsafe { SendMessageW(window.hwnd(), WM_HOTKEY, Some(WPARAM(id)), None) };
+            assert_eq!(queue.pop(), event);
         }
     }
 

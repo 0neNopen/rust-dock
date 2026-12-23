@@ -110,6 +110,28 @@ pub fn compute_magnified_sizes(
     magnified_sizes_at(&centers, cursor_x, base_size, max_size, radius)
 }
 
+/// How much wider such a row gets at most, wherever the cursor is.
+///
+/// The wave reaches the most icons in the middle of the row. There it is largest
+/// with one icon right under the cursor, or with two equally close to it.
+pub fn largest_growth(
+    icon_count: usize,
+    base_size: f32,
+    max_size: f32,
+    gap: f32,
+    radius: f32,
+) -> f32 {
+    let spacing = base_size + gap;
+    let middle = (icon_count / 2) as f32 * spacing + base_size / 2.0;
+    let growth = |x: f32| -> f32 {
+        compute_magnified_sizes(icon_count, Some(x), base_size, max_size, gap, radius)
+            .iter()
+            .map(|size| size - base_size)
+            .sum()
+    };
+    growth(middle).max(growth(middle - spacing / 2.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +220,24 @@ mod tests {
         }
         assert_eq!(sizes(1, Some(center(0) + RADIUS)), vec![BASE]);
         assert_eq!(sizes(1, Some(-10_000.0)), vec![BASE]);
+    }
+
+    /// The dock reserves exactly this much room, so it must never be exceeded.
+    #[test]
+    fn the_largest_growth_holds_for_every_cursor_position() {
+        for max in [BASE, 50.0, MAX, BASE * 1.6] {
+            for count in 0..=25 {
+                let largest = largest_growth(count, BASE, max, GAP, RADIUS);
+                let growth = |x: f32| {
+                    let row = compute_magnified_sizes(count, Some(x), BASE, max, GAP, RADIUS);
+                    row.iter().map(|size| size - BASE).sum::<f32>()
+                };
+                let steps = -300..=(count as i32 * 104 + 300);
+                let found = steps.map(|step| growth(step as f32 / 2.0));
+                let found = found.fold(0.0, f32::max);
+                assert!((largest - found).abs() < 0.02, "{count}: {largest} {found}");
+            }
+        }
     }
 
     #[test]

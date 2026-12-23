@@ -73,7 +73,11 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 ### Rule 1: Cross-Process Hit-Testing, Shadows & Outside-Click Dismissal
 - **NEVER rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through.** Use tight kernel `SetWindowRgn` (`CreateRectRgn` / `CombineRgn`, freeing `HRGN` ONLY on `0` return; never passing invalid/null `HRGN`).
 - **Detached Mini Control Island:** Its rect is included in `DockLayoutSnapshot::region_rects_px()`, leaving the `8–10 DIP` gap between Main Dock Pill and Mini Control Island completely click-through!
-- **Shadows (`ui/shadow.rs`):** Live in separate `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through windows clipped to `canvas.bottom` (above visible taskbar) or monitor bounds (when taskbar is hidden).
+- **Per-Card Shadows (`ui/shadow.rs`):** Every floating glass card casts its own crisp, tight shadow (`blur = 8 DIP`, `offset_y = 2 DIP`, `opacity = 0.20` for modular tiled cards; `blur = 18 DIP`, `offset_y = 6 DIP`, `opacity = 0.30` for single large panes like Dock/Launcher) with rounded interior holes cut per pane (`set_region_around`). **NEVER** substitute a single hollow outer bounding-box border stroke for tiled panels, as that leaves outer fog while stripping shadows from inner tiles.
+- **Popover Vertical Anchoring:** Dock item `PreviewPopover` anchors above `icon_top` (clearing magnified icons), whereas `ControlCenter`, `CalendarPopover`, and `GlassMenu` anchor tightly **`10 DIP` above `layout.pill.y`** (since clicking buttons/island does not magnify icons) and clamp strictly to `y >= 240 DIP` (Nusa safe zone).
+- **Post-Close Working-Set Trim:** Closing any heavyweight overlay (`ControlCenter`, `Calendar`, `GlassMenu`, `Launcher`, or `SettingsWindow`) schedules a fast post-close Working Set trim after `3s` idle settle (5s post-close cooldown rather than the general 30s idle cooldown) so RAM drops immediately back below `< 10 MB` instead of lingering at 30–40 MB.
+- **Notifications Reality (Windows 11):** Unpackaged `.exe` processes cannot access `UserNotificationListener` without Sparse MSIX Package Identity. Phase 2 provides a 1-click `Notifications` (`Win+N`) trigger inside `CalendarPopover`; full native Glass Notification interception is explicitly scoped to optional Phase 3 Sparse MSIX packaging.
+- **Win+X / Power Menu Reality:** `Win+X` is reserved by `explorer.exe` (`RegisterHotKey` fails without `WH_KEYBOARD_LL`, which is banned). Phase 2 delivers a 100% Clear Liquid Glass Power Menu triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock AND via configurable **`Alt+X`** (`RegisterHotKey`), sharing a unified `ui/glass_menu.rs` component with Dock App right-click context menus.
 - **Z-order from top to bottom:** Active overlay (`Launcher` / `ControlCenter` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
 - **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`) strictly while a non-activating popover (`Preview` or `ControlCenter`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search), use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL` or `WH_KEYBOARD_LL`.**
 
@@ -136,6 +140,8 @@ D:\rust-dock\
     │   ├── shadow.rs                   # Click-through hollow PaneShadow window
     │   ├── preview_popover.rs          # DwmRegisterThumbnail live-preview popover
     │   ├── control_center.rs           # (Phase 2A) Modular Liquid-Glass Control Center popover
+    │   ├── calendar_popover.rs         # (Phase 2A) Clear Liquid-Glass monthly Calendar + Notifications trigger
+    │   ├── glass_menu.rs               # (Phase 2A) Reusable Clear Glass Power Menu (Win+X style) & Dock Context Menu
     │   ├── launcher_popover.rs         # (Phase 2B) Centered Glass App Launcher / Spotlight popover
     │   └── settings_window.rs          # (Phase 2C) On-demand pure-native Visual Settings GUI (0 MB closed)
     └── platform/

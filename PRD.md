@@ -45,13 +45,13 @@
          │  • Native Visual Settings GUI (Phase 2C)         │
          ╰──────────────────────────────────────────────────╯
 
-    ╭─────────┬──────────────────────────┬──────────╮  ╭─────────────────╮
-    │ [⊞ App] │  [Pinned Apps]  │ [Open] │  (wave)  │  │  Wi-Fi · Vol · ≡ │
-    ╰─────────┴──────────────────────────┴──────────╯  ╰─────────────────╯
-                  Main Dock Pill                       Mini Control Island
-             (wave magnification, 6 DIP                (detached 8–10 DIP by default:
-              bottom margin when taskbar                anti-wobble; optional "attached")
-              is hidden — configurable)
+    ╭─────────┬────────────────────────┬────────╮  ╭────┬──────────┬─────────────╮
+    │ [⊞ App] │  [Pinned]  │  [Open]   │ (wave) │  │ ^  │ 📶 🔊 ≡  │ 20:42 23 Des│
+    ╰─────────┴────────────────────────┴────────╯  ╰────┴──────────┴─────────────╯
+                  Main Dock Pill                       Mini Control & Status Island
+             (sleek default scale 0.88;                • ^        -> Tray Overflow (direct)
+              right-click ⊞ -> Glass Power Menu)       • 📶 🔊 ≡  -> Modular Control Center
+                                                       • Clock    -> Glass Calendar Popover
 ```
 
 | Screen Region | Owner | Contract |
@@ -80,29 +80,34 @@
 
 Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2C Settings GUI; disabled modules consume **0 MB RAM and 0% CPU**.
 
-#### FR-2.0: Grounded Bottom Positioning & Seamless Windows Taskbar Replacement
-- Add configurable `bottom_margin_dip` (`0.0..=24.0`, default **`6.0 DIP`**) in `config.toml` so once the default Windows Taskbar is hidden, the dock sits low and firmly anchored near the bottom edge while preserving its bottom specular rim and soft `PaneShadow`.
+#### FR-2.0: Grounded & Compact Dock Positioning + Seamless Taskbar Replacement
+- Add configurable `bottom_margin_dip` (`0.0..=24.0`, default **`6.0 DIP`**) and sleeker default `scale` (`0.70..=1.40`, default **`0.88`**) in `config.toml` so once the default Windows Taskbar is hidden, the dock sits low, compact, and cleanly proportioned on 14" 1920×1200 displays while keeping tight natural resting icon gaps (`8 DIP`).
 - Support seamless replacement of the default Windows Taskbar via `hide_windows_taskbar = true` (paired cleanly with Windows' native "Automatically hide the taskbar" so maximized windows reclaim full 1920×1200 screen height with zero 48px empty strip, while `TaskbarGuard` prevents the Windows taskbar from popping up accidentally on bottom hover).
-- Keep a quick fallback trigger in the Control Center (`System Tray` / `Win+B`) so hidden background tray icons remain one click away even while `Shell_TrayWnd` is hidden.
+- Provide a **dedicated `^` (System Tray Overflow) button directly on the Mini Control & Status Island** so background tray icons are one direct click away without opening the Control Center first.
 
-#### FR-2.1 (Phase 2A): Mini Control Island & Modular Liquid-Glass Control Center
-- **Mini Control Island (Bottom-Center, Right of Main Dock Pill):**
-  - Configurable `control_pill_style = "detached" | "attached"` (default **`"detached"`**, floating `8–10 DIP` right of the Main Dock Pill so hover magnification waves on app icons **never** wobble system triggers; `"attached"` joins it seamlessly into a single pill with a vertical engraved separator).
-  - Displays crisp monochrome Direct2D vector triggers (zero emoji): **Wi-Fi status**, **Volume status**, **Control Center sliders** (plus optional compact **Battery %** tabular readout).
-  - Clicking anywhere on the Mini Control Island toggles the **Glass Control Center Popover** centered above the dock/island.
-- **Modular Liquid-Glass Control Center Popover (Inspired by Simple Island):**
-  - Rendered as **individual floating rounded glass pill/squircle cards** (`radius = 16–20 DIP`) arranged in a compact modular grid with crisp `1px` specular borders, ultra-clear backdrop blur, and lazy-allocated `PaneShadow` (all GPU resources dropped immediately on close -> **0 MB idle GPU**).
-  - **Top Mini Utility Pills:** `Screenshot` (launches Windows Snipping overlay `ms-screenclip:`), `Settings` (opens the built-in Phase 2C `rust-dock` Settings GUI), and `Tray` (opens hidden system tray overflow).
+#### FR-2.1 (Phase 2A): 3-Zone Mini Control & Status Island, Modular Liquid-Glass Control Center, Glass Calendar & Glass Power/Context Menus
+- **3-Zone Mini Control & Status Island (Bottom-Center, Right of Main Dock Pill):**
+  - Configurable `control_pill_style = "detached" | "attached"` (default **`"detached"`**, floating `10 DIP` right of the Main Dock Pill with zero wobble during app hover magnification).
+  - Cleanly divided into up to 3 independent clickable zones separated by thin engraved glass dividers (each individually toggleable in Settings):
+    1. **Dedicated Tray Trigger (`^`):** Direct 1-click access to Windows' System Tray Overflow (repositioned cleanly near the dock when permitted by Windows, with graceful fallback; guarded against double-click races).
+    2. **Control Triggers (`Wi-Fi · Volume · Sliders`):** Crisp monochrome Direct2D vector icons (zero emoji); clicking toggles the **Modular Liquid-Glass Control Center** anchored tightly `10 DIP` above the dock pill.
+    3. **Clock & Date (`20:42` / `23 Des` in tabular figures `tnum`):** Wakes only once per minute on the minute boundary (`0.0%` idle CPU); clicking toggles the **Clear Liquid-Glass Calendar Popover** directly above the dock.
+- **Modular Liquid-Glass Control Center Popover (True Clear Glass + Per-Card Shadows):**
+  - Rendered as **individual floating rounded glass pill/squircle cards** (`radius = 18 DIP`, `8 DIP` gaps) with **tight, subtle per-card shadows** (NEVER a single hollow outer-frame shadow box!) and **true clear glass optics** (default `glass_opacity = 0.06`, no forced `+0.04` dark-smoke darkening on cards, softer outer edge hairline so white & pastel backgrounds stay luminous instead of turning muddy gray). All GPU resources drop immediately on close (`0 MB` idle GPU) with a fast 3s post-close Working Set trim.
+  - **Top Utility Pills:** `Screenshot` (`ms-screenclip:`), `Settings` (opens the built-in Phase 2C Visual Settings GUI).
   - **Connectivity & Quick Toggle Pills:**
-    - `Wi-Fi` pill (shows live connected SSID + active badge + click toggles radio via WinRT `Windows.Devices.Radios.Radio` + `>` chevron opens `ms-availablenetworks:` for SSID picking).
-    - `Bluetooth` pill (shows `On`/`Off` + click toggles radio via WinRT `Radio` + `>` chevron opens `ms-settings:bluetooth` for device pairing).
-    - Quick action tiles: `Night Light / Focus`, `Lock` (`LockWorkStation`), `Sleep` (`SetSuspendState`).
-  - **Optional Media Mini-Card** (`control_center_media = false` by default so it does not duplicate Nusa's music notch; toggleable ON in Settings): WinRT SMTC playback controls + title/artist + FNV-1a artwork refresh (never displaying `Brave.UserData.Profile*`).
-  - **Full-Width Glass Sliders:**
-    - **Display Brightness:** Smooth drag slider via WMI `WmiMonitorBrightnessMethods` (gracefully hidden/disabled on unsupported external monitors).
-    - **Sound Volume:** Smooth drag slider + click speaker icon to mute/unmute via Windows Core Audio (`IAudioEndpointVolume`, event-synced when volume changes externally).
-  - **Compact Footer:** Battery percentage + charging state (`GetSystemPowerStatus`, tabular figures `tnum`) + `Customize` pill jumping straight to Settings → Control Center.
-  - Dismisses cleanly via outside click (`RIDEV_INPUTSINK` Raw Input, active only while open) or `Escape`.
+    - `Wi-Fi` pill (live SSID + active badge + WinRT `Radio` toggle + `>` `ms-availablenetworks:`).
+    - `Bluetooth` pill (`On`/`Off` + WinRT `Radio` toggle + `>` `ms-settings:bluetooth`).
+    - Quick action tiles: **`Keep Awake`** (real 1-click native toggle via `SetThreadExecutionState` with active accent badge!), `Lock` (`LockWorkStation`), `Sleep` (`SetSuspendState` with Modern Standby display-off fallback).
+  - **Optional Media Mini-Card** (`control_center_media = false` by default to avoid duplicating Nusa): WinRT SMTC playback controls + title/artist + FNV-1a artwork refresh (never displaying `Brave.UserData.Profile*`).
+  - **Full-Width Glass Sliders:** **Display Brightness** (WMI `WmiMonitorBrightnessMethods`, gracefully hidden if unsupported) and **Sound Volume** + mute (Core Audio `IAudioEndpointVolume`, event-synced).
+  - **Compact Footer:** Battery percentage + charging state (`GetSystemPowerStatus`, `tnum`) + `Customize` pill (opens Settings → Appearance/Control Center).
+- **Clear Liquid-Glass Calendar Popover:**
+  - Opens centered `10 DIP` above the dock pill (`y >= 240 DIP`, lazy GPU surface dropped on close): full local date + live clock header, `<` / `>` month navigation, `Today` jump button, 7-column monthly grid with `#0A84FF` today highlight, and a quick `Notifications` trigger (`Win+N`) at the bottom.
+- **Clear Liquid-Glass Power Menu (`Win+X` Replacement) & Dock Context Menus:**
+  - Reusable pure-Rust `GlassMenu` popover replacing opaque Win32 menus everywhere in `rust-dock`:
+    1. **Glass Power Menu:** Triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock OR pressing configurable hotkey **`Alt+X`** (`RegisterHotKey`, zero `WH_KEYBOARD_LL`; `Win+X` itself is reserved by Windows `explorer.exe`). Provides direct access to: *Installed apps, Power Options, Event Viewer, System, Device Manager, Network Connections, Disk Management, Computer Management, Terminal, Terminal (Admin), Task Manager, Settings, File Explorer, Search (opens Glass Launcher), Run, Shut down / Restart / Sleep / Lock / Sign out, and Show Desktop*.
+    2. **Glass App Context Menu:** Right-clicking any app icon on the Dock opens a Clear Liquid Glass menu (`Open / New Window`, `Pin / Unpin from Dock`, `Close Window(s)`) matching the rest of the shell.
 
 #### FR-2.2 (Phase 2B): Glass App Launcher / Spotlight (Windows Start Menu Replacement)
 - **Dual Trigger:**
@@ -129,10 +134,11 @@ Every Phase 2 module can be enabled/disabled in `config.toml` or via the Phase 2
 
 ---
 
-### Phase 3 — Hardware & Optical Polish
+### Phase 3 — Hardware, Notifications & Optical Polish
 
-- **FR-3.1: AirPods Pro / Max BLE Battery Card:** Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity (`0x004C`, type `0x07`) into a centered/above-dock Liquid Glass popup showing Left, Right, and Case battery rings. Gracefully disabled if Bluetooth is off.
-- **FR-3.2: Optional Optical Refraction Edge Shader:** Optional `glass_style = "clear" | "liquid"` D3D11/D2D subtle edge refraction highlight while preserving `0%` idle GPU cost.
+- **FR-3.1: Glass Notification Center (Optional Sparse MSIX Identity):** Because Windows 11 restricts `UserNotificationListener` to packaged apps (blocking standalone `.exe` binaries), Phase 3 optionally supports a lightweight local Sparse MSIX Package registration so `rust-dock` can display and dismiss real Windows/WhatsApp/Discord notifications inside the Clear Liquid-Glass Calendar/Notification flyout without Windhawk.
+- **FR-3.2: AirPods Pro / Max BLE Battery Card:** Passive `BluetoothLEAdvertisementWatcher` decoding Apple Continuity (`0x004C`, type `0x07`) into a centered/above-dock Liquid Glass popup showing Left, Right, and Case battery rings. Gracefully disabled if Bluetooth is off.
+- **FR-3.3: Optional Optical Refraction Edge Shader:** Optional `glass_style = "clear" | "liquid"` D3D11/D2D subtle edge refraction highlight while preserving `0%` idle GPU cost.
 
 ---
 

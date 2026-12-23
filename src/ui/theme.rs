@@ -1,5 +1,7 @@
 //! Design tokens from `DESIGN_SYSTEM.md`. Lengths are DIPs at scale 1.
 
+use crate::config::{Config, TextColorMode};
+
 /// Straight-alpha sRGB, the form Direct2D brushes take.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorRgba {
@@ -22,26 +24,40 @@ impl ColorRgba {
     pub const fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
     }
+
+    /// How bright the color looks, from 0 to 1. Ignores the alpha.
+    pub fn luminance(self) -> f32 {
+        0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
+    }
 }
 
+/// The default of `glass_tint_rgb`.
+pub const GLASS_TINT_RGB: u32 = 0x121218;
 /// A breath of smoke. The alpha is the default of `glass_opacity`.
-pub const GLASS_TINT_DARK: ColorRgba = ColorRgba::hex(0x121218, 0.10);
-/// Tooltips. The alpha comes from `tooltip_opacity`.
-pub const GLASS_TINT_ELEVATED: ColorRgba = ColorRgba::hex(0x1A1A20, 0.16);
-/// The outer edge pixel, which separates glass from bright backgrounds.
-pub const GLASS_EDGE_DARK: ColorRgba = ColorRgba::hex(0x000000, 0.35);
+pub const GLASS_TINT_DARK: ColorRgba = ColorRgba::hex(GLASS_TINT_RGB, 0.06);
+/// Tooltips, for the default tint. See `GlassStyle::tooltip`.
+pub const GLASS_TINT_ELEVATED: ColorRgba = ColorRgba::hex(0x1A1A20, 0.10);
+/// The outer edge pixel. It separates glass from bright backgrounds, but never
+/// looks like an outline there.
+pub const GLASS_EDGE_DARK: ColorRgba = ColorRgba::hex(0x000000, 0.18);
 /// The inner edge pixel: light on the top, the sides and the bottom.
 pub const GLASS_RIM: [ColorRgba; 3] = [
-    ColorRgba::hex(0xFFFFFF, 0.36),
-    ColorRgba::hex(0xFFFFFF, 0.12),
-    ColorRgba::hex(0xFFFFFF, 0.22),
+    ColorRgba::hex(0xFFFFFF, 0.42),
+    ColorRgba::hex(0xFFFFFF, 0.14),
+    ColorRgba::hex(0xFFFFFF, 0.24),
+];
+/// The edge of everything that opens above the dock.
+pub const GLASS_RIM_PILL_CONTROL: [ColorRgba; 3] = [
+    ColorRgba::hex(0xFFFFFF, 0.48),
+    ColorRgba::hex(0xFFFFFF, 0.20),
+    ColorRgba::hex(0xFFFFFF, 0.30),
 ];
 /// Light refracted inside the pane: top, middle and bottom. The middle stays
 /// clear, so that nothing veils the view through the glass.
 pub const GLASS_SHEEN: [ColorRgba; 3] = [
-    ColorRgba::hex(0xFFFFFF, 0.06),
+    ColorRgba::hex(0xFFFFFF, 0.08),
     ColorRgba::hex(0xFFFFFF, 0.0),
-    ColorRgba::hex(0xFFFFFF, 0.025),
+    ColorRgba::hex(0xFFFFFF, 0.03),
 ];
 /// An engraved line: dark on its left side, light on its right side.
 pub const GLASS_SEPARATOR: [ColorRgba; 2] = [
@@ -52,56 +68,172 @@ pub const GLASS_SEPARATOR: [ColorRgba; 2] = [
 pub const CARD_HIGHLIGHT: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.10);
 pub const CARD_EDGE: ColorRgba = ColorRgba::hex(0x000000, 0.16);
 pub const TEXT_PRIMARY: ColorRgba = ColorRgba::hex(0xF5F5F7, 1.0);
+pub const TEXT_PRIMARY_DARK: ColorRgba = ColorRgba::hex(0x141418, 0.95);
 pub const TEXT_SECONDARY: ColorRgba = ColorRgba::hex(0xA1A1A6, 1.0);
 /// Secondary text directly on glass, where a fixed gray could vanish.
 pub const TEXT_ON_GLASS: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.92);
 pub const DOT_ACTIVE: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.95);
 pub const DOT_RUNNING: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.50);
+/// Accents show a state of the system. They never decorate.
+pub const ACCENT_BLUE: ColorRgba = ColorRgba::hex(0x0A84FF, 1.0);
+pub const ACCENT_GREEN: ColorRgba = ColorRgba::hex(0x30D158, 1.0);
+pub const ACCENT_AMBER: ColorRgba = ColorRgba::hex(0xFF9F0A, 1.0);
 pub const ACCENT_RED: ColorRgba = ColorRgba::hex(0xFF453A, 1.0);
 /// Tint opacity when the live backdrop blur is unavailable.
 pub const GLASS_OPAQUE_FALLBACK: f32 = 0.96;
 
-/// Standard deviation of the blur behind the glass, in DIPs. Text and shapes lose
-/// their edges but not their place, so the glass reads as clear.
+/// Standard deviation of the blur behind the glass, in DIPs, and the default of
+/// `glass_blur_dip`. Text and shapes lose their edges but not their place, so
+/// the glass reads as clear.
 pub const BACKDROP_BLUR: f32 = 3.5;
 /// Slightly above 1, because blurring averages colors toward gray.
 pub const BACKDROP_SATURATION: f32 = 1.25;
 
-/// Clear glass may lie on a white window. Light text, crosses and dots therefore
-/// bring their own shadow, instead of the glass getting darker for them.
+/// Clear glass may lie on a white window. Light text, symbols and dots therefore
+/// bring their own shadow, instead of the glass getting darker for them. For
+/// dark ink, the same outline is light and faint. See `Ink::halo`.
 ///
 /// Text: how far each copy of the shadow is moved, in DIPs, and its opacity. The
 /// copy below the text is the strongest. The others close the outline of every
-/// letter. Without them, light text dissolves in a white window.
+/// letter. Without them, light text dissolves in a white window. Three of them
+/// meet beside every stroke, so each one is faint.
 pub const TEXT_SHADOW: [(f32, f32, f32); 8] = [
-    (-1.0, -1.0, 0.30),
-    (1.0, -1.0, 0.30),
-    (-1.0, 1.0, 0.30),
-    (1.0, 1.0, 0.30),
-    (0.0, -1.0, 0.55),
-    (-1.0, 0.0, 0.55),
-    (1.0, 0.0, 0.55),
-    (0.0, 1.0, 0.60),
+    (-1.0, -1.0, 0.14),
+    (1.0, -1.0, 0.14),
+    (-1.0, 1.0, 0.16),
+    (1.0, 1.0, 0.16),
+    (0.0, -1.0, 0.38),
+    (-1.0, 0.0, 0.38),
+    (1.0, 0.0, 0.38),
+    (0.0, 1.0, 0.42),
 ];
-pub const CROSS_SHADOW: ColorRgba = ColorRgba::hex(0x000000, 0.55);
+/// Symbols and crosses.
+pub const SYMBOL_SHADOW: f32 = 0.42;
+/// Width of the pen that draws them, in DIPs.
+pub const SYMBOL_STROKE: f32 = 1.5;
 /// Dots and the drop indicator.
-pub const MARK_SHADOW: ColorRgba = ColorRgba::hex(0x000000, 0.45);
-/// How far the shadow of crosses and marks reaches beyond them, in DIPs.
+pub const MARK_SHADOW: f32 = 0.45;
+/// How far the shadow of symbols and marks reaches beyond them, in DIPs.
 pub const MARK_SHADOW_SPREAD: f32 = 0.75;
 
-/// A soft black shadow. Never a colored glow.
-pub const SHADOW: ColorRgba = ColorRgba::hex(0x000000, 0.35);
+/// The knob of a slider, from the bottom to the top layer: how far the layer
+/// reaches beyond the knob, how far it is moved down, and its color.
+pub const KNOB: [(f32, f32, ColorRgba); 3] = [
+    (1.5, 1.0, ColorRgba::hex(0x000000, 0.14)),
+    (0.5, 0.5, ColorRgba::hex(0x000000, 0.28)),
+    (0.0, 0.0, ColorRgba::hex(0xFFFFFF, 1.0)),
+];
+
+/// The colors of everything that is written on the glass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ink {
+    pub primary: ColorRgba,
+    /// Subtitles.
+    pub secondary: ColorRgba,
+    /// Labels that are not in focus, directly on clear glass.
+    pub quiet: ColorRgba,
+    pub dot_active: ColorRgba,
+    pub dot_running: ColorRgba,
+    /// A recess in the glass, and its inner edge: the badge of a switch that is
+    /// off, or the empty part of a slider.
+    pub film: ColorRgba,
+    pub film_edge: ColorRgba,
+    /// The outline that separates ink from a background of the same brightness.
+    /// Its alpha scales the opacity of every shadow above.
+    pub halo: ColorRgba,
+}
+
+impl Ink {
+    pub const LIGHT: Self = Self {
+        primary: TEXT_PRIMARY,
+        secondary: TEXT_SECONDARY,
+        quiet: TEXT_ON_GLASS,
+        dot_active: DOT_ACTIVE,
+        dot_running: DOT_RUNNING,
+        film: ColorRgba::hex(0xFFFFFF, 0.16),
+        film_edge: ColorRgba::hex(0x000000, 0.14),
+        halo: ColorRgba::hex(0x000000, 1.0),
+    };
+    pub const DARK: Self = Self {
+        primary: TEXT_PRIMARY_DARK,
+        secondary: TEXT_PRIMARY_DARK.with_alpha(0.66),
+        quiet: TEXT_PRIMARY_DARK.with_alpha(0.86),
+        dot_active: TEXT_PRIMARY_DARK,
+        dot_running: TEXT_PRIMARY_DARK.with_alpha(0.50),
+        film: ColorRgba::hex(0x000000, 0.08),
+        film_edge: ColorRgba::hex(0x000000, 0.14),
+        halo: ColorRgba::hex(0xFFFFFF, 0.75),
+    };
+
+    /// The outline of something that casts a shadow of the given opacity.
+    pub fn shadow(&self, opacity: f32) -> ColorRgba {
+        self.halo.with_alpha(self.halo.a * opacity)
+    }
+}
+
+/// `TextColorMode::Auto` is dark on a tint that is brighter and denser than this.
+const BRIGHT_TINT: f32 = 0.55;
+const DENSE_TINT: f32 = 0.25;
+
+/// How all glass looks. It follows the settings while the dock runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlassStyle {
+    /// The alpha is `glass_opacity`.
+    pub tint: ColorRgba,
+    /// `glass_blur_dip`.
+    pub blur: f32,
+    pub ink: TextColorMode,
+}
+
+impl GlassStyle {
+    pub fn of(config: &Config) -> Self {
+        Self {
+            tint: ColorRgba::hex(config.glass_tint_rgb, config.glass_opacity),
+            blur: config.glass_blur_dip,
+            ink: config.text_color_mode,
+        }
+    }
+
+    /// Popovers are exactly as clear as the dock. More tint would turn into gray
+    /// mud above a white window.
+    pub fn popover(&self) -> ColorRgba {
+        self.tint
+    }
+
+    /// Above the dock by as much as `GLASS_TINT_ELEVATED` is above the default
+    /// tint: slightly brighter and denser.
+    pub fn tooltip(&self) -> ColorRgba {
+        const LIFT: f32 = GLASS_TINT_ELEVATED.r - GLASS_TINT_DARK.r;
+        const DENSER: f32 = GLASS_TINT_ELEVATED.a - GLASS_TINT_DARK.a;
+        let lift = |channel: f32| (channel + LIFT).min(1.0);
+        ColorRgba {
+            r: lift(self.tint.r),
+            g: lift(self.tint.g),
+            b: lift(self.tint.b),
+            a: (self.tint.a + DENSER).min(0.85),
+        }
+    }
+
+    /// The ink for panes that show a live blur, or for opaque ones.
+    pub fn ink(&self, blurred: bool) -> Ink {
+        let bright =
+            self.tint.luminance() > BRIGHT_TINT && tint_opacity(self.tint.a, blurred) >= DENSE_TINT;
+        match self.ink {
+            TextColorMode::Dark => Ink::DARK,
+            TextColorMode::Auto if bright => Ink::DARK,
+            TextColorMode::Auto | TextColorMode::Light => Ink::LIGHT,
+        }
+    }
+}
+
+/// The soft black shadow of a large pane, such as the dock. Never a colored glow.
+pub const SHADOW_OPACITY: f32 = 0.30;
 pub const SHADOW_BLUR: f32 = 18.0;
 pub const SHADOW_OFFSET_Y: f32 = 6.0;
-
-/// Previews carry more text than the dock, so they are slightly denser.
-pub fn popover_opacity(glass_opacity: f32) -> f32 {
-    (glass_opacity + 0.04).clamp(0.04, 0.85)
-}
-
-pub fn tooltip_opacity(glass_opacity: f32) -> f32 {
-    (glass_opacity + 0.06).clamp(0.06, 0.85)
-}
+/// The tight shadow of each card, where several stand close together.
+pub const SHADOW_OPACITY_TILE: f32 = 0.20;
+pub const SHADOW_BLUR_TILE: f32 = 8.0;
+pub const SHADOW_OFFSET_Y_TILE: f32 = 2.0;
 
 /// The tint opacity to draw. A pane without a live blur must be opaque, or the
 /// unblurred desktop would show through it.
@@ -114,11 +246,20 @@ pub fn tint_opacity(requested: f32, blurred: bool) -> f32 {
 }
 
 pub const DOCK_PILL_HEIGHT: f32 = 62.0;
-pub const DOCK_BOTTOM_MARGIN: f32 = 10.0;
+/// The default of `bottom_margin_dip`: low above the edge of the screen.
+pub const DOCK_BOTTOM_MARGIN: f32 = 6.0;
+/// The least space between the dock and a visible Windows taskbar.
+pub const TASKBAR_CLEARANCE: f32 = 10.0;
 pub const DOCK_CORNER_RADIUS: f32 = 20.0;
 pub const DOCK_PAD_X: f32 = 12.0;
 pub const ICON_BASE_SIZE: f32 = 44.0;
+/// Between resting icons. A short row has wider gaps, because they hold the room
+/// for the magnification wave, but never wider than `ICON_GAP_MAX`.
 pub const ICON_GAP: f32 = 8.0;
+pub const ICON_GAP_MAX: f32 = 10.0;
+/// What should remain of a gap while the wave passes, and what has to.
+pub const WAVE_GAP: f32 = 4.0;
+pub const WAVE_GAP_MIN: f32 = 1.5;
 pub const MAGNIFY_RADIUS: f32 = 110.0;
 /// Space between the icon baseline and the pill bottom. Holds the dots.
 pub const ICON_BOTTOM_INSET: f32 = 10.0;
@@ -126,6 +267,33 @@ pub const DOT_SIZE_ACTIVE: f32 = 4.0;
 pub const DOT_SIZE_RUNNING: f32 = 3.5;
 pub const DOT_BOTTOM_INSET: f32 = 4.0;
 pub const SEPARATOR_HEIGHT: f32 = 30.0;
+
+/// The highlight below the launcher and the zones of the island.
+pub const BUTTON_RADIUS: f32 = 14.0;
+/// The launcher symbol, inside a slot of `ICON_BASE_SIZE`.
+pub const LAUNCHER_ICON_SIZE: f32 = 36.0;
+/// Between the dock and the detached Mini Control & Status Island.
+pub const CONTROL_ISLAND_GAP: f32 = 10.0;
+pub const CONTROL_ISLAND_HEIGHT: f32 = DOCK_PILL_HEIGHT;
+pub const CONTROL_ICON_SIZE: f32 = 22.0;
+pub const CONTROL_ICON_GAP: f32 = 13.0;
+pub const TRAY_ICON_SIZE: f32 = 20.0;
+/// Between the content of a zone and its dividers, or the ends of the island.
+pub const ZONE_PAD_X: f32 = 14.0;
+
+/// The corners of a large pane above the dock.
+pub const PANE_RADIUS: f32 = 20.0;
+pub const CALENDAR_WIDTH: f32 = 312.0;
+pub const GLASS_MENU_WIDTH: f32 = 236.0;
+/// Between the dock and what a click opens above it. The scale does not change it.
+pub const POPOVER_GAP: f32 = 10.0;
+/// Between the largest icon and a live preview.
+pub const PREVIEW_GAP: f32 = 8.0;
+
+pub const CONTROL_CENTER_WIDTH: f32 = 348.0;
+/// Between the cards of the Control Center.
+pub const CONTROL_CARD_GAP: f32 = 8.0;
+pub const CONTROL_PILL_RADIUS: f32 = 18.0;
 
 pub const TOOLTIP_HEIGHT: f32 = 26.0;
 /// Distance from the icon top to the tooltip top.
@@ -140,6 +308,12 @@ pub const PREVIEW_CARD_HEIGHT: f32 = 132.0;
 pub const FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const FONT_FALLBACK: &str = "Segoe UI";
 pub const FONT_SIZE_LABEL: f32 = 12.5;
+pub const FONT_SIZE_CAPTION: f32 = 11.0;
+/// The clock in the calendar.
+pub const FONT_SIZE_HEADLINE: f32 = 28.0;
+/// The clock on the island, which gets smaller together with the dock.
+pub const FONT_SIZE_TIME: f32 = 14.5;
+pub const FONT_SIZE_DATE: f32 = 12.0;
 
 #[cfg(test)]
 mod tests {
@@ -150,7 +324,7 @@ mod tests {
         let tint = GLASS_TINT_DARK;
         assert_eq!(tint.r, 18.0 / 255.0);
         assert_eq!(tint.b, 24.0 / 255.0);
-        assert_eq!(tint.a, 0.10);
+        assert_eq!(tint.a, 0.06);
         assert_eq!(ACCENT_RED.with_alpha(0.5).a, 0.5);
     }
 
@@ -161,18 +335,17 @@ mod tests {
             GLASS_TINT_DARK,
             GLASS_TINT_ELEVATED,
             GLASS_EDGE_DARK,
-            SHADOW,
-            CROSS_SHADOW,
-            MARK_SHADOW,
             CARD_HIGHLIGHT,
             CARD_EDGE,
             TEXT_PRIMARY,
             TEXT_SECONDARY,
             DOT_ACTIVE,
             DOT_RUNNING,
+            TEXT_PRIMARY_DARK,
         ]
         .into_iter()
         .chain(GLASS_RIM)
+        .chain(GLASS_RIM_PILL_CONTROL)
         .chain(GLASS_SEPARATOR)
         .chain(GLASS_SHEEN)
         {
@@ -190,16 +363,111 @@ mod tests {
         }
     }
 
+    fn style(rgb: u32, opacity: f32, ink: TextColorMode) -> GlassStyle {
+        GlassStyle {
+            tint: ColorRgba::hex(rgb, opacity),
+            blur: BACKDROP_BLUR,
+            ink,
+        }
+    }
+
     #[test]
-    fn popovers_and_tooltips_follow_the_configured_opacity() {
-        let both = |opacity| (popover_opacity(opacity), tooltip_opacity(opacity));
-        let near = |(a, b): (f32, f32), (c, d): (f32, f32)| {
-            assert!((a - c).abs() < 1e-6 && (b - d).abs() < 1e-6, "{a} {b}");
+    fn popovers_and_tooltips_follow_the_configured_tint() {
+        let near = |color: ColorRgba, rgb: u32, a: f32| {
+            let wanted = ColorRgba::hex(rgb, a);
+            let off = |a: f32, b: f32| (a - b).abs() > 1e-4;
+            let wrong = off(color.r, wanted.r)
+                || off(color.g, wanted.g)
+                || off(color.b, wanted.b)
+                || off(color.a, wanted.a);
+            assert!(!wrong, "{color:?} is not {wanted:?}");
         };
-        near(both(GLASS_TINT_DARK.a), (0.14, 0.16));
-        assert_eq!(GLASS_TINT_ELEVATED.a, 0.16);
-        near(both(0.0), (0.04, 0.06));
-        near(both(0.85), (0.85, 0.85));
+        let of = |opacity| style(GLASS_TINT_RGB, opacity, TextColorMode::Auto);
+        let default = GlassStyle::of(&Config::default());
+        assert_eq!(default, of(0.06));
+        let elevated = GLASS_TINT_ELEVATED;
+        near(default.tooltip(), 0x1A1A20, elevated.a);
+        assert_eq!(elevated, ColorRgba::hex(0x1A1A20, 0.10));
+        near(of(0.0).tooltip(), 0x1A1A20, 0.04);
+        near(of(0.85).tooltip(), 0x1A1A20, 0.85);
+        // A tint of the user is not mixed with the default one.
+        let frost = style(0xF4F6FA, 0.40, TextColorMode::Auto);
+        near(frost.tooltip(), 0xFCFEFF, 0.44);
+        // Popovers are as clear as the user wants the glass to be.
+        for style in [default, of(0.0), of(0.85), frost] {
+            assert_eq!(style.popover(), style.tint);
+        }
+    }
+
+    /// White behind the glass has to stay luminous, without any gray mud.
+    #[test]
+    fn clear_glass_over_white_is_luminous() {
+        let style = GlassStyle::of(&Config::default());
+        for tint in [style.tint, style.popover()] {
+            let over_white = |channel: f32| channel * tint.a + 1.0 - tint.a;
+            let seen = ColorRgba {
+                r: over_white(tint.r),
+                g: over_white(tint.g),
+                b: over_white(tint.b),
+                a: 1.0,
+            };
+            assert!(seen.luminance() > 0.92, "{}", seen.luminance());
+        }
+        assert_eq!(GLASS_EDGE_DARK.a, 0.18);
+        assert_eq!(GLASS_RIM.map(|color| color.a), [0.42, 0.14, 0.24]);
+        let small = GLASS_RIM_PILL_CONTROL.map(|color| color.a);
+        assert_eq!(small, [0.48, 0.20, 0.30]);
+        assert_eq!(GLASS_SHEEN.map(|color| color.a), [0.08, 0.0, 0.03]);
+    }
+
+    #[test]
+    fn auto_ink_is_dark_only_on_a_bright_and_dense_tint() {
+        let auto = |rgb, opacity| style(rgb, opacity, TextColorMode::Auto).ink(true);
+        for (rgb, opacity, wanted) in [
+            (GLASS_TINT_RGB, 0.10, Ink::LIGHT),
+            (GLASS_TINT_RGB, 0.85, Ink::LIGHT),
+            (0xF4F6FA, 0.10, Ink::LIGHT),
+            (0xF4F6FA, 0.24, Ink::LIGHT),
+            (0xF4F6FA, 0.25, Ink::DARK),
+            (0xF4F6FA, 0.85, Ink::DARK),
+            (0x1A2A4A, 0.60, Ink::LIGHT), // midnight
+            (0x64748B, 0.60, Ink::LIGHT), // slate
+            (0xFFFF00, 0.60, Ink::DARK),  // bright, although it has no blue
+            (0x0000FF, 0.60, Ink::LIGHT),
+        ] {
+            assert_eq!(auto(rgb, opacity), wanted, "#{rgb:06X} at {opacity}");
+        }
+        // The threshold itself, in gray: 0.55 is between 140 and 141.
+        assert_eq!(auto(0x8C8C8C, 0.5), Ink::LIGHT);
+        assert_eq!(auto(0x8D8D8D, 0.5), Ink::DARK);
+    }
+
+    /// Without a live blur the pane is opaque, however clear it was meant to be.
+    #[test]
+    fn auto_ink_follows_the_tint_that_is_really_shown() {
+        let frost = style(0xF4F6FA, 0.10, TextColorMode::Auto);
+        assert_eq!(frost.ink(true), Ink::LIGHT);
+        assert_eq!(frost.ink(false), Ink::DARK);
+        let clear = GlassStyle::of(&Config::default());
+        assert_eq!(clear.ink(false), Ink::LIGHT);
+    }
+
+    #[test]
+    fn a_fixed_ink_ignores_the_tint() {
+        for rgb in [GLASS_TINT_RGB, 0xFFFFFF] {
+            for opacity in [0.0, 0.5] {
+                for blurred in [true, false] {
+                    let ink = |mode| style(rgb, opacity, mode).ink(blurred);
+                    assert_eq!(ink(TextColorMode::Dark), Ink::DARK);
+                    assert_eq!(ink(TextColorMode::Light), Ink::LIGHT);
+                }
+            }
+        }
+        assert_eq!(Ink::DARK.primary, ColorRgba::hex(0x141418, 0.95));
+        assert_eq!(Ink::LIGHT.primary, ColorRgba::hex(0xF5F5F7, 1.0));
+        assert_eq!(Ink::LIGHT.halo.r, 0.0, "a dark outline");
+        assert_eq!(Ink::DARK.halo.r, 1.0, "no dark outline");
+        const { assert!(Ink::DARK.halo.a < Ink::LIGHT.halo.a, "only a faint one") };
     }
 
     /// The glass itself, as gray values: `glass_opacity` above a gray backdrop.
@@ -209,8 +477,8 @@ mod tests {
 
     #[test]
     fn white_stays_white_and_black_stays_black_behind_the_glass() {
-        for opacity in [0.0, GLASS_TINT_DARK.a, popover_opacity(GLASS_TINT_DARK.a)] {
-            assert!(through_glass(opacity, 1.0) > 0.85, "no gray veil on white");
+        for opacity in [0.0, GLASS_TINT_DARK.a] {
+            assert!(through_glass(opacity, 1.0) > 0.92, "no gray veil on white");
             assert!(through_glass(opacity, 0.0) < 0.02, "no haze on black");
         }
         assert_eq!(through_glass(0.0, 0.4), 0.4, "pure blur without a tint");
@@ -223,22 +491,39 @@ mod tests {
         a.max(b) / a.min(b)
     }
 
+    /// The shadow beside the weakest edge of a letter. Three copies meet there: the
+    /// one that is moved to that side, and its two neighbors.
+    fn text_outline() -> f32 {
+        let alpha = |x: f32, y: f32| {
+            let mut copies = TEXT_SHADOW.iter();
+            copies.find(|copy| (copy.0, copy.1) == (x, y)).unwrap().2
+        };
+        let edges = [
+            [(-1.0, 0.0), (-1.0, -1.0), (-1.0, 1.0)],
+            [(1.0, 0.0), (1.0, -1.0), (1.0, 1.0)],
+            [(0.0, -1.0), (-1.0, -1.0), (1.0, -1.0)],
+            [(0.0, 1.0), (-1.0, 1.0), (1.0, 1.0)],
+        ];
+        let shade = |edge: [(f32, f32); 3]| {
+            let light: f32 = edge.iter().map(|(x, y)| 1.0 - alpha(*x, *y)).product();
+            1.0 - light
+        };
+        edges.into_iter().map(shade).fold(1.0, f32::min)
+    }
+
     /// Light marks stand out from the glass or, where it is bright, from their
-    /// own shadow.
+    /// own shadow. Text needs more contrast than symbols, which are larger.
     #[test]
     fn marks_stay_readable_on_every_background() {
-        // The weakest side of a letter decides, corners aside.
-        let sides = TEXT_SHADOW.iter().filter(|(x, y, _)| x * y == 0.0);
-        let text = sides.map(|(.., alpha)| *alpha).fold(1.0, f32::min);
-        let opacity = popover_opacity(GLASS_TINT_DARK.a);
+        let text = text_outline();
         for step in 0..=20 {
-            let glass = through_glass(opacity, step as f32 / 20.0);
+            let glass = through_glass(GLASS_TINT_DARK.a, step as f32 / 20.0);
             for (mark, shadow, wanted) in [
                 (TEXT_PRIMARY, text, 4.5),
                 (TEXT_ON_GLASS, text, 4.0),
-                (TEXT_ON_GLASS, CROSS_SHADOW.a, 4.0),
-                (DOT_ACTIVE, MARK_SHADOW.a, 3.0),
-                (DOT_RUNNING, MARK_SHADOW.a, 1.5),
+                (TEXT_PRIMARY, SYMBOL_SHADOW, 3.0),
+                (DOT_ACTIVE, MARK_SHADOW, 3.0),
+                (DOT_RUNNING, MARK_SHADOW, 1.5),
             ] {
                 let dark = glass * (1.0 - shadow);
                 let light = mark.r * mark.a + dark * (1.0 - mark.a);
@@ -246,6 +531,49 @@ mod tests {
                 assert!(best >= wanted, "{mark:?} on {glass}: {best}");
             }
         }
+    }
+
+    /// Dark ink on every tint that selects it, and where the user forces it onto
+    /// clear glass. Its light outline has to carry it over a dark desktop.
+    #[test]
+    fn dark_ink_stays_readable_on_every_background() {
+        let halo = text_outline() * Ink::DARK.halo.a;
+        let ink = Ink::DARK.primary;
+        for (tint, opacity, wanted) in [
+            (0.555, 0.25, 4.0),
+            (0.96, 0.25, 4.5),
+            (0.96, 0.85, 12.0),
+            (GLASS_TINT_DARK.r, GLASS_TINT_DARK.a, 3.0),
+        ] {
+            for step in 0..=20 {
+                let glass = tint * opacity + step as f32 / 20.0 * (1.0 - opacity);
+                let light = glass + halo * (1.0 - glass);
+                let dark = |below: f32| ink.r * ink.a + below * (1.0 - ink.a);
+                let best = contrast(dark(glass), glass).max(contrast(dark(light), light));
+                assert!(best >= wanted, "{tint} at {opacity} on {step}: {best}");
+            }
+        }
+    }
+
+    /// No heavy charcoal outline: a soft shade is enough to carry the letters.
+    #[test]
+    fn outlines_are_soft() {
+        assert_eq!(SYMBOL_SHADOW, 0.42);
+        assert!(text_outline() < 0.60, "{}", text_outline());
+        for (x, y, alpha) in TEXT_SHADOW {
+            let limit = if x * y == 0.0 { 0.45 } else { 0.20 };
+            assert!(alpha <= limit, "{x},{y}: {alpha}");
+        }
+    }
+
+    /// What is off or empty is a shallow recess: a film with a faint inner edge.
+    #[test]
+    fn recesses_are_translucent() {
+        assert_eq!(Ink::LIGHT.film, ColorRgba::hex(0xFFFFFF, 0.16));
+        assert_eq!(Ink::LIGHT.film_edge, ColorRgba::hex(0x000000, 0.14));
+        // Dark ink is for bright glass, where nobody would see a white film.
+        assert_eq!(Ink::DARK.film, ColorRgba::hex(0x000000, 0.08));
+        assert_eq!(Ink::DARK.film_edge, ColorRgba::hex(0x000000, 0.14));
     }
 
     /// The shadow surrounds the text and falls down, never up.

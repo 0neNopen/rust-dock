@@ -22,19 +22,26 @@ taffy = { version = "0.7", default-features = false, features = ["std", "taffy_t
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+windows-collections = "0.3"
 windows-core = "0.62"
+windows-future = "0.3"
 windows-numerics = "0.3"
 
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Devices_Radios",
     "Foundation",
     "Graphics_Effects",
+    "Media_Control",
+    "Networking_Connectivity",
+    "Storage_Streams",
     "System",
     "UI",
     "UI_Composition",
     "UI_Composition_Desktop",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
@@ -44,6 +51,9 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
@@ -52,13 +62,17 @@ features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_System_Wmi",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

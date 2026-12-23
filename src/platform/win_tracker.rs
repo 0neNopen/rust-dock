@@ -2,10 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use windows::core::{w, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT, WPARAM};
+use windows::core::{w, Error, Result, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, RECT, WIN32_ERROR,
+    WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -17,8 +20,8 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellItem2, SHCreateItemFromParsingName, ShellExecuteExW, SEE_MASK_NOASYNC,
-    SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
+    IShellItem, IShellItem2, SHCreateItemFromParsingName, ShellExecuteExW, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
@@ -564,30 +567,99 @@ fn launch_directory<'a>(path: &'a str, aumid: Option<&str>) -> Option<&'a Path> 
         .filter(|parent| !parent.as_os_str().is_empty())
 }
 
-/// Starts an app or opens a file. Runs on its own thread because the shell may
-/// block for seconds, for example on an elevation prompt.
-pub fn launch_app(path: &str, aumid: Option<&str>) {
-    let file = HSTRING::from(shell_path(path, aumid));
-    let directory = launch_directory(path, aumid).map(HSTRING::from);
-    std::thread::spawn(move || {
+/// Something for the shell to start.
+#[derive(Debug, Clone, Copy, Default)]
+struct Start<'a> {
+    file: &'a str,
+    arguments: &'a str,
+    directory: Option<&'a Path>,
+    as_admin: bool,
+    /// Windows shows no message if there is no such file.
+    is_quiet: bool,
+}
+
+impl Start<'_> {
+    /// The shell may block for seconds, for example on an elevation prompt.
+    fn run(&self) -> Result<()> {
+        let file = HSTRING::from(self.file);
+        let arguments = (!self.arguments.is_empty()).then(|| HSTRING::from(self.arguments));
+        let directory = self.directory.map(HSTRING::from);
+        let pointer = |text: &Option<HSTRING>| {
+            let text = text.as_ref();
+            text.map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr()))
+        };
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC,
             lpFile: PCWSTR(file.as_ptr()),
-            lpDirectory: directory
-                .as_ref()
-                .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr())),
+            lpParameters: pointer(&arguments),
+            lpDirectory: pointer(&directory),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
+        if self.as_admin {
+            info.lpVerb = w!("runas");
+        }
+        if self.is_quiet {
+            info.fMask |= SEE_MASK_FLAG_NO_UI;
+        }
         // SAFETY: the strings outlive the synchronous call, and COM is balanced.
         unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            if let Err(error) = ShellExecuteExW(&mut info) {
-                tracing::warn!(%error, "launch failed");
-            }
+            let started = ShellExecuteExW(&mut info);
             if com.is_ok() {
                 CoUninitialize();
+            }
+            started
+        }
+    }
+}
+
+fn is_missing(error: &Error) -> bool {
+    [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].contains(&WIN32_ERROR(
+        // The code of Windows is in the lower half.
+        error.code().0 as u32 & 0xFFFF,
+    ))
+}
+
+/// Starts an app or opens a file. Returns at once.
+pub fn launch_app(path: &str, aumid: Option<&str>) {
+    let file = shell_path(path, aumid);
+    let directory = launch_directory(path, aumid).map(Path::to_owned);
+    std::thread::spawn(move || {
+        let start = Start {
+            file: &file,
+            directory: directory.as_deref(),
+            ..Start::default()
+        };
+        if let Err(error) = start.run() {
+            tracing::warn!(%error, "launch failed");
+        }
+    });
+}
+
+/// Starts the first of these programs that is installed, in the folder of the
+/// user. Returns at once.
+pub fn launch_program(programs: &'static [&'static str], arguments: &'static str, as_admin: bool) {
+    std::thread::spawn(move || {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        for (index, file) in programs.iter().enumerate() {
+            let start = Start {
+                file,
+                arguments,
+                directory: home.as_deref(),
+                as_admin,
+                // Only the last one is really missed.
+                is_quiet: index + 1 < programs.len(),
+            };
+            match start.run() {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, file, "launch failed");
+                    if !is_missing(&error) {
+                        return; // The user has refused it.
+                    }
+                }
             }
         }
     });
@@ -596,6 +668,23 @@ pub fn launch_app(path: &str, aumid: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+
+    /// The next program is for PCs without the first one, not for a user who has
+    /// refused it.
+    #[test]
+    fn only_a_missing_program_is_replaced() {
+        for missing in [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND] {
+            assert!(is_missing(&missing.into()));
+        }
+        assert!(!is_missing(&ERROR_CANCELLED.into()));
+        let nothing = Start {
+            file: "rust-dock-test-no-such-program.exe",
+            is_quiet: true,
+            ..Start::default()
+        };
+        assert!(is_missing(&nothing.run().unwrap_err()));
+    }
     use windows::Win32::UI::WindowsAndMessaging::{
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::config::VisibilityMode;
+use crate::core::dock_state::Popover;
 
 /// An `HWND` value, kept as an integer so that core code stays platform-free.
 pub type WindowId = isize;
@@ -12,6 +13,20 @@ pub type WindowId = isize;
 pub enum Surface {
     Dock,
     Popover,
+    ControlCenter,
+    Calendar,
+    Menu,
+}
+
+/// A key that something above the dock takes from the app with the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Escape,
+    Enter,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +41,8 @@ pub enum TimerId {
     Geometry,
     /// Trims the working set once the dock has been idle.
     IdleTrim,
+    /// The minute on the clock is over.
+    Clock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,13 +78,24 @@ pub enum AppEvent {
     SettingsChanged,
     ExplorerRestarted,
     IconsReady,
+    /// The workers behind the Control Center have a report.
+    SystemChanged,
+    /// The charger was plugged in or out, the battery level changed, or the PC has
+    /// woken up.
+    PowerChanged,
+    /// The clock was set, or the time zone changed.
+    TimeChanged,
+    /// A key went down anywhere (only while something above the dock needs it).
+    Key(Key),
+    /// The hotkey of the power menu.
+    PowerMenuKey,
     TrayMenu,
     Timer(TimerId),
     SessionEnding,
     Exit,
 }
 
-/// What a click on a dock icon should do.
+/// What a click on the dock should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     Launch {
@@ -81,4 +109,9 @@ pub enum UiAction {
         from: usize,
         to: usize,
     },
+    OpenLauncher,
+    /// Shows the tray icons that Windows hides.
+    OpenTray,
+    /// Opens what a button stands for, or closes it again.
+    Toggle(Popover),
 }

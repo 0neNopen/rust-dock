@@ -1,8 +1,12 @@
-//! The soft shadow around a glass pane.
+//! The soft shadow around the glass panes of one window.
 //!
-//! It lives in a window of its own. Inside the window of the pane it would need
+//! It lives in a window of its own. Inside the window of the panes it would need
 //! a larger window region, and that region would swallow clicks meant for the
-//! windows around the pane. The shadow window lets every click through.
+//! windows around them. The shadow window lets every click through.
+//!
+//! The panes of a window share one mask, which has a shape for each of them. So
+//! every card of a panel casts its own shadow, and nothing gets darker where two
+//! shadows meet.
 
 use std::rc::Rc;
 
@@ -11,21 +15,56 @@ use windows::Win32::Foundation::HWND;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionRoundedRectangleGeometry, CompositionStretch, CompositionVisualSurface, Compositor,
-    DropShadow, ShapeVisual, SpriteVisual,
+    CompositionStretch, CompositionVisualSurface, Compositor, DropShadow, ShapeVisual, SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
 use crate::core::geometry::RectPx;
-use crate::platform::window::{EventQueue, OverlayWindow};
+use crate::platform::window::{EventQueue, Hole, OverlayWindow};
 use crate::ui::compositor::create_window_target;
 use crate::ui::theme;
 
+const BLACK: Color = Color {
+    A: 255,
+    R: 0,
+    G: 0,
+    B: 0,
+};
+
+/// How far a pane seems to float above the desktop, in DIPs at scale 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Depth {
+    pub blur: f32,
+    pub offset_y: f32,
+    pub opacity: f32,
+}
+
+impl Depth {
+    /// A large pane that stands alone.
+    pub const PANE: Self = Self {
+        blur: theme::SHADOW_BLUR,
+        offset_y: theme::SHADOW_OFFSET_Y,
+        opacity: theme::SHADOW_OPACITY,
+    };
+    /// One of several cards that stand close together.
+    pub const TILE: Self = Self {
+        blur: theme::SHADOW_BLUR_TILE,
+        offset_y: theme::SHADOW_OFFSET_Y_TILE,
+        opacity: theme::SHADOW_OPACITY_TILE,
+    };
+
+    /// How far a shadow reaches beyond its pane, in pixels.
+    fn reach(&self, scale: f32) -> i32 {
+        ((self.blur + self.offset_y) * scale).ceil() as i32
+    }
+}
+
 /// Where a shadow goes, in screen pixels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Shade {
-    pub pane: RectPx,
-    pub radius: f32,
+    /// Each pane with the radius of its corners.
+    pub panes: Vec<(RectPx, f32)>,
+    pub depth: Depth,
     /// Pixels per unscaled design DIP.
     pub scale: f32,
     pub opacity: f32,
@@ -34,28 +73,57 @@ pub struct Shade {
     pub screen: RectPx,
 }
 
-/// How far a shadow reaches beyond its pane, in pixels.
-fn reach(scale: f32) -> i32 {
-    ((theme::SHADOW_BLUR + theme::SHADOW_OFFSET_Y) * scale).ceil() as i32
-}
+impl Shade {
+    /// The rectangle around all panes. Empty without any.
+    fn extent(&self) -> RectPx {
+        let panes = self.panes.iter().map(|(pane, _)| *pane);
+        panes.reduce(RectPx::union).unwrap_or_default()
+    }
 
-/// The window that holds the whole shadow of a pane.
-fn window_bounds(shade: &Shade) -> RectPx {
-    let reach = reach(shade.scale);
-    RectPx::new(
-        (shade.pane.left - reach).max(shade.screen.left),
-        (shade.pane.top - reach).max(shade.screen.top),
-        (shade.pane.right + reach).min(shade.screen.right),
-        (shade.pane.bottom + reach).min(shade.screen.bottom),
-    )
+    /// The window that holds the whole shadow.
+    fn window_bounds(&self) -> RectPx {
+        let (extent, reach) = (self.extent(), self.depth.reach(self.scale));
+        RectPx::new(
+            (extent.left - reach).max(self.screen.left),
+            (extent.top - reach).max(self.screen.top),
+            (extent.right + reach).min(self.screen.right),
+            (extent.bottom + reach).min(self.screen.bottom),
+        )
+    }
+
+    /// The shape of the mask: every pane, relative to the extent.
+    fn outline(&self) -> Vec<(RectPx, f32)> {
+        let extent = self.extent();
+        let relative = |(pane, radius): &(RectPx, f32)| {
+            let pane = pane.offset(-extent.left, -extent.top);
+            (pane, *radius)
+        };
+        self.panes.iter().map(relative).collect()
+    }
+
+    /// Where the shadow window lets the desktop through. The glass is translucent
+    /// and must not darken in a shadow below it. Each hole ends one pixel inside
+    /// its pane, below the edge.
+    fn holes(&self) -> Vec<Hole> {
+        let bounds = self.window_bounds();
+        let hole = |(pane, radius): &(RectPx, f32)| {
+            let pane = pane.offset(-bounds.left, -bounds.top);
+            let inside = RectPx::new(pane.left + 1, pane.top + 1, pane.right - 1, pane.bottom - 1);
+            (inside, (*radius as i32 - 1).max(0))
+        };
+        self.panes.iter().map(hole).collect()
+    }
 }
 
 pub struct PaneShadow {
+    compositor: Compositor,
     bounds: RectPx,
     visual: SpriteVisual,
     shadow: DropShadow,
-    shape: ShapeVisual,
-    geometry: CompositionRoundedRectangleGeometry,
+    /// Never shown, only used as a mask: one opaque shape for each pane.
+    shapes: ShapeVisual,
+    /// The panes that `shapes` stands for, relative to their extent.
+    outline: Vec<(RectPx, f32)>,
     mask: CompositionVisualSurface,
     _target: DesktopWindowTarget,
     window: OverlayWindow,
@@ -66,37 +134,26 @@ impl PaneShadow {
         let window = OverlayWindow::click_through(queue)?;
         let target = create_window_target(compositor, window.hwnd())?;
 
-        // A rounded rectangle that is never shown, only used as a mask.
-        let geometry = compositor.CreateRoundedRectangleGeometry()?;
-        let sprite = compositor.CreateSpriteShapeWithGeometry(&geometry)?;
-        let opaque = Color {
-            A: 255,
-            ..Default::default()
-        };
-        sprite.SetFillBrush(&compositor.CreateColorBrushWithColor(opaque)?)?;
-        let shape = compositor.CreateShapeVisual()?;
-        shape.Shapes()?.Append(&sprite)?;
+        let shapes = compositor.CreateShapeVisual()?;
         let mask = compositor.CreateVisualSurface()?;
-        mask.SetSourceVisual(&shape)?;
+        mask.SetSourceVisual(&shapes)?;
         let mask_brush = compositor.CreateSurfaceBrushWithSurface(&mask)?;
         mask_brush.SetStretch(CompositionStretch::Fill)?;
 
         let shadow = compositor.CreateDropShadow()?;
-        shadow.SetColor(Color {
-            A: 255,
-            ..Default::default()
-        })?;
+        shadow.SetColor(BLACK)?;
         shadow.SetMask(&mask_brush)?;
         // The visual has no brush of its own, so only its shadow is drawn.
         let visual = compositor.CreateSpriteVisual()?;
         visual.SetShadow(&shadow)?;
         target.SetRoot(&visual)?;
         Ok(Self {
+            compositor: compositor.clone(),
             bounds: RectPx::default(),
             visual,
             shadow,
-            shape,
-            geometry,
+            shapes,
+            outline: Vec::new(),
             mask,
             _target: target,
             window,
@@ -111,51 +168,74 @@ impl PaneShadow {
         self.window.place_below(above);
     }
 
-    /// Moves the shadow behind a pane and shows it.
+    /// Makes the mask consist of the given panes.
+    fn set_outline(&mut self, outline: Vec<(RectPx, f32)>, size: Vector2) -> Result<()> {
+        if self.outline == outline {
+            return Ok(());
+        }
+        // A failure below must not leave an outline that seems to be finished.
+        self.outline.clear();
+        let shapes = self.shapes.Shapes()?;
+        shapes.Clear()?;
+        let opaque = self.compositor.CreateColorBrushWithColor(BLACK)?;
+        for (pane, radius) in &outline {
+            let geometry = self.compositor.CreateRoundedRectangleGeometry()?;
+            geometry.SetSize(Vector2 {
+                X: pane.width() as f32,
+                Y: pane.height() as f32,
+            })?;
+            geometry.SetCornerRadius(Vector2 {
+                X: *radius,
+                Y: *radius,
+            })?;
+            let shape = self.compositor.CreateSpriteShapeWithGeometry(&geometry)?;
+            shape.SetFillBrush(&opaque)?;
+            shape.SetOffset(Vector2 {
+                X: pane.left as f32,
+                Y: pane.top as f32,
+            })?;
+            shapes.Append(&shape)?;
+        }
+        self.shapes.SetSize(size)?;
+        self.mask.SetSourceSize(size)?;
+        self.visual.SetSize(size)?;
+        self.outline = outline;
+        Ok(())
+    }
+
+    /// Moves the shadow behind the panes and shows it.
     fn show(&mut self, shade: &Shade) -> Result<()> {
-        let bounds = window_bounds(shade);
-        let pane = shade.pane.offset(-bounds.left, -bounds.top);
-        if pane.width() <= 0 || pane.height() <= 0 || bounds.width() <= 0 || bounds.height() <= 0 {
+        let (extent, bounds) = (shade.extent(), shade.window_bounds());
+        let is_empty = |rect: &RectPx| rect.width() <= 0 || rect.height() <= 0;
+        if is_empty(&extent) || is_empty(&bounds) {
             self.hide();
             return Ok(());
         }
         let size = Vector2 {
-            X: pane.width() as f32,
-            Y: pane.height() as f32,
+            X: extent.width() as f32,
+            Y: extent.height() as f32,
         };
-        self.geometry.SetSize(size)?;
-        self.geometry.SetCornerRadius(Vector2 {
-            X: shade.radius,
-            Y: shade.radius,
-        })?;
-        self.shape.SetSize(size)?;
-        self.mask.SetSourceSize(size)?;
-        self.visual.SetSize(size)?;
+        self.set_outline(shade.outline(), size)?;
         self.visual.SetOffset(Vector3 {
-            X: pane.left as f32,
-            Y: pane.top as f32,
+            X: (extent.left - bounds.left) as f32,
+            Y: (extent.top - bounds.top) as f32,
             Z: 0.0,
         })?;
-        self.shadow
-            .SetBlurRadius(theme::SHADOW_BLUR * shade.scale)?;
+        self.shadow.SetBlurRadius(shade.depth.blur * shade.scale)?;
         self.shadow.SetOffset(Vector3 {
             X: 0.0,
-            Y: theme::SHADOW_OFFSET_Y * shade.scale,
+            Y: shade.depth.offset_y * shade.scale,
             Z: 0.0,
         })?;
         self.shadow
-            .SetOpacity(theme::SHADOW.a * shade.opacity.clamp(0.0, 1.0))?;
+            .SetOpacity(shade.depth.opacity * shade.opacity.clamp(0.0, 1.0))?;
 
         if self.bounds != bounds {
             self.bounds = bounds;
             self.window.move_to(&bounds);
         }
-        // The glass is translucent and must not darken in its own shadow. The
-        // hole ends one pixel inside the pane, below its opaque edge.
-        let hole = RectPx::new(pane.left + 1, pane.top + 1, pane.right - 1, pane.bottom - 1);
-        let radius = (shade.radius as i32 - 1).max(0);
         self.window
-            .set_region_around((bounds.width(), bounds.height()), hole, radius);
+            .set_region_around((bounds.width(), bounds.height()), shade.holes());
         self.window.set_visible(true);
         Ok(())
     }
@@ -186,8 +266,8 @@ mod tests {
 
     fn shade(pane: RectPx, scale: f32) -> Shade {
         Shade {
-            pane,
-            radius: 20.0 * scale,
+            panes: vec![(pane, 20.0 * scale)],
+            depth: Depth::PANE,
             scale,
             opacity: 1.0,
             screen: SCREEN,
@@ -198,26 +278,97 @@ mod tests {
     fn the_window_holds_the_whole_blur_and_stays_on_the_monitor() {
         let pane = RectPx::new(800, 1000, 1100, 1062);
         assert_eq!(
-            window_bounds(&shade(pane, 1.0)),
+            shade(pane, 1.0).window_bounds(),
             RectPx::new(776, 976, 1124, 1086)
         );
         // 100 %, 125 % and 150 %: the reach grows with the DPI.
         for (scale, reach) in [(1.0, 24), (1.25, 30), (1.5, 36)] {
-            let bounds = window_bounds(&shade(pane, scale));
+            let bounds = shade(pane, scale).window_bounds();
             assert_eq!(pane.left - bounds.left, reach);
             assert_eq!(bounds.bottom - pane.bottom, reach);
         }
-        let low = window_bounds(&shade(RectPx::new(800, 1128, 1100, 1190), 1.0));
-        assert_eq!(low.bottom, 1200);
-        let corner = window_bounds(&shade(RectPx::new(4, 4, 60, 60), 1.0));
+        let corner = shade(RectPx::new(4, 4, 60, 60), 1.0).window_bounds();
         assert_eq!((corner.left, corner.top), (0, 0));
+        // At every `bottom_margin_dip`, the shadow ends at the edge of the screen.
+        for margin in 0..=24 {
+            let dock = RectPx::new(800, 1138 - margin, 1100, 1200 - margin);
+            let bounds = shade(dock, 1.0).window_bounds();
+            assert_eq!(bounds, RectPx::new(776, 1114 - margin, 1124, 1200));
+        }
+    }
+
+    #[test]
+    fn neighbors_share_one_window() {
+        let (dock, island) = (
+            RectPx::new(600, 1132, 1100, 1194),
+            RectPx::new(1110, 1132, 1240, 1194),
+        );
+        let mut both = shade(dock, 1.0);
+        both.panes.push((island, 20.0));
+        assert_eq!(both.extent(), RectPx::new(600, 1132, 1240, 1194));
+        assert_eq!(both.window_bounds(), RectPx::new(576, 1108, 1264, 1200));
+        both.panes.clear();
+        assert_eq!(both.extent(), RectPx::default());
+    }
+
+    /// The cards of the Control Center: a capsule above two squircles.
+    #[test]
+    fn every_card_casts_its_own_tight_shadow() {
+        let cards = [
+            (RectPx::new(800, 600, 1148, 644), 22.0),
+            (RectPx::new(800, 652, 970, 708), 18.0),
+            (RectPx::new(978, 652, 1148, 708), 18.0),
+        ];
+        let panel = Shade {
+            panes: cards.to_vec(),
+            depth: Depth::TILE,
+            scale: 1.0,
+            opacity: 1.0,
+            screen: SCREEN,
+        };
+        // The mask has the shape of the cards, not that of a box around them.
+        assert_eq!(
+            panel.outline(),
+            [
+                (RectPx::new(0, 0, 348, 44), 22.0),
+                (RectPx::new(0, 52, 170, 108), 18.0),
+                (RectPx::new(178, 52, 348, 108), 18.0),
+            ]
+        );
+        // Each card has a hole of its own. The gaps belong to the shadow.
+        let holes = panel.holes();
+        assert_eq!(holes.len(), cards.len());
+        let bounds = panel.window_bounds();
+        let is_open = |x: i32, y: i32| {
+            let (x, y) = (x - bounds.left, y - bounds.top);
+            holes.iter().any(|(hole, _)| hole.contains(x, y))
+        };
+        for (card, radius) in cards {
+            assert!(is_open(
+                (card.left + card.right) / 2,
+                (card.top + card.bottom) / 2
+            ));
+            assert!(is_open(card.left + 1, card.top + 1) && !is_open(card.left, card.top));
+            assert!(holes.iter().any(|(_, hole)| *hole == radius as i32 - 1));
+        }
+        for (x, y) in [(900, 648), (974, 680), (974, 648), (799, 620)] {
+            assert!(!is_open(x, y), "{x},{y}");
+        }
+        assert_eq!(bounds, RectPx::new(790, 590, 1158, 718), "tight");
+    }
+
+    #[test]
+    fn the_shadows_match_the_design_tokens() {
+        let look = |depth: Depth| (depth.blur, depth.offset_y, depth.opacity);
+        assert_eq!(look(Depth::PANE), (18.0, 6.0, 0.30));
+        assert_eq!(look(Depth::TILE), (8.0, 2.0, 0.20));
     }
 
     /// The dock rests 10 DIPs above the taskbar, closer than its shadow reaches.
     #[test]
     fn the_shadow_ends_at_a_visible_taskbar() {
         for (scale, taskbar_top) in [(1.0, 1152), (1.25, 1140), (1.5, 1128)] {
-            let bottom = taskbar_top - (theme::DOCK_BOTTOM_MARGIN * scale).round() as i32;
+            let bottom = taskbar_top - (theme::TASKBAR_CLEARANCE * scale).round() as i32;
             let shade = Shade {
                 screen: RectPx {
                     bottom: taskbar_top,
@@ -225,11 +376,8 @@ mod tests {
                 },
                 ..shade(RectPx::new(800, bottom - 62, 1100, bottom), scale)
             };
-            assert_eq!(window_bounds(&shade).bottom, taskbar_top);
-            assert!(
-                window_bounds(&shade).top < shade.pane.top,
-                "not cut elsewhere"
-            );
+            assert_eq!(shade.window_bounds().bottom, taskbar_top);
+            assert!(shade.window_bounds().top < bottom - 62, "not cut elsewhere");
         }
     }
 
@@ -239,13 +387,18 @@ mod tests {
         let _ole = OleGuard::new().unwrap();
         let renderer = Renderer::new().unwrap();
         let mut shadow = renderer.create_shadow(Rc::default()).unwrap();
-        let pane = RectPx::new(300, 300, 500, 362);
+        let mut pair = shade(RectPx::new(300, 300, 500, 362), 1.0);
+        pair.panes.push((RectPx::new(510, 300, 600, 362), 20.0));
         let hit = |x, y| unsafe { WindowFromPoint(POINT { x, y }) };
-        shadow.show(&shade(pane, 1.0)).unwrap();
+        shadow.show(&pair).unwrap();
         assert!(shadow.window.is_visible());
-        for (x, y) in [(400, 370), (290, 330), (400, 330)] {
+        assert_eq!(shadow.outline, pair.outline());
+        for (x, y) in [(400, 370), (290, 330), (400, 330), (505, 330)] {
             assert_ne!(hit(x, y), shadow.hwnd(), "{x},{y}");
         }
+        pair.panes.pop();
+        shadow.show(&pair).unwrap();
+        assert_eq!(shadow.outline, [(RectPx::new(0, 0, 200, 62), 20.0)]);
         shadow.hide();
         assert!(!shadow.window.is_visible());
         shadow.show(&shade(RectPx::default(), 1.0)).unwrap();

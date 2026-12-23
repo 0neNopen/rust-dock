@@ -48,6 +48,58 @@ pub struct DockItem {
     size: Spring1D,
 }
 
+/// What the pointer can be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockTarget {
+    /// An index into `DockState::items`.
+    App(usize),
+    Launcher,
+    /// The zones of the Mini Control & Status Island.
+    Tray,
+    Controls,
+    Clock,
+}
+
+/// A `DockTarget` that survives changes of the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Anchor {
+    App(String),
+    Launcher,
+    Tray,
+    Controls,
+    Clock,
+}
+
+/// What is open above the dock. There is never more than one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Popover {
+    /// The live preview of the app with this key.
+    Preview(String),
+    ControlCenter,
+    Calendar,
+    /// The menu of the launcher.
+    PowerMenu,
+    /// The menu of the app with this key.
+    AppMenu(String),
+}
+
+impl Popover {
+    /// A preview opens and closes with the pointer, all others with a click.
+    pub fn is_preview(&self) -> bool {
+        matches!(self, Self::Preview(_))
+    }
+
+    /// The button that belongs to it. Icons of apps are no buttons.
+    pub fn button(&self) -> Option<DockTarget> {
+        match self {
+            Self::ControlCenter => Some(DockTarget::Controls),
+            Self::Calendar => Some(DockTarget::Clock),
+            Self::PowerMenu => Some(DockTarget::Launcher),
+            Self::Preview(_) | Self::AppMenu(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockPhase {
     Visible,
@@ -59,7 +111,7 @@ pub enum DockPhase {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Press {
-    key: String,
+    on: Anchor,
     start_x: f32,
     x: f32,
     /// The pointer travelled too far for this to be a click.
@@ -75,10 +127,12 @@ pub struct DockState {
     user_hidden: bool,
     /// The pointer is on the dock, or left it less than a grace period ago.
     engaged: bool,
-    hovered: Option<String>,
-    /// Measured width of the hovered app's name, in DIPs at scale 1.
+    hovered: Option<Anchor>,
+    /// Measured width of the hovered label, in DIPs at scale 1.
     label_width: f32,
-    popover: Option<String>,
+    /// Its button was clicked. The name would only cover what opens above it.
+    label_done: bool,
+    popover: Option<Popover>,
     menu_open: bool,
     press: Option<Press>,
     drop_slot: Option<usize>,
@@ -96,6 +150,7 @@ impl DockState {
             engaged: false,
             hovered: None,
             label_width: 0.0,
+            label_done: false,
             popover: None,
             menu_open: false,
             press: None,
@@ -192,15 +247,11 @@ impl DockState {
         if self.hovered().is_none() {
             self.hovered = None;
         }
-        let popover_is_empty = self
-            .popover
-            .as_deref()
-            .is_some_and(|key| !self.has_windows(key));
-        if popover_is_empty {
+        if self.popover().is_some_and(|open| !self.is_possible(open)) {
             self.popover = None;
         }
         if let Some(press) = &self.press {
-            if self.index_of(&press.key).is_none() {
+            if self.find(&press.on).is_none() {
                 self.cancel_drag();
             }
         }
@@ -223,21 +274,51 @@ impl DockState {
         }
     }
 
-    pub fn hovered(&self) -> Option<usize> {
-        self.hovered.as_deref().and_then(|key| self.index_of(key))
+    fn anchor(&self, target: DockTarget) -> Option<Anchor> {
+        Some(match target {
+            DockTarget::App(index) => Anchor::App(self.items.get(index)?.key.clone()),
+            DockTarget::Launcher => Anchor::Launcher,
+            DockTarget::Tray => Anchor::Tray,
+            DockTarget::Controls => Anchor::Controls,
+            DockTarget::Clock => Anchor::Clock,
+        })
     }
 
-    /// Returns whether the hovered app changed.
-    pub fn set_hovered(&mut self, index: Option<usize>) -> bool {
-        let key = index
-            .and_then(|i| self.items.get(i))
-            .map(|item| item.key.clone());
-        if key == self.hovered {
+    fn find(&self, anchor: &Anchor) -> Option<DockTarget> {
+        Some(match anchor {
+            Anchor::App(key) => DockTarget::App(self.index_of(key)?),
+            Anchor::Launcher => DockTarget::Launcher,
+            Anchor::Tray => DockTarget::Tray,
+            Anchor::Controls => DockTarget::Controls,
+            Anchor::Clock => DockTarget::Clock,
+        })
+    }
+
+    pub fn hovered(&self) -> Option<DockTarget> {
+        self.hovered.as_ref().and_then(|anchor| self.find(anchor))
+    }
+
+    /// Returns whether something else is hovered now.
+    pub fn set_hovered(&mut self, target: Option<DockTarget>) -> bool {
+        let anchor = target.and_then(|target| self.anchor(target));
+        if anchor == self.hovered {
             return false;
         }
-        self.hovered = key;
+        self.hovered = anchor;
         self.label_width = 0.0;
+        self.label_done = false;
         true
+    }
+
+    /// The name shown above a target.
+    pub fn label(&self, target: DockTarget) -> &str {
+        match target {
+            DockTarget::App(index) => self.items.get(index).map_or("", |item| &item.name),
+            DockTarget::Launcher => "Launcher",
+            DockTarget::Tray => "Hidden Icons",
+            DockTarget::Controls => "Control Center",
+            DockTarget::Clock => "Calendar",
+        }
     }
 
     pub fn label_width(&self) -> f32 {
@@ -248,10 +329,10 @@ impl DockState {
         self.label_width = width;
     }
 
-    /// The icon whose name is shown. An open preview already carries titles.
-    pub fn tooltip_index(&self) -> Option<usize> {
-        let moved = self.press.as_ref().is_some_and(|press| press.moved);
-        if self.phase() != DockPhase::Visible || self.popover.is_some() || self.menu_open || moved {
+    /// The target whose name is shown. An open popover speaks for itself.
+    pub fn tooltip(&self) -> Option<DockTarget> {
+        let is_covered = self.popover.is_some() || self.menu_open || self.label_done;
+        if self.phase() != DockPhase::Visible || is_covered {
             return None;
         }
         self.hovered()
@@ -269,14 +350,27 @@ impl DockState {
         })
     }
 
-    pub fn press(&mut self, index: usize, x: f32) {
-        self.press = self.items.get(index).map(|item| Press {
-            key: item.key.clone(),
+    /// The menu that a right click on a target opens.
+    pub fn menu_of(&self, target: DockTarget) -> Option<Popover> {
+        match target {
+            DockTarget::App(index) => {
+                let item = self.items.get(index)?;
+                Some(Popover::AppMenu(item.key.clone()))
+            }
+            DockTarget::Launcher => Some(Popover::PowerMenu),
+            DockTarget::Tray | DockTarget::Controls | DockTarget::Clock => None,
+        }
+    }
+
+    pub fn press(&mut self, target: DockTarget, x: f32) {
+        self.press = self.anchor(target).map(|on| Press {
+            on,
             start_x: x,
             x,
             moved: false,
         });
         self.drop_slot = None;
+        self.label_done = true;
     }
 
     pub fn is_pressed(&self) -> bool {
@@ -289,7 +383,9 @@ impl DockState {
             return false;
         };
         press.x = x;
-        press.moved |= (x - press.start_x).abs() >= DRAG_THRESHOLD;
+        // Only apps can be dragged. The other targets are buttons.
+        let far = (x - press.start_x).abs() >= DRAG_THRESHOLD;
+        press.moved |= far && matches!(press.on, Anchor::App(_));
         if self.dragging().is_none() {
             return false;
         }
@@ -299,8 +395,8 @@ impl DockState {
         true
     }
 
-    /// Ends a press: a click, a reorder, or nothing.
-    pub fn release(&mut self) -> Option<UiAction> {
+    /// Ends a press above `over`: a click, a reorder, or nothing.
+    pub fn release(&mut self, over: Option<DockTarget>) -> Option<UiAction> {
         let dragged = self.dragging().map(|(index, _)| index);
         let slot = self.drop_slot.take();
         let press = self.press.take()?;
@@ -311,7 +407,13 @@ impl DockState {
                 (to != from).then_some(UiAction::Reorder { from, to })
             }
             _ if press.moved => None,
-            _ => self.click_action(self.index_of(&press.key)?),
+            _ => match self.find(&press.on).filter(|on| over == Some(*on))? {
+                DockTarget::App(index) => self.click_action(index),
+                DockTarget::Launcher => Some(UiAction::OpenLauncher),
+                DockTarget::Tray => Some(UiAction::OpenTray),
+                DockTarget::Controls => Some(UiAction::Toggle(Popover::ControlCenter)),
+                DockTarget::Clock => Some(UiAction::Toggle(Popover::Calendar)),
+            },
         }
     }
 
@@ -324,7 +426,9 @@ impl DockState {
     /// The pinned icon being dragged and the pointer position.
     pub fn dragging(&self) -> Option<(usize, f32)> {
         let press = self.press.as_ref().filter(|press| press.moved)?;
-        let index = self.index_of(&press.key)?;
+        let DockTarget::App(index) = self.find(&press.on)? else {
+            return None;
+        };
         self.items[index].pinned.then_some((index, press.x))
     }
 
@@ -348,18 +452,56 @@ impl DockState {
         self.drop_slot
     }
 
-    /// Key of the app whose live preview is open.
-    pub fn popover(&self) -> Option<&str> {
-        self.popover.as_deref()
+    pub fn popover(&self) -> Option<&Popover> {
+        self.popover.as_ref()
     }
 
-    pub fn open_popover(&mut self, key: &str) -> bool {
-        if !self.has_windows(key) || self.phase() != DockPhase::Visible {
+    /// Key of the app whose live preview is open.
+    pub fn preview(&self) -> Option<&str> {
+        match &self.popover {
+            Some(Popover::Preview(key)) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn is_possible(&self, popover: &Popover) -> bool {
+        match popover {
+            Popover::Preview(key) => self.has_windows(key),
+            Popover::AppMenu(key) => self.index_of(key).is_some(),
+            Popover::ControlCenter | Popover::Calendar | Popover::PowerMenu => true,
+        }
+    }
+
+    /// Opens something above the dock, instead of what was there. Returns `false`
+    /// without the dock, or without the app that it is about.
+    pub fn open(&mut self, popover: Popover) -> bool {
+        if self.phase() != DockPhase::Visible || !self.is_possible(&popover) {
             return false;
         }
-        self.popover = Some(key.to_owned());
+        self.popover = Some(popover);
         self.sync_slide();
         true
+    }
+
+    /// Like `open`, but without a pointer on the dock. One that hides on its own
+    /// comes back for as long as the popover is open.
+    pub fn summon(&mut self, popover: Popover) -> bool {
+        let was_engaged = std::mem::replace(&mut self.engaged, true);
+        let is_open = self.open(popover);
+        self.engaged = was_engaged;
+        self.sync_slide();
+        is_open
+    }
+
+    /// Whether a press on `target` closes what is open. Its own button closes it
+    /// as well, but only when the click ends.
+    pub fn is_dismissed_by(&self, target: Option<DockTarget>) -> bool {
+        match &self.popover {
+            None | Some(Popover::Preview(_)) => false,
+            Some(Popover::ControlCenter) => target != Some(DockTarget::Controls),
+            Some(Popover::Calendar) => target != Some(DockTarget::Clock),
+            Some(Popover::PowerMenu | Popover::AppMenu(_)) => true,
+        }
     }
 
     /// Returns whether a popover was open.
@@ -509,6 +651,7 @@ fn same_key(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::DockTarget::{App, Clock, Controls, Launcher, Tray};
     use super::*;
 
     fn pin(key: &str) -> PinnedApp {
@@ -566,6 +709,10 @@ mod tests {
             state.tick(1.0 / 60.0);
         }
         assert!(!state.needs_animation_tick(), "never settled");
+    }
+
+    fn preview(key: &str) -> Popover {
+        Popover::Preview(key.into())
     }
 
     const CENTERS: [f32; 4] = [22.0, 74.0, 126.0, 178.0];
@@ -699,27 +846,201 @@ mod tests {
     #[test]
     fn hover_survives_a_reconcile_that_shifts_indices() {
         let mut state = state(&["a"], &[window(1, "b"), window(2, "c")], None);
-        assert!(state.set_hovered(Some(2)));
-        assert!(!state.set_hovered(Some(2)));
-        assert_eq!(state.tooltip_index(), Some(2));
+        assert!(state.set_hovered(Some(App(2))));
+        assert!(!state.set_hovered(Some(App(2))));
+        assert_eq!(state.tooltip(), Some(App(2)));
         state.reconcile(&[pin("a")], &[window(2, "c")], None);
-        assert_eq!(state.hovered(), Some(1));
+        assert_eq!(state.hovered(), Some(App(1)));
         state.reconcile(&[pin("a")], &[], None);
         assert_eq!(state.hovered(), None);
+        // The buttons are always there.
+        for target in [Launcher, Tray, Controls, Clock] {
+            assert!(state.set_hovered(Some(target)));
+            state.reconcile(&[], &[], None);
+            assert_eq!(state.hovered(), Some(target));
+            assert_eq!(state.tooltip(), Some(target));
+        }
+    }
+
+    /// The hidden tray icons, for example, appear where the name was.
+    #[test]
+    fn a_click_hides_the_name_until_the_pointer_goes_elsewhere() {
+        let mut state = state(&["a"], &[], None);
+        for (target, next) in [(Tray, Controls), (App(0), Tray)] {
+            state.set_hovered(Some(target));
+            assert_eq!(state.tooltip(), Some(target));
+            state.press(target, 10.0);
+            assert_eq!(state.tooltip(), None);
+            state.release(Some(target));
+            assert_eq!(state.tooltip(), None);
+            assert!(!state.set_hovered(Some(target)), "still there");
+            assert_eq!(state.tooltip(), None);
+            state.set_hovered(Some(next));
+            assert_eq!(state.tooltip(), Some(next));
+            state.set_hovered(Some(target));
+            assert_eq!(state.tooltip(), Some(target));
+        }
     }
 
     #[test]
-    fn the_popover_needs_windows_and_replaces_the_tooltip() {
+    fn labels_name_what_is_hovered() {
+        let state = state(&["a"], &[window(1, "b")], None);
+        assert_eq!(state.label(App(0)), "A");
+        assert_eq!(state.label(App(1)), "B");
+        assert_eq!(state.label(App(7)), "");
+        assert_eq!(state.label(Launcher), "Launcher");
+        assert_eq!(state.label(Tray), "Hidden Icons");
+        assert_eq!(state.label(Controls), "Control Center");
+        assert_eq!(state.label(Clock), "Calendar");
+    }
+
+    #[test]
+    fn the_preview_needs_windows_and_replaces_the_tooltip() {
         let mut state = state(&["a"], &[window(1, "b")], None);
-        assert!(!state.open_popover("a"));
+        assert!(!state.open(preview("a")));
         assert!(!state.raw_input_should_be_active());
-        state.set_hovered(Some(1));
-        assert!(state.open_popover("b"));
-        assert_eq!(state.tooltip_index(), None);
+        state.set_hovered(Some(App(1)));
+        assert!(state.open(preview("b")));
+        assert_eq!(state.tooltip(), None);
         assert!(state.raw_input_should_be_active());
         state.reconcile(&[pin("a")], &[], None);
         assert_eq!(state.popover(), None);
         assert!(!state.raw_input_should_be_active());
+    }
+
+    #[test]
+    fn only_one_popover_is_open_at_a_time() {
+        let mut state = state(&[], &[window(1, "a"), window(2, "b")], None);
+        assert!(state.open(preview("a")));
+        assert_eq!(state.preview(), Some("a"));
+        assert!(state.open(Popover::ControlCenter));
+        assert_eq!(state.popover(), Some(&Popover::ControlCenter));
+        assert_eq!(state.preview(), None);
+        for next in [
+            preview("b"),
+            Popover::Calendar,
+            Popover::PowerMenu,
+            Popover::AppMenu("a".into()),
+        ] {
+            assert!(state.open(next.clone()));
+            assert_eq!(state.popover(), Some(&next));
+        }
+        assert!(state.close_popover());
+        assert!(!state.close_popover());
+        assert_eq!(state.popover(), None);
+    }
+
+    #[test]
+    fn what_was_opened_by_a_click_holds_the_dock_up_until_it_closes() {
+        for (popover, button) in [
+            (Popover::ControlCenter, Controls),
+            (Popover::Calendar, Clock),
+            (Popover::PowerMenu, Launcher),
+            (Popover::AppMenu("a".into()), App(0)),
+        ] {
+            let mut state = state(&["a"], &[], None);
+            state.set_environment(false, true);
+            assert!(!state.open(popover.clone()), "the dock is hidden");
+            state.pointer_entered();
+            state.set_hovered(Some(button));
+            assert!(state.open(popover.clone()));
+            assert!(state.is_engaged() && state.raw_input_should_be_active());
+            assert_eq!(state.tooltip(), None);
+            state.reconcile(&[pin("a")], &[], None);
+            assert_eq!(state.popover(), Some(&popover), "needs no window");
+            state.leave_grace_elapsed();
+            assert_eq!(state.phase(), DockPhase::Visible);
+            state.close_popover();
+            assert_eq!(state.phase(), DockPhase::AutoHidden);
+            assert!(!state.raw_input_should_be_active());
+            // Fullscreen and the tray close it as well.
+            for hide in [
+                (|state| state.set_environment(true, false)) as fn(&mut DockState),
+                |state| state.set_user_hidden(true),
+            ] {
+                state.set_environment(false, false);
+                assert!(state.open(popover.clone()));
+                hide(&mut state);
+                assert_eq!(state.popover(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_click_opens_the_menu_of_an_app_or_of_the_launcher() {
+        let state = state(&["a"], &[window(1, "b")], None);
+        assert_eq!(state.menu_of(Launcher), Some(Popover::PowerMenu));
+        assert_eq!(state.menu_of(App(0)), Some(Popover::AppMenu("a".into())));
+        assert_eq!(state.menu_of(App(1)), Some(Popover::AppMenu("b".into())));
+        for target in [Tray, Controls, Clock, App(2)] {
+            assert_eq!(state.menu_of(target), None);
+        }
+    }
+
+    #[test]
+    fn a_menu_closes_together_with_its_app() {
+        let mut state = state(&["a"], &[window(1, "b")], None);
+        assert!(!state.open(Popover::AppMenu("c".into())));
+        assert!(state.open(Popover::AppMenu("b".into())));
+        state.reconcile(&[pin("a")], &[window(1, "b"), window(2, "b")], None);
+        assert_eq!(state.popover(), Some(&Popover::AppMenu("b".into())));
+        state.reconcile(&[pin("a")], &[], None);
+        assert_eq!(state.popover(), None);
+    }
+
+    /// Pressing the button of an open popover closes it, but only when the click
+    /// ends there. A press anywhere else on the dock closes it at once.
+    #[test]
+    fn a_press_closes_what_belongs_to_another_button() {
+        let all = [App(0), Launcher, Tray, Controls, Clock];
+        for (popover, button) in [
+            (Popover::ControlCenter, Some(Controls)),
+            (Popover::Calendar, Some(Clock)),
+            // A left click on their icon means something else.
+            (Popover::PowerMenu, None),
+            (Popover::AppMenu("a".into()), None),
+        ] {
+            let mut state = state(&["a"], &[window(1, "a")], None);
+            assert!(state.open(popover));
+            for target in all.map(Some).into_iter().chain([None]) {
+                let stays = button.is_some() && target == button;
+                assert_eq!(state.is_dismissed_by(target), !stays, "{target:?}");
+            }
+        }
+        // A preview belongs to the pointer, which decides about it.
+        let mut state = state(&["a"], &[window(1, "a")], None);
+        assert!(!state.is_dismissed_by(None), "nothing is open");
+        assert!(state.open(preview("a")));
+        assert!(!all
+            .into_iter()
+            .any(|target| state.is_dismissed_by(Some(target))));
+    }
+
+    /// There is no pointer on the dock that could hold it up.
+    #[test]
+    fn a_hotkey_brings_back_a_dock_that_hides_on_its_own() {
+        let mut state = state(&["a"], &[], None);
+        state.set_mode(VisibilityMode::AutoHide);
+        settle(&mut state);
+        assert!(state.summon(Popover::PowerMenu));
+        assert_eq!(state.phase(), DockPhase::Visible);
+        settle(&mut state);
+        assert_eq!(state.slide(), 0.0);
+        state.close_popover();
+        assert_eq!(state.phase(), DockPhase::AutoHidden);
+        // But not a dock that is hidden for a reason.
+        for hide in [
+            (|state| state.set_environment(true, false)) as fn(&mut DockState),
+            |state| state.set_user_hidden(true),
+        ] {
+            hide(&mut state);
+            assert!(!state.summon(Popover::PowerMenu));
+            assert_eq!(state.popover(), None);
+            assert_ne!(state.phase(), DockPhase::Visible);
+            state.set_environment(false, false);
+        }
+        state.set_user_hidden(false);
+        assert_eq!(state.phase(), DockPhase::AutoHidden, "it hides again");
     }
 
     #[test]
@@ -734,40 +1055,72 @@ mod tests {
     #[test]
     fn a_small_movement_is_still_a_click() {
         let mut state = state(&["a", "b", "c", "d"], &[], None);
-        state.press(1, 74.0);
+        state.press(App(1), 74.0);
         assert!(!state.drag_to(77.0, &CENTERS));
-        assert!(matches!(state.release(), Some(UiAction::Launch { .. })));
-        assert_eq!(state.release(), None);
+        let action = state.release(Some(App(1)));
+        assert!(matches!(action, Some(UiAction::Launch { .. })));
+        assert_eq!(state.release(Some(App(1))), None);
+    }
+
+    #[test]
+    fn a_click_ends_where_it_began() {
+        let mut state = state(&["a", "b"], &[], None);
+        for (target, action) in [
+            (Launcher, UiAction::OpenLauncher),
+            (Tray, UiAction::OpenTray),
+            (Controls, UiAction::Toggle(Popover::ControlCenter)),
+            (Clock, UiAction::Toggle(Popover::Calendar)),
+        ] {
+            state.press(target, 10.0);
+            assert_eq!(state.release(Some(target)), Some(action));
+            // A button is large, and a long way across it is no drag.
+            state.press(target, 10.0);
+            assert!(!state.drag_to(40.0, &CENTERS[..2]));
+            assert_eq!(state.dragging(), None);
+            assert!(state.release(Some(target)).is_some());
+            for elsewhere in [None, Some(App(0))] {
+                state.press(target, 10.0);
+                assert_eq!(state.release(elsewhere), None);
+            }
+        }
+        state.press(App(0), 22.0);
+        assert_eq!(state.release(Some(App(1))), None);
+        state.press(App(0), 22.0);
+        assert_eq!(state.release(None), None, "beside the dock");
     }
 
     #[test]
     fn dragging_a_pinned_icon_reorders_it() {
         let mut state = state(&["a", "b", "c", "d"], &[], None);
-        state.press(0, 22.0);
+        state.press(App(0), 22.0);
         assert!(state.drag_to(130.0, &CENTERS));
         assert_eq!(state.dragging(), Some((0, 130.0)));
         assert_eq!(state.drop_slot(), Some(3));
-        assert_eq!(state.release(), Some(UiAction::Reorder { from: 0, to: 2 }));
+        let action = state.release(Some(App(2)));
+        assert_eq!(action, Some(UiAction::Reorder { from: 0, to: 2 }));
         assert_eq!(state.drop_slot(), None);
 
-        state.press(3, 178.0);
+        // Beside the dock counts as well: the drop slot was visible.
+        state.press(App(3), 178.0);
         state.drag_to(-50.0, &CENTERS);
-        assert_eq!(state.release(), Some(UiAction::Reorder { from: 3, to: 0 }));
+        let action = state.release(None);
+        assert_eq!(action, Some(UiAction::Reorder { from: 3, to: 0 }));
 
-        state.press(1, 74.0);
+        state.press(App(1), 74.0);
         state.drag_to(90.0, &CENTERS);
-        assert_eq!(state.release(), None, "dropped where it was");
+        assert_eq!(state.release(Some(App(1))), None, "dropped where it was");
     }
 
     #[test]
     fn unpinned_icons_and_cancelled_drags_do_not_reorder() {
         let mut state = state(&["a"], &[window(1, "b")], None);
-        state.press(1, 74.0);
+        state.press(App(1), 74.0);
         assert!(!state.drag_to(0.0, &CENTERS[..2]));
-        assert_eq!(state.release(), None, "a long swipe is not a click");
-        state.press(0, 22.0);
+        let action = state.release(Some(App(1)));
+        assert_eq!(action, None, "a long swipe is not a click");
+        state.press(App(0), 22.0);
         state.cancel_drag();
-        assert_eq!(state.release(), None);
+        assert_eq!(state.release(Some(App(0))), None);
     }
 
     #[test]
@@ -820,12 +1173,12 @@ mod tests {
     fn fullscreen_wins_over_the_pointer_and_closes_the_popover() {
         let mut state = state(&["a"], &[window(1, "a")], None);
         state.pointer_entered();
-        state.set_hovered(Some(0));
-        state.open_popover("a");
+        state.set_hovered(Some(App(0)));
+        state.open(preview("a"));
         state.set_environment(true, true);
         assert_eq!(state.phase(), DockPhase::FullscreenHidden);
         assert_eq!(state.popover(), None);
-        assert_eq!(state.tooltip_index(), None);
+        assert_eq!(state.tooltip(), None);
         state.set_environment(false, false);
         assert_eq!(state.phase(), DockPhase::Visible);
     }
@@ -835,7 +1188,7 @@ mod tests {
         let mut state = state(&["a"], &[window(1, "a")], None);
         state.set_environment(false, true);
         state.pointer_entered();
-        state.open_popover("a");
+        state.open(preview("a"));
         state.leave_grace_elapsed();
         assert_eq!(state.phase(), DockPhase::Visible);
         state.close_popover();

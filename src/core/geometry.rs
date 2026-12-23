@@ -21,6 +21,18 @@ impl RectF {
     pub fn center_x(&self) -> f32 {
         self.x + self.w / 2.0
     }
+    pub fn center_y(&self) -> f32 {
+        self.y + self.h / 2.0
+    }
+    /// Smaller by `dx` on the left and right, and by `dy` at the top and bottom.
+    pub fn inset(&self, dx: f32, dy: f32) -> Self {
+        Self::new(
+            self.x + dx,
+            self.y + dy,
+            self.w - 2.0 * dx,
+            self.h - 2.0 * dy,
+        )
+    }
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
@@ -32,6 +44,14 @@ impl RectF {
             self.right().max(other.right()) - x,
             self.bottom().max(other.bottom()) - y,
         )
+    }
+
+    /// With its edges on the nearest whole pixels. An icon keeps its natural size
+    /// that way, and the result stays within `to_px`.
+    pub fn rounded(&self, dpi_scale: f32) -> Self {
+        let round = |v: f32| (v * dpi_scale).round() / dpi_scale;
+        let (x, y) = (round(self.x), round(self.y));
+        Self::new(x, y, round(self.right()) - x, round(self.bottom()) - y)
     }
 
     /// The smallest pixel rectangle that covers this rectangle.

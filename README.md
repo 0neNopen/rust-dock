@@ -35,9 +35,9 @@ cargo build --release
 ## Roadmap Summary
 
 - **Phase 1 (Shipped — Daily-Driver Clear Frosted Glass Dock):** Floating bottom glass dock (`0.72 MiB` binary, `142` passing tests), pinned + running window reconciliation, high-res icons, macOS spring magnification, live `DwmRegisterThumbnail` hover previews, smart auto-hide + Chromium/Brave `F11` fullscreen detection, crash-safe taskbar watchdog, and Win32 system tray.
-- **Phase 2 (Next — Unified Center-Axis Liquid Glass Shell Replacement):**
-  - Grounded bottom positioning (`bottom_margin_dip = 6.0` default, configurable `0..=24 DIP`).
-  - **2A — Mini Control Island & Modular Liquid-Glass Control Center:** Detached (anti-wobble) or attached control pill opening modular Clear Glass pills for Wi-Fi, Bluetooth, Volume, Brightness, Screenshot, Settings, Battery, Lock/Sleep, and optional Media.
+- **Phase 2 (In Progress — Unified Center-Axis Liquid Glass Shell Replacement):**
+  - Sleek grounded bottom positioning (`scale = 0.88` default, range `0.70–1.40`; `bottom_margin_dip = 6.0` default, range `0–24 DIP`).
+  - **2A — 3-Zone Mini Control & Status Island, Modular Control Center, Glass Calendar & Glass Power/Context Menus:** Dedicated Tray `^` button, Modular Clear Glass Control Center (per-card shadows, Wi-Fi, Bluetooth, Keep Awake, Volume, Brightness, Screenshot, Settings, Battery, Lock/Sleep, optional Media), Clock & Clear Glass monthly Calendar popover (with quick `Notifications` trigger), plus reusable Clear Glass Power Menu (`Win+X` replacement via right-click Launcher / `Alt+X`) and Glass Dock Context Menus.
   - **2B — Glass App Launcher / Spotlight:** Far-left Dock Launcher icon + `Alt+Space` (`RegisterHotKey`) opening a centered Liquid Glass panel with instant fuzzy search, inline calculator, and Pinned/All Apps icon grid (replacing Windows Start Menu).
-  - **2C — On-Demand Native Visual Settings GUI:** Pure-Direct2D live customization window (Transparency 0–100%, Blur, Tint Color, Text `Auto/Dark/Light`, Bottom Margin, Taskbar Hide, Module Toggles) that drops to **0 MB RAM when closed**.
-- **Phase 3 (Hardware & Optical Polish):** Passive AirPods Pro/Max BLE battery popup (`0x004C` Apple Continuity) and optional optical edge refraction mode.
+  - **2C — On-Demand Native Visual Settings GUI ("Control Panel"):** Pure-Direct2D live customization window (Dock Size, Transparency 0–100%, Blur, Tint Color, Text `Auto/Dark/Light`, Bottom Margin, Magnification, Taskbar Hide, Island/Clock/Module Toggles) that drops to **0 MB RAM when closed**.
+- **Phase 3 (Hardware, Notifications & Optical Polish):** Optional Sparse MSIX Package Identity for native `UserNotificationListener` Glass Notifications, passive AirPods Pro/Max BLE battery popup (`0x004C`), and optional optical edge refraction mode.

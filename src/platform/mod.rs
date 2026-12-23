@@ -1,17 +1,25 @@
 //! Win32 and COM integration.
 
+pub mod clock;
 pub mod drag_drop;
 pub mod fullscreen;
+pub mod hotkeys;
 pub mod icons;
+pub mod media;
+pub mod system_controls;
 pub mod taskbar;
 pub mod tray;
 pub mod win_tracker;
 pub mod window;
+pub mod worker;
 
 use std::marker::PhantomData;
+use std::sync::Once;
+use std::time::Duration;
 
 use windows::core::{Result, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
@@ -60,6 +68,31 @@ pub fn trim_working_set() {
     }
 }
 
+/// How long everything has to be quiet before a trim.
+pub const TRIM_SETTLE: Duration = Duration::from_secs(3);
+
+/// How long to wait for the next trim, after the last one and after something was
+/// drawn for the last time.
+///
+/// What was trimmed has to be fetched again when it is needed, so the dock alone
+/// waits for half a minute. A large popover leaves much more behind, which is not
+/// needed again before the user opens the next one.
+pub fn trim_delay(
+    since_trim: Option<Duration>,
+    since_draw: Duration,
+    after_popover: bool,
+) -> Duration {
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    const COOLDOWN_AFTER_POPOVER: Duration = Duration::from_secs(5);
+    let cooldown = if after_popover {
+        COOLDOWN_AFTER_POPOVER
+    } else {
+        COOLDOWN
+    };
+    let rest = since_trim.map_or(Duration::ZERO, |since| cooldown.saturating_sub(since));
+    rest.max(TRIM_SETTLE.saturating_sub(since_draw))
+}
+
 /// Keeps OLE and COM initialized on the current thread.
 ///
 /// Declare it before every COM object of the thread, so that it is dropped last.
@@ -68,8 +101,23 @@ pub struct OleGuard {
     _thread_bound: PhantomData<*const ()>,
 }
 
+/// Keeps COM and its libraries in the process, also without an apartment.
+///
+/// The bindings hold on to the factory of each WinRT class they have used. COM would
+/// unload the code of these factories together with its last apartment.
+fn keep_com_loaded() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a plain call. The count is meant to stay until the process ends.
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            tracing::warn!(%error, "cannot keep COM loaded");
+        }
+    });
+}
+
 impl OleGuard {
     pub fn new() -> Result<Self> {
+        keep_com_loaded();
         // SAFETY: balanced in `drop`.
         unsafe { OleInitialize(None)? };
         Ok(Self {
@@ -139,4 +187,61 @@ pub fn process_image_path(process: &OwnedHandle) -> Option<String> {
 pub(crate) fn live_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use windows::Devices::Radios::Radio;
+
+    #[test]
+    fn a_closed_popover_is_trimmed_soon() {
+        let seconds = Duration::from_secs_f32;
+        let delay = |since_trim: Option<f32>, since_draw, after_popover| {
+            let since_trim = since_trim.map(seconds);
+            trim_delay(since_trim, seconds(since_draw), after_popover).as_secs_f32()
+        };
+        // The first trim only waits until everything is quiet.
+        assert_eq!(delay(None, 0.0, false), 3.0);
+        assert_eq!(delay(None, 0.0, true), 3.0);
+        // The dock alone needs little, and a trim is not free.
+        assert_eq!(delay(Some(0.0), 0.0, false), 30.0);
+        assert_eq!(delay(Some(20.0), 0.0, false), 10.0);
+        assert_eq!(delay(Some(29.0), 0.0, false), 3.0);
+        assert_eq!(delay(Some(500.0), 0.0, false), 3.0);
+        // A popover leaves much more behind.
+        assert_eq!(delay(Some(0.0), 0.0, true), 5.0);
+        assert_eq!(delay(Some(1.0), 0.0, true), 4.0);
+        assert_eq!(delay(Some(20.0), 0.0, true), 3.0);
+        // The pointer left the dock while the timer was running: only the rest of
+        // the time is missing.
+        assert_eq!(delay(Some(20.0), 2.5, true), 0.5);
+        assert_eq!(delay(Some(20.0), 2.5, false), 10.0);
+        assert_eq!(delay(Some(500.0), 60.0, false), 0.0);
+    }
+
+    /// The bindings keep the factory of a class for the rest of the process.
+    #[test]
+    fn factories_outlive_the_guard() {
+        let _live = live_test_lock();
+        for _ in 0..3 {
+            let _ole = OleGuard::new().unwrap();
+            assert!(!Radio::GetDeviceSelector().unwrap().is_empty());
+        }
+    }
+
+    /// Like switching the Control Center off and on again in the settings.
+    #[test]
+    fn factories_outlive_the_threads_that_made_them() {
+        let _live = live_test_lock();
+        for _ in 0..3 {
+            let (send, receive) = std::sync::mpsc::channel();
+            let worker = worker::Worker::<()>::start("test", move |_| {
+                let _ = send.send(Radio::GetDeviceSelector().map(|text| text.len()));
+            });
+            assert!(receive.recv().unwrap().unwrap() > 0);
+            drop(worker);
+        }
+    }
 }

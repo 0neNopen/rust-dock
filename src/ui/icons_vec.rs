@@ -1,0 +1,580 @@
+//! The symbols of the dock's own chrome, as Direct2D geometry.
+//!
+//! Every symbol is drawn with one pen in the color of the ink, so it follows the
+//! theme and stays sharp at every DPI. There are no bitmaps, no icon font and no
+//! emoji.
+//!
+//! The shapes use the syntax of SVG paths on a grid of 24 by 24 units, with
+//! absolute commands only, and two more for common figures: `O` is a circle (center
+//! and radius), `R` a rounded rectangle (left, top, width, height and radius).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use windows::core::Result;
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_SIZE_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Factory, ID2D1GeometrySink, ID2D1PathGeometry, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+};
+use windows_numerics::Vector2;
+
+/// Width and height of the grid that the shapes are drawn on.
+pub const GRID: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Symbol {
+    Launcher,
+    /// Signal strength from 0 to 3.
+    Wifi(u8),
+    WifiOff,
+    Bluetooth,
+    BluetoothOff,
+    /// Loudness from 0 to 3.
+    Volume(u8),
+    VolumeMuted,
+    Brightness,
+    /// The empty case. The caller fills it with `BATTERY_CELL`.
+    Battery,
+    Bolt,
+    Sliders,
+    Screenshot,
+    Settings,
+    /// A cup of coffee.
+    KeepAwake,
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
+    Chevron,
+    ChevronLeft,
+    ChevronUp,
+    Bell,
+    Search,
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Music,
+}
+
+/// The inside of `Symbol::Battery` on the grid: left, top, width and height.
+pub const BATTERY_CELL: [f32; 4] = [4.5, 9.5, 12.5, 5.0];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pen {
+    Line,
+    /// A line that is there, but not lit: a signal that is too weak.
+    Dim,
+    Fill,
+}
+
+/// Opacity of `Pen::Dim`, relative to the ink.
+pub const DIM: f32 = 0.35;
+
+type Part = (Pen, &'static str);
+
+const SPEAKER: Part = (
+    Pen::Line,
+    "M 3.3 9.6 H 6.7 L 11.3 5.6 V 18.4 L 6.7 14.4 H 3.3 Z",
+);
+const WAVES: [&str; 3] = [
+    "M 14.4 9.7 A 3.6 3.6 0 0 1 14.4 14.3",
+    "M 16.6 7.9 A 6.4 6.4 0 0 1 16.6 16.1",
+    "M 18.8 6.1 A 9.2 9.2 0 0 1 18.8 17.9",
+];
+const WIFI_DOT: &str = "O 12 17.9 1.25";
+const ARCS: [&str; 3] = [
+    "M 9.03 14.83 A 4.2 4.2 0 0 1 14.97 14.83",
+    "M 6.2 12 A 8.2 8.2 0 0 1 17.8 12",
+    "M 3.37 9.17 A 12.2 12.2 0 0 1 20.63 9.17",
+];
+const BLUETOOTH: &str = "M 7 7.5 L 17 16.5 L 12 21 V 3 L 17 7.5 L 7 16.5";
+const SLASH: Part = (Pen::Line, "M 4.2 4.2 L 19.8 19.8");
+
+/// The first `level` of `steps` are lit, the others only hinted at.
+fn meter(first: Part, steps: [&'static str; 3], level: u8) -> Vec<Part> {
+    let pen = |index: usize| {
+        if index < usize::from(level) {
+            Pen::Line
+        } else {
+            Pen::Dim
+        }
+    };
+    let steps = steps.into_iter().enumerate();
+    std::iter::once(first)
+        .chain(steps.map(|(index, step)| (pen(index), step)))
+        .collect()
+}
+
+impl Symbol {
+    fn parts(self) -> Vec<Part> {
+        use Pen::{Dim, Fill, Line};
+        match self {
+            Self::Launcher => vec![(
+                Line,
+                "R 3.4 3.4 7.2 7.2 2.2 R 13.4 3.4 7.2 7.2 2.2 \
+                 R 3.4 13.4 7.2 7.2 2.2 R 13.4 13.4 7.2 7.2 2.2",
+            )],
+            Self::Wifi(level) => meter((Fill, WIFI_DOT), ARCS, level),
+            Self::WifiOff => {
+                let mut parts = meter((Dim, WIFI_DOT), ARCS, 0);
+                parts.push(SLASH);
+                parts
+            }
+            Self::Bluetooth => vec![(Line, BLUETOOTH)],
+            Self::BluetoothOff => vec![(Dim, BLUETOOTH), SLASH],
+            Self::Volume(level) => meter(SPEAKER, WAVES, level),
+            Self::VolumeMuted => vec![SPEAKER, (Line, "M 15.2 9.4 L 20.4 14.6 M 20.4 9.4 L 15.2 14.6")],
+            Self::Brightness => vec![(
+                Line,
+                "O 12 12 4 M 12 2.8 V 4.8 M 12 19.2 V 21.2 M 2.8 12 H 4.8 M 19.2 12 H 21.2 \
+                 M 5.5 5.5 L 6.9 6.9 M 17.1 17.1 L 18.5 18.5 M 18.5 5.5 L 17.1 6.9 \
+                 M 6.9 17.1 L 5.5 18.5",
+            )],
+            Self::Battery => vec![(Line, "R 2.5 7.5 16.5 9 2.8 M 21.6 10.8 V 13.2")],
+            Self::Bolt => vec![(Fill, "M 13.2 3 L 6.4 13.2 H 11.2 L 10.4 21 L 17.6 10.4 H 12.6 Z")],
+            Self::Sliders => vec![(
+                Line,
+                "M 3.2 7.4 H 12.6 O 15.4 7.4 2.8 M 18.2 7.4 H 20.8 \
+                 M 3.2 16.6 H 5.8 O 8.6 16.6 2.8 M 11.4 16.6 H 20.8",
+            )],
+            Self::Screenshot => vec![(
+                Line,
+                "M 3.5 8 V 6.3 A 2.8 2.8 0 0 1 6.3 3.5 H 8 \
+                 M 16 3.5 H 17.7 A 2.8 2.8 0 0 1 20.5 6.3 V 8 \
+                 M 20.5 16 V 17.7 A 2.8 2.8 0 0 1 17.7 20.5 H 16 \
+                 M 8 20.5 H 6.3 A 2.8 2.8 0 0 1 3.5 17.7 V 16 O 12 12 3.2",
+            )],
+            Self::Settings => vec![(
+                Line,
+                "M 10.3 4.9 L 10.61 2.7 A 9.4 9.4 0 0 1 13.39 2.7 L 13.7 4.9 \
+                 A 7.3 7.3 0 0 1 15.82 5.78 L 17.59 4.45 A 9.4 9.4 0 0 1 19.55 6.41 L 18.22 8.18 \
+                 A 7.3 7.3 0 0 1 19.1 10.3 L 21.3 10.61 A 9.4 9.4 0 0 1 21.3 13.39 L 19.1 13.7 \
+                 A 7.3 7.3 0 0 1 18.22 15.82 L 19.55 17.59 A 9.4 9.4 0 0 1 17.59 19.55 L 15.82 18.22 \
+                 A 7.3 7.3 0 0 1 13.7 19.1 L 13.39 21.3 A 9.4 9.4 0 0 1 10.61 21.3 L 10.3 19.1 \
+                 A 7.3 7.3 0 0 1 8.18 18.22 L 6.41 19.55 A 9.4 9.4 0 0 1 4.45 17.59 L 5.78 15.82 \
+                 A 7.3 7.3 0 0 1 4.9 13.7 L 2.7 13.39 A 9.4 9.4 0 0 1 2.7 10.61 L 4.9 10.3 \
+                 A 7.3 7.3 0 0 1 5.78 8.18 L 4.45 6.41 A 9.4 9.4 0 0 1 6.41 4.45 L 8.18 5.78 \
+                 A 7.3 7.3 0 0 1 10.3 4.9 Z O 12 12 2.9",
+            )],
+            Self::KeepAwake => vec![(
+                Line,
+                "M 4.2 9.8 H 16.4 V 15 A 4.8 4.8 0 0 1 11.6 19.8 H 9 A 4.8 4.8 0 0 1 4.2 15 Z \
+                 M 16.4 11.4 H 17.8 A 2.7 2.7 0 0 1 17.8 16.8 H 16.1 M 8.2 3.6 V 6.4 M 12.4 3.6 V 6.4",
+            )],
+            Self::Lock => vec![(
+                Line,
+                "R 4.8 10.6 14.4 10 2.8 M 8 10.6 V 7.4 A 4 4 0 0 1 16 7.4 V 10.6 M 12 14.6 V 16.6",
+            )],
+            Self::Sleep => vec![(
+                Line,
+                "M 4 10 H 12 L 4 19.6 H 12 M 14.6 4.4 H 20 L 14.6 11 H 20",
+            )],
+            Self::SignOut => vec![(
+                Line,
+                "M 10.5 4.5 H 7.3 A 2.8 2.8 0 0 0 4.5 7.3 V 16.7 A 2.8 2.8 0 0 0 7.3 19.5 H 10.5 \
+                 M 10.4 12 H 19.8 M 16 8 L 20 12 L 16 16",
+            )],
+            Self::Restart => vec![(
+                Line,
+                "M 19.4 14.6 A 7.9 7.9 0 1 1 17.5 6.3 L 20.6 9.2 M 20.6 4.6 V 9.2 H 16",
+            )],
+            Self::ShutDown => vec![(
+                Line,
+                "M 12 3.2 V 11.4 M 7.3 6.2 A 7.8 7.8 0 1 0 16.7 6.2",
+            )],
+            Self::Chevron => vec![(Line, "M 9.4 6.4 L 15 12 L 9.4 17.6")],
+            Self::ChevronLeft => vec![(Line, "M 14.6 6.4 L 9 12 L 14.6 17.6")],
+            Self::Bell => vec![(
+                Line,
+                "M 12 2.9 V 4.6 M 6 17.2 V 10.6 A 6 6 0 0 1 18 10.6 V 17.2 M 4.2 17.2 H 19.8 \
+                 M 9.8 20.2 A 2.5 2.5 0 0 0 14.2 20.2",
+            )],
+            Self::ChevronUp => vec![(Line, "M 5.2 15.2 L 12 8.4 L 18.8 15.2")],
+            Self::Search => vec![(Line, "O 10.8 10.8 6.8 M 15.8 15.8 L 20.6 20.6")],
+            Self::Play => vec![(Fill, "M 8 5.2 L 18.8 12 L 8 18.8 Z")],
+            Self::Pause => vec![(Fill, "R 6.8 5.4 3.6 13.2 1.2 R 13.6 5.4 3.6 13.2 1.2")],
+            Self::Previous => vec![
+                (Fill, "M 18.4 6 L 9.2 12 L 18.4 18 Z"),
+                (Line, "M 6.2 6.4 V 17.6"),
+            ],
+            Self::Next => vec![
+                (Fill, "M 5.6 6 L 14.8 12 L 5.6 18 Z"),
+                (Line, "M 17.8 6.4 V 17.6"),
+            ],
+            Self::Music => vec![(
+                Line,
+                "M 9.4 17.6 V 6 L 19.4 4 V 15.6 O 6.9 17.6 2.5 O 16.9 15.6 2.5",
+            )],
+        }
+    }
+}
+
+/// One step of a path, with absolute coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    Move(f32, f32),
+    Line(f32, f32),
+    Arc {
+        rx: f32,
+        ry: f32,
+        large: bool,
+        clockwise: bool,
+        x: f32,
+        y: f32,
+    },
+    Close,
+}
+
+/// Reads a path. `None` if it has a mistake.
+fn parse(path: &str) -> Option<Vec<Step>> {
+    let mut words = path.split_whitespace();
+    let mut steps = Vec::new();
+    let (mut x, mut y) = (0.0, 0.0);
+    while let Some(command) = words.next() {
+        let mut number = || words.next()?.parse::<f32>().ok();
+        let arc = |r: f32, x: f32, y: f32| Step::Arc {
+            rx: r,
+            ry: r,
+            large: false,
+            clockwise: true,
+            x,
+            y,
+        };
+        match command {
+            "M" => {
+                (x, y) = (number()?, number()?);
+                steps.push(Step::Move(x, y));
+            }
+            "L" => {
+                (x, y) = (number()?, number()?);
+                steps.push(Step::Line(x, y));
+            }
+            "H" => {
+                x = number()?;
+                steps.push(Step::Line(x, y));
+            }
+            "V" => {
+                y = number()?;
+                steps.push(Step::Line(x, y));
+            }
+            "A" => {
+                let (rx, ry, _rotation) = (number()?, number()?, number()?);
+                let (large, clockwise) = (number()? != 0.0, number()? != 0.0);
+                (x, y) = (number()?, number()?);
+                steps.push(Step::Arc {
+                    rx,
+                    ry,
+                    large,
+                    clockwise,
+                    x,
+                    y,
+                });
+            }
+            "Z" => steps.push(Step::Close),
+            "O" => {
+                let (cx, cy, r) = (number()?, number()?, number()?);
+                steps.extend([
+                    Step::Move(cx - r, cy),
+                    arc(r, cx + r, cy),
+                    arc(r, cx - r, cy),
+                    Step::Close,
+                ]);
+            }
+            "R" => {
+                let (left, top) = (number()?, number()?);
+                let (right, bottom) = (left + number()?, top + number()?);
+                let r = number()?;
+                steps.extend([
+                    Step::Move(left + r, top),
+                    Step::Line(right - r, top),
+                    arc(r, right, top + r),
+                    Step::Line(right, bottom - r),
+                    arc(r, right - r, bottom),
+                    Step::Line(left + r, bottom),
+                    arc(r, left, bottom - r),
+                    Step::Line(left, top + r),
+                    arc(r, left + r, top),
+                    Step::Close,
+                ]);
+            }
+            _ => return None,
+        }
+    }
+    let starts_well = matches!(steps.first(), Some(Step::Move(..)));
+    starts_well.then_some(steps)
+}
+
+/// Sends one path to Direct2D, which counts figures and not commands.
+///
+/// # Safety
+/// The sink must be open.
+unsafe fn trace(sink: &ID2D1GeometrySink, steps: &[Step]) {
+    let point = |x: f32, y: f32| Vector2 { X: x, Y: y };
+    let mut is_open = false;
+    for step in steps {
+        match *step {
+            Step::Move(x, y) => {
+                if is_open {
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+                sink.BeginFigure(point(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                is_open = true;
+            }
+            Step::Line(x, y) => sink.AddLine(point(x, y)),
+            Step::Arc {
+                rx,
+                ry,
+                large,
+                clockwise,
+                x,
+                y,
+            } => sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: point(x, y),
+                size: D2D_SIZE_F {
+                    width: rx,
+                    height: ry,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: if clockwise {
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE
+                } else {
+                    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+                },
+                arcSize: if large {
+                    D2D1_ARC_SIZE_LARGE
+                } else {
+                    D2D1_ARC_SIZE_SMALL
+                },
+            }),
+            Step::Close => {
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                is_open = false;
+            }
+        }
+    }
+    if is_open {
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+}
+
+/// A symbol that is ready to be drawn, in grid units: all parts for one pen are
+/// one geometry.
+pub struct Glyph {
+    pub dim: Option<ID2D1PathGeometry>,
+    pub line: Option<ID2D1PathGeometry>,
+    pub fill: Option<ID2D1PathGeometry>,
+    /// `line` and `fill` together. Their common shadow has the same strength
+    /// everywhere, also where they touch.
+    pub lit: ID2D1PathGeometry,
+}
+
+impl Glyph {
+    fn new(factory: &ID2D1Factory, parts: &[Part]) -> Result<Self> {
+        let geometry = |pens: &[Pen]| -> Result<ID2D1PathGeometry> {
+            // SAFETY: the sink is open between `Open` and `Close`.
+            unsafe {
+                let geometry = factory.CreatePathGeometry()?;
+                let sink = geometry.Open()?;
+                for (_, path) in parts.iter().filter(|(pen, _)| pens.contains(pen)) {
+                    trace(&sink, &parse(path).ok_or(E_INVALIDARG)?);
+                }
+                sink.Close()?;
+                Ok(geometry)
+            }
+        };
+        let only = |pen: Pen| {
+            let is_used = parts.iter().any(|(used, _)| *used == pen);
+            is_used.then(|| geometry(&[pen])).transpose()
+        };
+        Ok(Self {
+            dim: only(Pen::Dim)?,
+            line: only(Pen::Line)?,
+            fill: only(Pen::Fill)?,
+            lit: geometry(&[Pen::Line, Pen::Fill])?,
+        })
+    }
+}
+
+/// Creates each symbol when it is first drawn, and keeps it.
+pub struct Glyphs {
+    factory: ID2D1Factory,
+    ready: RefCell<HashMap<Symbol, Rc<Glyph>>>,
+}
+
+impl Glyphs {
+    pub fn new(factory: ID2D1Factory) -> Self {
+        Self {
+            factory,
+            ready: RefCell::default(),
+        }
+    }
+
+    pub fn get(&self, symbol: Symbol) -> Result<Rc<Glyph>> {
+        if let Some(glyph) = self.ready.borrow().get(&symbol) {
+            return Ok(glyph.clone());
+        }
+        let glyph = Rc::new(Glyph::new(&self.factory, &symbol.parts())?);
+        self.ready.borrow_mut().insert(symbol, glyph.clone());
+        Ok(glyph)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) const ALL: [Symbol; 36] = [
+        Symbol::Launcher,
+        Symbol::Wifi(0),
+        Symbol::Wifi(1),
+        Symbol::Wifi(2),
+        Symbol::Wifi(3),
+        Symbol::WifiOff,
+        Symbol::Bluetooth,
+        Symbol::BluetoothOff,
+        Symbol::Volume(0),
+        Symbol::Volume(1),
+        Symbol::Volume(2),
+        Symbol::Volume(3),
+        Symbol::VolumeMuted,
+        Symbol::Brightness,
+        Symbol::Battery,
+        Symbol::Bolt,
+        Symbol::Sliders,
+        Symbol::Screenshot,
+        Symbol::Settings,
+        Symbol::KeepAwake,
+        Symbol::Lock,
+        Symbol::Sleep,
+        Symbol::SignOut,
+        Symbol::Restart,
+        Symbol::ShutDown,
+        Symbol::Chevron,
+        Symbol::ChevronLeft,
+        Symbol::ChevronUp,
+        Symbol::Bell,
+        Symbol::Search,
+        Symbol::Play,
+        Symbol::Pause,
+        Symbol::Previous,
+        Symbol::Next,
+        Symbol::Music,
+        // Beyond the top of the scale.
+        Symbol::Volume(9),
+    ];
+
+    #[test]
+    fn paths_are_read_into_absolute_steps() {
+        assert_eq!(
+            parse("M 1 2 H 5 V 7 L 1 7 Z"),
+            Some(vec![
+                Step::Move(1.0, 2.0),
+                Step::Line(5.0, 2.0),
+                Step::Line(5.0, 7.0),
+                Step::Line(1.0, 7.0),
+                Step::Close,
+            ])
+        );
+        let arc = parse("M 0 0 A 3 4 0 1 0 6 0").unwrap();
+        assert_eq!(
+            arc[1],
+            Step::Arc {
+                rx: 3.0,
+                ry: 4.0,
+                large: true,
+                clockwise: false,
+                x: 6.0,
+                y: 0.0
+            }
+        );
+        let after = parse("M 0 0 A 3 3 0 0 1 5 6 H 9").unwrap();
+        assert_eq!(after[2], Step::Line(9.0, 6.0), "continues at its end");
+        for wrong in [
+            "",
+            "M",
+            "M 1",
+            "M 1 x",
+            "L 1 2",
+            "M 1 2 C 1 2 3 4 5 6",
+            "m 1 2",
+        ] {
+            assert_eq!(parse(wrong), None, "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn circles_and_rounded_rectangles_are_closed() {
+        let circle = parse("O 10 10 4").unwrap();
+        assert_eq!(circle[0], Step::Move(6.0, 10.0));
+        assert_eq!(circle.last(), Some(&Step::Close));
+        let rect = parse("R 2 3 10 6 2").unwrap();
+        assert_eq!(rect[0], Step::Move(4.0, 3.0));
+        assert_eq!(rect.last(), Some(&Step::Close));
+        let arcs = |steps: &[Step]| {
+            let arc = |step: &&Step| matches!(step, Step::Arc { .. });
+            steps.iter().filter(arc).count()
+        };
+        assert_eq!((arcs(&circle), arcs(&rect)), (2, 4));
+    }
+
+    /// Every end point keeps room for half of the pen and its shadow.
+    #[test]
+    fn every_symbol_is_valid_and_stays_on_the_grid() {
+        for symbol in ALL {
+            let parts = symbol.parts();
+            assert!(!parts.is_empty());
+            for (_, path) in parts {
+                let steps = parse(path).unwrap_or_else(|| panic!("{symbol:?}: {path}"));
+                for step in steps {
+                    let (x, y) = match step {
+                        Step::Move(x, y) | Step::Line(x, y) | Step::Arc { x, y, .. } => (x, y),
+                        Step::Close => continue,
+                    };
+                    let inside = 2.4..=GRID - 2.4;
+                    assert!(
+                        inside.contains(&x) && inside.contains(&y),
+                        "{symbol:?} {step:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meters_light_up_from_the_bottom() {
+        let lit = |symbol: Symbol| {
+            let parts = symbol.parts();
+            let steps = parts[1..].iter().map(|(pen, _)| *pen == Pen::Line);
+            steps.collect::<Vec<_>>()
+        };
+        for meter in [Symbol::Wifi, Symbol::Volume] {
+            assert_eq!(lit(meter(0)), [false, false, false]);
+            assert_eq!(lit(meter(1)), [true, false, false]);
+            assert_eq!(lit(meter(2)), [true, true, false]);
+            assert_eq!(lit(meter(3)), [true, true, true]);
+            assert_eq!(lit(meter(9)), [true, true, true]);
+        }
+    }
+
+    /// Otherwise "off" could not be told from "on".
+    #[test]
+    fn switched_off_symbols_are_struck_through() {
+        for (on, off) in [
+            (Symbol::Wifi(3), Symbol::WifiOff),
+            (Symbol::Bluetooth, Symbol::BluetoothOff),
+        ] {
+            assert!(!on.parts().contains(&SLASH));
+            let parts = off.parts();
+            assert_eq!(parts.last(), Some(&SLASH));
+            let rest = &parts[..parts.len() - 1];
+            assert!(rest.iter().all(|(pen, _)| *pen == Pen::Dim));
+        }
+    }
+}
