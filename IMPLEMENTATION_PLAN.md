@@ -1,6 +1,6 @@
 # Implementation Plan — `rust-dock`
 
-> **For AI Agents & Developers:** Execute sequentially task-by-task on a feature branch (e.g., `feat/phase1-glass-dock`) using strict TDD (RED -> GREEN -> `cargo fmt --check` -> `cargo clippy --all-targets -- -D warnings` -> commit). Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, and `DESIGN_SYSTEM.md` before writing code.
+> **For AI Agents & Developers:** Execute sequentially task-by-task on a local feature branch (e.g., `feat/phase1-glass-dock`) using strict TDD (RED -> GREEN -> `cargo fmt --check` -> `cargo clippy --all-targets -- -D warnings` -> `cargo build --release`). **Do NOT run `git commit` or `git push`** — leave verified changes in the working tree on the feature branch for the lead reviewer to audit, commit, and push. Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, and `DESIGN_SYSTEM.md` before writing code.
 
 **Repository Root:** `D:\rust-dock`  
 **Toolchain:** Rust stable (`x86_64-pc-windows-msvc`), MSVC Build Tools 2022 + Windows 11 SDK (`10.0.26100.0`) — already installed on this machine.

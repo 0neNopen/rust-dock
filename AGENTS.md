@@ -54,21 +54,25 @@ Read these project specs **before writing any code**:
 
 ---
 
-## 4. Workflow & Quality Gates
+## 4. Workflow, Git Policy & Quality Gates
 
-- Work on a feature branch (e.g., `git checkout -b feat/phase1-glass-dock`) — never commit unfinished code directly to `main`.
+- **STRICT GIT & HANDOFF POLICY (External Agents):**
+  - **DO NOT run `git commit`, `git push`, `git merge`, `git rebase`, or any `gh` CLI commands.**
+  - **DO NOT modify branch `main` or remote settings.**
+  - If currently on `main`, create and switch to a local feature branch first (e.g., `git checkout -b feat/phase1-glass-dock`), then leave all completed and verified changes **uncommitted in the working tree** on that feature branch.
+  - The lead reviewer agent will independently audit the diff, verify tests/screenshots, create commits, and push to GitHub.
 - Follow TDD: write failing unit tests for pure logic (`config`, `dock_store`, `animation`, `dock_state`, `dock_layout`, `fullscreen`, `win_tracker` filters) before implementing.
-- Before every commit / handoff, ALL four checks MUST pass with exit code `0`:
+- Before handing off, ALL four checks MUST pass with exit code `0`:
   ```powershell
   cargo fmt --check
   cargo test
   cargo clippy --all-targets -- -D warnings
   cargo build --release
   ```
-- Report live measured `WorkingSet64`, `Working Set - Private`, idle CPU delta over 5s, binary size, and visual screenshot verification results on completion of Phase 1.
+- Include in your handoff summary: branch name, `git status --short` file list, completed task numbers, verbatim `cargo test`/`clippy`/`build --release` results (with binary size), live runtime measurements (`WorkingSet64`, `Working Set - Private`, 5s idle CPU delta, screenshot paths when UI/Task 8 is reached), and any edge cases or open questions for the lead reviewer.
 
 ---
 
 ## 5. Recommended First Prompt When Handing to Another AI Agent
 
-> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase1-glass-dock` and execute Phase 1 Tasks 1 through 8 sequentially using TDD, respecting every Win32 safety rule and Anti-AI-Slop visual constraint, then run full tests, clippy, release build, and live verification alongside `nusa.exe`."
+> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase1-glass-dock` and execute Phase 1 Tasks 1 through 8 sequentially using TDD, respecting every Win32 safety rule and Anti-AI-Slop visual constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots if Task 8 is reached). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
