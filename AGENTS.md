@@ -8,7 +8,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
 
-**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), and Phase 3B (Tasks 17–20: `742/742` tests, `1.53 MiB` binary) are complete and shipped on `main`.** Future optional work is **Task 21** (optional Sparse MSIX notifications, passive BLE AirPods battery, optional liquid refraction) — **zero Windhawk, zero WebView2**.
+**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), and Phase 3B (`ce651d4`, `742/742` tests, `1.53 MiB` binary) are complete and shipped on `main`.** Current focus is **Phase 3C (Tasks 21–23)**: Top-Edge Rhythm-Reactive Liquid Music Wave (multi-pane `Attached`/`Detached` safe), Direct Dockbar Custom Digital Clock (`Clean` · `Pixel Matrix` · `Flip Glass`), and Offline Clear Liquid-Glass Clipboard & Input Hub (`Clipboard [Text + Images]` · `Emoji` · `Kaomoji` · `Symbols` + 1-Click Auto-Paste + `GIF ↗` hand-off) — **zero Windhawk, zero WebView2, 100% offline**.
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
