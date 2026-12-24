@@ -104,6 +104,8 @@
 | `LAUNCHER_ICON_SIZE` | `36.0` (inside `44.0` slot) | Monochrome vector grid icon on far-left; left-click = Glass Launcher, right-click = Glass Power Menu (`Win+X`) |
 | `CONTROL_CENTER_WIDTH` | `348.0` | Compact modular two-column pill grid centered `10 DIP` above Dock pill (`gap = 8 DIP`, `y >= 240 DIP`) |
 | Control Center page | `348.0` × height of the cards | Header pill (`←`, name in `FONT_SIZE_PAGE = 14.0`, buttons), scrollable list, footer pill. Same footprint as the cards, never a second panel |
+| Row that is open on a page | `44.0` + `68.0` | A network that asks for its password: the row grows by a field (`30.0`, `•`, vector eye) and the pills `Cancel` and `Connect` (`84.0 × 26.0`). Only one row is open, and the list is not sorted again until it closes |
+| Launcher result row | `44.0` | Icon or symbol in a badge, name, and right after it a caption that says where it is (`Settings`, `Documents › Thesis`). The name is shortened first. Titles between the rows (`Files & Folders`, `Web`) only where a new kind begins |
 | `OSD_WIDTH × OSD_HEIGHT` | `250.0 × 44.0` | One full pill, `10 DIP` above the dock or above an open popover. Its level bar is white: the pill tells, and nothing on it can be used |
 | `WAVE_HEIGHT` | `15.0` *(at `scale = 1.0`)* | The highest that the liquid music wave ever rises from the bottom rim |
 | `CALENDAR_WIDTH` | `312.0` | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`) |
@@ -116,6 +118,10 @@
 ### Symbols for What Is Off
 - A radio or microphone that is off keeps its full lines, with a gap around the slash (`WifiOff`, `BluetoothOff`, `MicrophoneMuted`). A dim symbol below the slash would be lost on white.
 - The track of a muted slider keeps its dark edge around the filled part for the same reason.
+
+### Symbols for Settings, Files and Devices
+- Everything without a picture of its own gets a monochrome vector symbol in the same round badge as in the Control Center (`src/core/symbol.rs`, drawn by `src/ui/icons_vec.rs`): settings and tools of Windows, kinds of files, and Bluetooth devices. No colored tiles and no pictures of Windows' own icons.
+- A badge is blue only for a device or network that is connected, and red only for `Restart` and `Shut down` while they ask for the second press.
 
 ### Typography
 - **Font Family:** `Segoe UI Variable Text` (`Segoe UI` fallback).
@@ -130,5 +136,5 @@
 Every UI milestone MUST capture cropped desktop screenshots over **white**, **dark**, and **colorful** backgrounds alongside active `nusa.exe`, verifying:
 1. Clear frosted glass with recognizable blurred silhouettes, crisp `1px` specular rims, zero gray mud, zero grain, zero AI-slop.
 2. Grounded bottom spacing (`bottom_margin_dip = 6.0` with taskbar hidden) + zero wobble on Detached Mini Control Island during dock wave hover.
-3. Modular Control Center pills, Glass Calendar, Glass Power Menu (including armed red 2-click state), Glass Display Projection (`Alt+P`), App Launcher grid/search (with unplated UWP icons), and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.
-4. `← Wi-Fi` and `← Sound` stay in the footprint of the Control Center, the OSD pill never covers an open popover while there is room above it, and the music wave stays neutral, below the icons and off the text.
+3. Modular Control Center pills, Glass Calendar, Glass Power Menu (including armed red 2-click state), Glass Display Projection (`Alt+P`), App Launcher grid/search (with unplated UWP icons, settings, files, and its own armed red row), and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.
+4. `← Wi-Fi` (also with its password row), `← Bluetooth` and `← Sound` stay in the footprint of the Control Center, the OSD pill is the only one on the screen (no dark pop-up of Windows below it) and never covers an open popover while there is room above it, and the music wave stays neutral, below the icons and off the text.

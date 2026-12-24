@@ -503,6 +503,12 @@ impl DockState {
         is_open
     }
 
+    /// Whether something can open above the dock at all: not over a game or a film, and
+    /// not while the user wants no dock.
+    pub fn can_summon(&self) -> bool {
+        !self.fullscreen && !self.user_hidden
+    }
+
     /// Whether a press on `target` closes what is open. Its own button closes it
     /// as well, but only when the click ends.
     pub fn is_dismissed_by(&self, target: Option<DockTarget>) -> bool {
@@ -1213,6 +1219,28 @@ mod tests {
         assert_eq!(state.tooltip(), None);
         state.set_environment(false, false);
         assert_eq!(state.phase(), DockPhase::Visible);
+    }
+
+    /// The Windows key would do nothing at all otherwise.
+    #[test]
+    fn it_is_known_beforehand_whether_something_can_open() {
+        for mode in [VisibilityMode::AlwaysVisible, VisibilityMode::AutoHide] {
+            for (fullscreen, overlapped, hidden) in [
+                (false, false, false),
+                (false, true, false),
+                (true, true, false),
+                (false, false, true),
+                (true, false, true),
+            ] {
+                let mut state = state(&["a"], &[], None);
+                state.set_mode(mode);
+                state.set_environment(fullscreen, overlapped);
+                state.set_user_hidden(hidden);
+                assert_eq!(state.can_summon(), !fullscreen && !hidden);
+                let can_summon = state.can_summon();
+                assert_eq!(state.summon(Popover::Launcher), can_summon);
+            }
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ const SCROLL_OMEGA: f32 = 26.0;
 const THUMB_WIDTH: f32 = 3.0;
 const THUMB_MIN: f32 = 28.0;
 /// The button at the end of a row, or below a note.
-const BUTTON: (f32, f32) = (84.0, 26.0);
+pub(super) const BUTTON: (f32, f32) = (84.0, 26.0);
 
 /// What the pointer does with a page.
 #[derive(Debug, Clone, Copy, Default)]
@@ -148,6 +148,19 @@ impl List {
 
     pub fn wheel(&mut self, notches: f32) -> bool {
         self.scroll_to(self.scroll.target() - notches * NOTCH * self.scale)
+    }
+
+    /// Scrolls until the whole row with this control can be seen.
+    pub fn reveal(&mut self, control: Control) {
+        let part = self.parts.iter().find(|(known, _)| *known == control);
+        let Some((_, area)) = part else {
+            return;
+        };
+        let holds = |row: &&RectF| row.contains(area.x + area.w / 2.0, area.y);
+        if let Some(row) = self.rows.iter().find(holds) {
+            let (furthest, least) = (row.y - self.view.y, row.bottom() - self.view.bottom());
+            self.scroll_to(self.scroll.target().max(least).min(furthest));
+        }
     }
 
     pub fn scrolled(&self) -> f32 {
@@ -455,6 +468,26 @@ pub(super) mod tests {
             assert!(!list.wheel(-3.0) && !list.pull(0.0, -30.0));
             assert_eq!((list.scrolled(), list.thumb()), (0.0, None));
         }
+    }
+
+    /// 100 of 200 DIPs can be seen, in rows of 40.
+    #[test]
+    fn a_row_is_brought_into_view_as_a_whole() {
+        let mut list = list(5);
+        for (row, scrolled) in [
+            (1, 0.0),  // it is there already
+            (2, 20.0), // up to its lower edge
+            (4, 100.0),
+            (3, 100.0),
+            (1, 40.0), // down to its upper edge
+            (0, 0.0),
+        ] {
+            list.reveal(CONTROLS[row]);
+            settle(&mut list);
+            assert!((list.scrolled() - scrolled).abs() < 0.3, "{row}");
+        }
+        list.reveal(CONTROLS[5]);
+        assert!(!list.is_moving(), "there is no such row");
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! The window of everything that opens above the dock.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::core::animation::Spring1D;
 use crate::core::events::Surface;
@@ -117,6 +119,33 @@ impl<T: Copy + PartialEq> Buttons<T> {
     }
 }
 
+/// Two clicks that are closer than this are one double click. The second one was not
+/// made because of what the first one has changed.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+
+/// Something in a list that needs two clicks, or Enter twice. This knows the first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Armed(Option<(usize, Instant)>);
+
+impl Armed {
+    /// Returns whether this is the second click, and not only a part of a double click.
+    pub fn confirm(&mut self, index: usize, now: Instant) -> bool {
+        let before = self.0.replace((index, now));
+        before.is_some_and(|(armed, since)| {
+            armed == index && now.duration_since(since) >= DOUBLE_CLICK
+        })
+    }
+
+    /// What is not chosen any more needs two clicks again.
+    pub fn keep(&mut self, chosen: Option<usize>) {
+        self.0 = self.0.filter(|(index, _)| chosen == Some(*index));
+    }
+
+    pub fn is_on(&self, index: usize) -> bool {
+        self.0.is_some_and(|(armed, _)| armed == index)
+    }
+}
+
 /// What is chosen in a list, by index. The arrow keys move what the pointer has
 /// marked, and the other way round.
 #[derive(Debug, Default)]
@@ -207,6 +236,8 @@ pub struct PopoverWindow {
     scale: f32,
     dpi_scale: f32,
     window: OverlayWindow,
+    /// The window that had the focus before this one.
+    before: HWND,
     queue: Rc<EventQueue>,
 }
 
@@ -245,6 +276,7 @@ impl PopoverWindow {
             scale: 1.0,
             dpi_scale: 1.0,
             window,
+            before: HWND::default(),
             queue,
         }
     }
@@ -334,7 +366,43 @@ impl PopoverWindow {
         }
     }
 
+    /// Whether the user types into it.
+    pub fn has_focus(&self) -> bool {
+        // SAFETY: no preconditions.
+        let foreground = unsafe { GetForegroundWindow() };
+        self.is_open() && foreground == self.hwnd()
+    }
+
+    /// Lets the user type. Windows allows it after a click or a hotkey. Returns whether
+    /// it did.
+    pub fn take_focus(&mut self) -> bool {
+        if self.has_focus() {
+            return true;
+        }
+        self.window.set_typed(true);
+        // SAFETY: plain calls with our own window.
+        let has_it = unsafe {
+            self.before = GetForegroundWindow();
+            SetForegroundWindow(self.hwnd()).as_bool()
+        };
+        if !has_it {
+            tracing::warn!("a popover does not get the focus");
+        }
+        has_it
+    }
+
+    /// The window before this one goes on, unless the user is somewhere else already.
+    pub fn give_back_focus(&mut self) {
+        let before = std::mem::take(&mut self.before);
+        if self.has_focus() {
+            // SAFETY: plain call. A window that is gone does not get the focus.
+            let _ = unsafe { SetForegroundWindow(before) };
+        }
+        self.window.set_typed(false);
+    }
+
     pub fn hide(&mut self) {
+        self.give_back_focus();
         self.window.set_visible(false);
         self.shadow = None;
         self.surface = None;

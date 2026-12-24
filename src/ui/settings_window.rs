@@ -7,8 +7,8 @@ use std::rc::Rc;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_A, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, VK_V,
+    VIRTUAL_KEY, VK_A, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::config::{format_rgb, Config, ControlPillStyle};
@@ -138,6 +138,8 @@ const INSET: f32 = 20.0;
 const PAD: f32 = 16.0;
 const ROW: f32 = 46.0;
 const ROW_WITH_NOTE: f32 = 60.0;
+/// From one line of a note to the next.
+const NOTE_LINE: f32 = 16.0;
 const CARD_GAP: f32 = 12.0;
 const CARD_RADIUS: f32 = 14.0;
 /// Below the last card.
@@ -203,7 +205,8 @@ struct Layout {
 }
 
 impl Layout {
-    fn new((width, height): (f32, f32), tab: Tab, has_note: impl Fn(Row) -> bool) -> Self {
+    /// `note_lines` tells how much is written below the title of a row.
+    fn new((width, height): (f32, f32), tab: Tab, note_lines: impl Fn(Row) -> usize) -> Self {
         let (side, side_height) = (SIDEBAR - SIDE_INSET, height - 2.0 * SIDE_INSET);
         let tabs = Tab::ALL.into_iter().enumerate().map(|(index, tab)| {
             let y = HEADER + index as f32 * (TAB_HEIGHT + TAB_GAP);
@@ -233,10 +236,10 @@ impl Layout {
         for card in tab.cards() {
             let top = y;
             for row in *card {
-                let height = match row {
-                    Row::Presets => PRESET_HEIGHT,
-                    row if has_note(*row) => ROW_WITH_NOTE,
-                    _ => ROW,
+                let height = match (row, note_lines(*row)) {
+                    (Row::Presets, _) => PRESET_HEIGHT,
+                    (_, 0) => ROW,
+                    (_, lines) => ROW_WITH_NOTE + (lines - 1) as f32 * NOTE_LINE,
                 };
                 let area = RectF::new(left, y, column, height);
                 layout.rows.push((*row, area));
@@ -416,7 +419,9 @@ impl Page {
     }
 
     fn arrange(&mut self) {
-        self.layout = Layout::new(self.size, self.tab, |row| self.note(row).is_some());
+        self.layout = Layout::new(self.size, self.tab, |row| {
+            self.note(row).map_or(0, |(text, _)| text.lines().count())
+        });
         self.scroll_to(self.scroll.target());
     }
 
@@ -483,7 +488,7 @@ impl Page {
                     Some(Problem::Taken) => return Some(("Another app has this hotkey.", true)),
                     Some(Problem::NotAHotkey) => return Some(("This is not a hotkey.", true)),
                     None => match shortcut {
-                        Shortcut::Launcher => "Finds and starts apps.",
+                        Shortcut::Launcher => "Finds apps, settings and files.",
                         Shortcut::PowerMenu => "Lock, sleep, restart and system tools.",
                         Shortcut::Project => "Chooses what a second display shows.",
                     },
@@ -1043,7 +1048,10 @@ impl Page {
                 color = ink.primary;
             }
             let (style, color) = (TextStyle::Caption, faded(color, share));
-            painter.canvas.text(note, &below, style, align, color);
+            for line in note.lines() {
+                painter.canvas.text(line, &below, style, align, color);
+                below.y += NOTE_LINE;
+            }
         }
         painter.label(title_of(row), &line, align, faded(ink.primary, share));
         let parts = self.layout.controls.iter();
@@ -1644,10 +1652,7 @@ impl SettingsWindow {
     }
 
     pub fn key(&mut self, press: KeyPress) -> Reaction {
-        let code = VIRTUAL_KEY(press.code);
-        let is_paste = (code == VK_V && press.ctrl && !press.alt && !press.shift)
-            || (code == VK_INSERT && press.shift);
-        let reaction = if is_paste && !self.is_recording() {
+        let reaction = if clipboard::is_paste(press) && !self.is_recording() {
             let text = clipboard::text(self.window.hwnd()).unwrap_or_default();
             self.page.paste(&text)
         } else {
@@ -2356,8 +2361,12 @@ mod tests {
                 }
                 for (text, is_warning) in notes.into_iter().flatten() {
                     let mark = if is_warning { 12.0 } else { 0.0 };
-                    check(text, TextStyle::Caption, note.w - mark);
-                    assert!(text.ends_with('.'), "{text}");
+                    for (index, line) in text.lines().enumerate() {
+                        check(line, TextStyle::Caption, note.w - mark);
+                        assert!(line.ends_with('.'), "{line}");
+                        let bottom = note.bottom() + index as f32 * NOTE_LINE;
+                        assert!(bottom + 10.0 <= area.bottom() || is_warning, "{line}");
+                    }
                 }
             }
         }

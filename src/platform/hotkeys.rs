@@ -338,6 +338,7 @@ mod tests {
             shift,
             alt,
             win,
+            is_repeated: false,
         };
         let text = |press| Hotkey::of(press).map(|hotkey| hotkey.to_string());
         for (press, expected) in [

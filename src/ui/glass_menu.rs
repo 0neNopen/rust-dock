@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::core::Result;
 
@@ -12,7 +12,7 @@ use crate::platform::window::{cursor_position, EventQueue};
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign};
 use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::Painter;
-use crate::ui::popover::{Placement, PopoverWindow, Selection};
+use crate::ui::popover::{Armed, Placement, PopoverWindow, Selection};
 use crate::ui::theme;
 
 /// What a choice does.
@@ -43,10 +43,6 @@ impl Command {
         matches!(self, Self::Restart | Self::ShutDown)
     }
 }
-
-/// Two clicks that are closer than this are one double click. The second one was not
-/// made because of what the menu says after the first.
-const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
 /// One line of a menu, or the buttons that stand side by side in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,8 +236,8 @@ struct Page {
     entries: Vec<Entry>,
     layout: Layout,
     selection: Selection,
-    /// The button that is waiting for its second click, and since when.
-    armed: Option<(usize, Instant)>,
+    /// The button that is waiting for its second click.
+    armed: Armed,
 }
 
 impl Page {
@@ -250,7 +246,7 @@ impl Page {
             entries,
             layout,
             selection: Selection::default(),
-            armed: None,
+            armed: Armed::default(),
         }
     }
 
@@ -262,8 +258,7 @@ impl Page {
     /// again.
     fn select<T>(&mut self, change: impl FnOnce(&mut Selection) -> T) -> T {
         let result = change(&mut self.selection);
-        let chosen = self.selection.chosen();
-        self.armed = self.armed.filter(|(index, _)| chosen == Some(*index));
+        self.armed.keep(self.selection.chosen());
         result
     }
 
@@ -271,14 +266,8 @@ impl Page {
     /// of them only arms it.
     fn confirm(&mut self, index: usize, now: Instant) -> Option<Command> {
         let command = self.command(index);
-        if command.needs_confirmation() {
-            let armed = self.armed.replace((index, now));
-            let (_, since) = armed.filter(|(armed, _)| *armed == index)?;
-            if now.duration_since(since) < DOUBLE_CLICK {
-                return None;
-            }
-        }
-        Some(command)
+        let is_confirmed = !command.needs_confirmation() || self.armed.confirm(index, now);
+        is_confirmed.then_some(command)
     }
 
     /// Returns what Enter has confirmed.
@@ -296,7 +285,7 @@ impl Page {
     }
 
     fn is_armed(&self, index: usize) -> bool {
-        self.armed.is_some_and(|(armed, _)| armed == index)
+        self.armed.is_on(index)
     }
 
     /// What the line below the buttons says about the chosen one.
@@ -487,6 +476,8 @@ mod tests {
     use super::*;
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::popover::tests::place;
+    use crate::ui::popover::DOUBLE_CLICK;
+    use std::time::Duration;
 
     fn labels(entries: &[Entry]) -> Vec<String> {
         let label = |entry: &Entry| match entry {
@@ -832,7 +823,7 @@ mod tests {
             assert!(!menu.window().is_open() && !menu.window().has_gpu_resources());
             menu.show(&renderer, &place, power_menu()).unwrap();
             let armed = menu.page.as_ref().unwrap().armed;
-            assert_eq!(armed, None, "closing forgets the first click");
+            assert_eq!(armed, Armed::default(), "closing forgets the first click");
             menu.hide();
             assert!(!menu.moved(x, y + 1));
             assert_eq!(menu.key(Key::Down), None);

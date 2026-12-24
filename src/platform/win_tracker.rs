@@ -425,7 +425,9 @@ unsafe extern "system" fn on_win_event(
                 }
             } else if event == EVENT_OBJECT_SHOW && window_class(window) == "Shell_TrayWnd" {
                 WIN_EVENT_TASKBAR
-            } else if event == EVENT_OBJECT_SHOW && flyout::recognize(window) {
+            } else if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED)
+                && flyout::recognize(window)
+            {
                 WIN_EVENT_FLYOUT
             } else if ex_style & WS_EX_TOOLWINDOW.0 != 0 && ex_style & WS_EX_APPWINDOW.0 == 0 {
                 0

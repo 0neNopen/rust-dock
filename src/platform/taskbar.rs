@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
 };
 
-use super::{trim_working_set, OwnedHandle};
+use super::{flyout, trim_working_set, OwnedHandle};
 use crate::config;
 
 const WATCH_FLAG: &str = "--taskbar-watchdog";
@@ -69,6 +69,7 @@ pub fn run_watchdog(command: WatchdogCommand) -> i32 {
         WatchdogCommand::Watch(dock) => {
             if watch(dock) {
                 show_taskbar();
+                flyout::repair();
             }
             0
         }

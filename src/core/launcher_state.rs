@@ -1,10 +1,13 @@
 //! What the launcher shows: a grid of apps, or what fits the typed text.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::core::events::Key;
+use crate::core::symbol::Symbol;
+use crate::core::system_catalog::{SystemEntry, CATALOG};
 use crate::dock_store::PinnedApp;
 
 /// Apps beside each other in the grid.
@@ -13,6 +16,11 @@ pub const COLUMNS: usize = 6;
 const MAX_QUERY: usize = 128;
 /// Nobody scrolls further than this. They type another letter.
 const MAX_RESULTS: usize = 40;
+const MAX_FILES: usize = 12;
+/// With fewer letters, other words and package names would fit by accident.
+const MIN_WORD: usize = 3;
+/// Every folder has files that start with some letter.
+const MIN_FILE: usize = 2;
 
 /// How a name fits what was typed, from the weakest to the strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -96,48 +104,254 @@ fn spread(typed: &[char], name: &[char], starts: &[usize]) -> Option<usize> {
     begins.filter_map(|start| from(*start)).min()
 }
 
-/// How well the name of an app, or that of its program, fits. The second value
-/// tells apart names that fit alike: smaller is better.
-fn fit(query: &str, name: &str, program: &str) -> Option<(Fit, usize)> {
-    let typed = lowercase(query.trim());
-    if typed.is_empty() {
-        return None;
+/// Whether a word of this text starts like that. Both are in lowercase.
+fn has_word(text: &str, start: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(start))
+}
+
+/// The same for a compound such as `AcerCareCenter`, where a word may also go on in the
+/// next one: `care`, and `acercare`.
+fn has_part(compound: &str, start: &[char]) -> bool {
+    let lower = lowercase(compound);
+    let mut starts = word_starts(compound).into_iter();
+    starts.any(|index| lower[index..].starts_with(start))
+}
+
+/// How well something fits. The second value tells apart what fits alike: smaller is
+/// better.
+type Score = (Fit, usize);
+
+/// The typed text, ready to be compared with many names.
+struct Query {
+    /// All of it in lowercase, and its words.
+    typed: Vec<char>,
+    parts: Vec<Vec<char>>,
+    letters: Vec<char>,
+    /// The same as strings.
+    text: String,
+    words: Vec<String>,
+}
+
+impl Query {
+    /// `None` if nothing is typed.
+    fn new(text: &str) -> Option<Self> {
+        let typed = lowercase(text.trim());
+        let parts = typed.split(|c| c.is_whitespace());
+        let parts: Vec<Vec<char>> = parts
+            .filter(|part| !part.is_empty())
+            .map(<[char]>::to_vec)
+            .collect();
+        (!parts.is_empty()).then(|| Self {
+            letters: parts.concat(),
+            text: typed.iter().collect(),
+            words: parts.iter().map(|part| part.iter().collect()).collect(),
+            typed,
+            parts,
+        })
     }
-    let (lower, program) = (lowercase(name), lowercase(program));
-    let starts = word_starts(name);
-    let parts: Vec<&[char]> = typed
-        .split(|c| c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .collect();
-    let letters = parts.concat();
-    let every = |fits: &dyn Fn(&[char]) -> bool| parts.iter().all(|part| fits(part));
-    let length = lower.len();
-    if lower == typed {
-        Some((Fit::Exact, length))
-    } else if lower.starts_with(&typed) {
-        Some((Fit::Prefix, length))
-    } else if program == typed {
-        Some((Fit::Program, length))
-    } else if every(&|part| spells_words(part, &lower, &starts)) {
-        Some((Fit::Words, length))
-    } else if program.starts_with(&typed) {
-        Some((Fit::ProgramPrefix, length))
-    } else if every(&|part| contains(&lower, part)) {
-        Some((Fit::Inside, length))
-    } else {
-        spread(&letters, &lower, &starts).map(|spread| (Fit::Scattered, spread))
+
+    /// Compares it with a name, and with the name of a program.
+    fn fit(&self, name: &str, program: &str) -> Option<Score> {
+        let (lower, program) = (lowercase(name), lowercase(program));
+        let every = |fits: &dyn Fn(&[char]) -> bool| self.parts.iter().all(|part| fits(part));
+        let fit = if lower == self.typed {
+            Fit::Exact
+        } else if lower.starts_with(&self.typed) {
+            Fit::Prefix
+        } else if program == self.typed {
+            Fit::Program
+        } else {
+            let starts = word_starts(name);
+            if every(&|part| spells_words(part, &lower, &starts)) {
+                Fit::Words
+            } else if program.starts_with(&self.typed) {
+                Fit::ProgramPrefix
+            } else if every(&|part| contains(&lower, part)) {
+                Fit::Inside
+            } else {
+                let spread = spread(&self.letters, &lower, &starts)?;
+                return Some((Fit::Scattered, spread));
+            }
+        };
+        Some((fit, lower.len()))
     }
+
+    /// Compares it with the other words for something. They count as much as the name of
+    /// a program.
+    fn fit_words(&self, entry: &SystemEntry) -> Option<Score> {
+        let is_found = |word: &String| {
+            let mut words = entry.words();
+            has_word(&entry.name.to_lowercase(), word) || words.any(|text| has_word(text, word))
+        };
+        let fit = if entry.words().any(|word| word == self.text) {
+            Fit::Program
+        } else if self.letters.len() >= MIN_WORD && self.words.iter().all(is_found) {
+            Fit::ProgramPrefix
+        } else {
+            return None;
+        };
+        Some((fit, entry.name.chars().count()))
+    }
+
+    fn fit_entry(&self, entry: &SystemEntry) -> Option<Score> {
+        let own = self.fit(entry.name, entry.action.program());
+        // A few letters are somewhere in most of these names.
+        let weakest = match self.letters.len() {
+            0..=2 => Fit::ProgramPrefix,
+            3 => Fit::Inside,
+            _ => Fit::Scattered,
+        };
+        let own = own.filter(|(fit, _)| *fit >= weakest);
+        better(own, self.fit_words(entry))
+    }
+
+    /// Compares it with what its maker calls a packaged app: `AcerCareCenterS` for Care
+    /// Center. The maker alone is not enough.
+    fn fit_package(&self, app: &PinnedApp) -> Option<Score> {
+        let (maker, package) = package_of(app)?;
+        if self.letters.len() < MIN_WORD {
+            return None;
+        }
+        let is_own = |part: &Vec<char>| has_part(package, part);
+        let is_known = |part: &Vec<char>| {
+            is_own(part) || has_part(&app.display_name, part) || has_part(maker, part)
+        };
+        let is_fit = self.parts.iter().any(is_own) && self.parts.iter().all(is_known);
+        is_fit.then(|| (Fit::ProgramPrefix, app.display_name.chars().count()))
+    }
+
+    /// Compares it with a file, whose name can have many words. So every part of it has
+    /// to be there as it is.
+    fn fit_file(&self, file: &LocalFile) -> Option<Fit> {
+        let name = lowercase(file.name());
+        if name[..file.stem().chars().count()] == self.typed {
+            return Some(Fit::Exact);
+        }
+        if name.starts_with(&self.typed) {
+            return Some(Fit::Prefix);
+        }
+        let starts = word_starts(file.name());
+        let is_word =
+            |part: &Vec<char>| starts.iter().any(|start| name[*start..].starts_with(part));
+        if self.parts.iter().all(is_word) {
+            return Some(Fit::Words);
+        }
+        let mut parts = self.parts.iter();
+        parts
+            .all(|part| contains(&name, part))
+            .then_some(Fit::Inside)
+    }
+
+    fn fit_app(&self, app: &PinnedApp) -> Option<Score> {
+        let own = self.fit(&app.display_name, program_of(app));
+        better(own, self.fit_package(app))
+    }
+}
+
+/// The one that fits better, and of two alike the shorter one.
+fn better(a: Option<Score>, b: Option<Score>) -> Option<Score> {
+    let scores = a.into_iter().chain(b);
+    scores.max_by_key(|(fit, rest)| (*fit, Reverse(*rest)))
 }
 
 /// The program of an app without its folder and extension. Packaged apps are not
 /// started by a program.
 fn program_of(app: &PinnedApp) -> &str {
-    if app.aumid.is_some() {
+    if is_packaged(app) {
         return "";
     }
     let stem = Path::new(&app.exe_path).file_stem();
     stem.and_then(|stem| stem.to_str()).unwrap_or_default()
 }
+
+/// Only the ID of a packaged app has the form `family!app`.
+fn is_packaged(app: &PinnedApp) -> bool {
+    app.aumid.as_deref().is_some_and(|id| id.contains('!'))
+}
+
+/// The maker and the name of a package: `AcerIncorporated.AcerCareCenterS_48frkmn4z8aw4`.
+fn package_of(app: &PinnedApp) -> Option<(&str, &str)> {
+    let (family, _) = app.aumid.as_deref()?.split_once('!')?;
+    let (name, _hash) = family.split_once('_')?;
+    name.split_once('.')
+}
+
+// ----- files --------------------------------------------------------------
+
+/// A folder that the launcher looks into.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub path: PathBuf,
+    /// As the user knows it, such as `Documents › Thesis`.
+    pub name: String,
+}
+
+/// A file or a folder of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFile {
+    pub folder: Arc<Folder>,
+    file_name: String,
+    is_folder: bool,
+}
+
+impl LocalFile {
+    pub fn new(folder: Arc<Folder>, file_name: String, is_folder: bool) -> Self {
+        Self {
+            folder,
+            file_name,
+            is_folder,
+        }
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.folder.path.join(&self.file_name)
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.is_folder
+    }
+
+    /// In lowercase, and empty for a folder.
+    fn extension(&self) -> String {
+        let extension = Path::new(&self.file_name).extension();
+        let extension = extension.filter(|_| !self.is_folder);
+        extension.map_or(String::new(), |e| e.to_string_lossy().to_lowercase())
+    }
+
+    /// Explorer never shows the extension of these.
+    fn is_shortcut(&self) -> bool {
+        matches!(&*self.extension(), "lnk" | "url")
+    }
+
+    /// As Explorer shows it, but always with the extension of a real file.
+    pub fn name(&self) -> &str {
+        let hidden = if self.is_shortcut() { 4 } else { 0 };
+        &self.file_name[..self.file_name.len() - hidden]
+    }
+
+    /// The name without the extension, which hardly anyone types.
+    fn stem(&self) -> &str {
+        let stem = Path::new(&self.file_name).file_stem();
+        let stem = stem.filter(|_| !self.is_folder);
+        stem.and_then(|stem| stem.to_str())
+            .unwrap_or(&self.file_name)
+    }
+
+    pub fn symbol(&self) -> Symbol {
+        match &*self.extension() {
+            _ if self.is_folder => Symbol::Folder,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "avif" | "tif"
+            | "tiff" | "ico" => Symbol::Picture,
+            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "opus" | "aac" | "wma" => Symbol::Music,
+            "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" => Symbol::Play,
+            "url" => Symbol::Globe,
+            _ => Symbol::File,
+        }
+    }
+}
+
+// ----- sums ---------------------------------------------------------------
 
 /// The result of a sum such as `18406 * 15`, as it is shown and copied. `None`
 /// for any other text, and for a sum without a finite result.
@@ -265,10 +479,25 @@ fn written(value: f64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Item<'a> {
     App(&'a PinnedApp),
+    /// A page of the Windows settings, a tool, or a way to end the session.
+    System(&'static SystemEntry),
+    File(&'a LocalFile),
     /// Copies the result of a sum.
     Sum(&'a str),
     /// Searches the web for the typed text.
     Web(&'a str),
+}
+
+impl Item<'_> {
+    /// By which it is found again in another list.
+    fn id(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::App(app) => Some(Cow::Borrowed(&app.id)),
+            Self::System(entry) => Some(Cow::Borrowed(entry.name)),
+            Self::File(file) => Some(file.path().to_string_lossy().into_owned().into()),
+            Self::Sum(_) | Self::Web(_) => None,
+        }
+    }
 }
 
 /// Like `Item`, but independent of the lists.
@@ -276,11 +505,14 @@ pub enum Item<'a> {
 enum Entry {
     Pinned(usize),
     Installed(usize),
+    /// Its place in the catalog.
+    System(usize),
+    File(usize),
     Sum(String),
     Web,
 }
 
-/// Apps below one title in the grid.
+/// What is below one title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Section {
     pub title: &'static str,
@@ -304,6 +536,8 @@ pub struct LauncherState {
     query: String,
     pinned: Vec<PinnedApp>,
     installed: Arc<Vec<PinnedApp>>,
+    /// The newest first.
+    files: Arc<Vec<LocalFile>>,
     entries: Vec<Entry>,
     selected: Option<usize>,
     offers_web: bool,
@@ -336,6 +570,8 @@ impl LauncherState {
         Some(match self.entries.get(index)? {
             Entry::Pinned(index) => Item::App(self.pinned.get(*index)?),
             Entry::Installed(index) => Item::App(self.installed.get(*index)?),
+            Entry::System(index) => Item::System(CATALOG.get(*index)?),
+            Entry::File(index) => Item::File(self.files.get(*index)?),
             Entry::Sum(result) => Item::Sum(result),
             Entry::Web => Item::Web(self.query.trim()),
         })
@@ -351,24 +587,26 @@ impl LauncherState {
         std::mem::replace(&mut self.selected, index) != index
     }
 
-    /// The parts of the grid that have apps. There are none while searching.
+    /// The parts with a title. Among the results, only files have one, and what follows
+    /// them.
     pub fn sections(&self) -> Vec<Section> {
-        if !self.is_grid() {
-            return Vec::new();
-        }
-        let pinned = Section {
-            title: "Pinned",
-            start: 0,
-            len: self.pinned.len(),
+        let section = |title, is_part: fn(&Entry) -> bool| {
+            let start = self.entries.iter().position(is_part)?;
+            let entries = self.entries[start..].iter();
+            let len = entries.take_while(|entry| is_part(entry)).count();
+            Some(Section { title, start, len })
         };
-        let all = Section {
-            title: "All Apps",
-            start: pinned.len,
-            len: self.installed.len(),
+        let sections = if self.is_grid() {
+            [
+                section("Pinned", |entry| matches!(entry, Entry::Pinned(_))),
+                section("All Apps", |entry| matches!(entry, Entry::Installed(_))),
+            ]
+        } else {
+            let files = section("Files & Folders", |entry| matches!(entry, Entry::File(_)));
+            let web = section("Web", |entry| matches!(entry, Entry::Web));
+            [files, files.and(web)]
         };
-        let mut sections = vec![pinned, all];
-        sections.retain(|section| section.len > 0);
-        sections
+        sections.into_iter().flatten().collect()
     }
 
     /// Starts over with nothing typed.
@@ -379,18 +617,29 @@ impl LauncherState {
         self.refresh();
     }
 
-    /// Takes over the current apps. The same one stays selected.
+    /// Takes over the current apps. The same item stays selected.
     pub fn set_apps(&mut self, pinned: &[PinnedApp], installed: Arc<Vec<PinnedApp>>) {
-        let selected = self.selected.and_then(|index| match self.item(index)? {
-            Item::App(app) => Some((app.id.clone(), index)),
-            Item::Sum(_) | Item::Web(_) => None,
+        self.replace(|state| {
+            state.pinned = pinned.to_vec();
+            state.installed = installed;
         });
-        self.pinned = pinned.to_vec();
-        self.installed = installed;
+    }
+
+    /// Takes over the current files, the newest first. The same item stays selected.
+    pub fn set_files(&mut self, files: Arc<Vec<LocalFile>>) {
+        self.replace(|state| state.files = files);
+    }
+
+    fn id_of(&self, index: usize) -> Option<String> {
+        Some(self.item(index)?.id()?.into_owned())
+    }
+
+    fn replace(&mut self, change: impl FnOnce(&mut Self)) {
+        let selected = self.selected.map(|index| (index, self.id_of(index)));
+        change(self);
         self.refresh();
-        if let Some((id, index)) = selected {
-            let is_same =
-                |index: &usize| matches!(self.item(*index), Some(Item::App(app)) if app.id == id);
+        if let Some((index, id @ Some(_))) = selected {
+            let is_same = |index: &usize| self.id_of(*index) == id;
             // Apps that are pinned appear twice in the grid.
             let near = Some(index).filter(is_same);
             let same = near.or_else(|| (0..self.entries.len()).find(is_same));
@@ -406,45 +655,88 @@ impl LauncherState {
             self.selected = None;
             return;
         }
-        let query = self.query.trim();
-        let sum = calculate(query).map(Entry::Sum);
+        let sum = calculate(self.query.trim()).map(Entry::Sum);
+        let (mut found, mut files) = (Vec::new(), Vec::new());
+        if let Some(query) = Query::new(&self.query) {
+            found = self.search(&query);
+            files = self.search_files(&query);
+        }
+        if !files.is_empty() {
+            // Letters that are there by accident must not come before a file that fits.
+            found.retain(|(fit, _)| *fit > Fit::Scattered);
+        }
+        let found = found.into_iter().map(|(_, entry)| entry);
         let web = self.offers_web.then_some(Entry::Web);
-        self.entries = sum
-            .into_iter()
-            .chain(self.search(query))
-            .chain(web)
-            .collect();
+        let entries = sum.into_iter().chain(found).chain(files).chain(web);
+        self.entries = entries.collect();
         // Enter opens the best result without a further key.
         self.selected = (!self.entries.is_empty()).then_some(0);
     }
 
-    fn search(&self, query: &str) -> Vec<Entry> {
+    /// The apps, each one once, and where they are.
+    fn apps(&self) -> impl Iterator<Item = (Entry, &PinnedApp)> {
         let is_pinned = |app: &PinnedApp| self.pinned.iter().any(|pin| pin.id == app.id);
         let pinned = self.pinned.iter().enumerate();
         let installed = self.installed.iter().enumerate();
-        let apps = pinned
+        let installed = installed.filter(move |(_, app)| !is_pinned(app));
+        pinned
             .map(|(index, app)| (Entry::Pinned(index), app))
-            .chain(
-                installed
-                    .filter(|(_, app)| !is_pinned(app))
-                    .map(|(index, app)| (Entry::Installed(index), app)),
-            );
-        let mut found: Vec<_> = apps
-            .filter_map(|(entry, app)| {
-                let (fit, rest) = fit(query, &app.display_name, program_of(app))?;
-                let is_pinned = matches!(entry, Entry::Pinned(_));
-                let order = (
-                    Reverse(fit),
-                    !is_pinned,
-                    rest,
-                    app.display_name.to_lowercase(),
-                );
-                Some((order, entry))
+            .chain(installed.map(|(index, app)| (Entry::Installed(index), app)))
+    }
+
+    /// The apps, settings and tools that fit, from the best one on.
+    fn search(&self, query: &Query) -> Vec<(Fit, Entry)> {
+        let is_named = |app: &PinnedApp, name: &str| app.display_name.eq_ignore_ascii_case(name);
+        let is_app = |entry: &SystemEntry| self.apps().any(|(_, app)| is_named(app, entry.name));
+        let apps = self.apps().filter_map(|(place, app)| {
+            let entry = CATALOG.iter().find(|entry| is_named(app, entry.name));
+            let words = entry.and_then(|entry| query.fit_entry(entry));
+            let score = better(query.fit_app(app), words)?;
+            let is_pinned = matches!(place, Entry::Pinned(_));
+            Some((score, (false, !is_pinned), &*app.display_name, place))
+        });
+        let system = CATALOG.iter().enumerate().filter_map(|(index, entry)| {
+            let score = query.fit_entry(entry)?;
+            // Nobody wants to be sent to sleep by the first letters of another name.
+            let is_last = entry.action.ends_session() && score.0 < Fit::Exact;
+            let place = Entry::System(index);
+            (!is_app(entry)).then_some((score, (is_last, true), entry.name, place))
+        });
+        let mut found: Vec<_> = apps.chain(system).collect();
+        found.sort_by_cached_key(|((fit, rest), group, name, place)| {
+            let is_system = matches!(place, Entry::System(_));
+            (Reverse(*fit), *group, *rest, is_system, name.to_lowercase())
+        });
+        found.truncate(MAX_RESULTS);
+        let found = found.into_iter();
+        found.map(|((fit, _), .., place)| (fit, place)).collect()
+    }
+
+    /// The files that fit, from the best one on. Of those that fit equally well, the
+    /// newest comes first.
+    fn search_files(&self, query: &Query) -> Vec<Entry> {
+        if query.letters.len() < MIN_FILE {
+            return Vec::new();
+        }
+        // An app has no need of its shortcut on the desktop.
+        let is_app = |file: &LocalFile| {
+            let name = file.name().to_lowercase();
+            file.is_shortcut()
+                && self
+                    .apps()
+                    .any(|(_, app)| app.display_name.to_lowercase() == name)
+        };
+        let files = self.files.iter().enumerate();
+        let mut found: Vec<_> = files
+            .filter_map(|(index, file)| {
+                let fit = query.fit_file(file)?;
+                (!is_app(file)).then_some((Reverse(fit), index))
             })
             .collect();
-        found.sort_by(|(a, _), (b, _)| a.cmp(b));
-        found.truncate(MAX_RESULTS);
-        found.into_iter().map(|(_, entry)| entry).collect()
+        found.sort_unstable();
+        found.truncate(MAX_FILES);
+        let found = found.into_iter();
+        found.map(|(_, index)| Entry::File(index)).collect()
     }
 
     /// Adds typed or pasted text. Returns whether anything has changed.
@@ -559,6 +851,8 @@ mod tests {
         (0..state.len())
             .map(|index| match state.item(index).unwrap() {
                 Item::App(app) => app.display_name.clone(),
+                Item::System(entry) => format!("[{}]", entry.name),
+                Item::File(file) => format!("{}/{}", file.folder.name, file.name()),
                 Item::Sum(result) => format!("= {result}"),
                 Item::Web(query) => format!("web {query}"),
             })
@@ -569,6 +863,37 @@ mod tests {
         state.reset(false);
         state.insert(query);
         names(state)
+    }
+
+    /// Only the apps, for tests that are not about anything else.
+    fn found_apps(state: &mut LauncherState, query: &str) -> Vec<String> {
+        let mut names = found(state, query);
+        names.retain(|name| !name.starts_with('['));
+        names
+    }
+
+    /// Files in Documents, and with a `/` in a folder there. Folders end with one.
+    fn files(names: &[&str]) -> Arc<Vec<LocalFile>> {
+        let folder = |name: &str| {
+            let path = Path::new("C:\\Me").join(name);
+            Arc::new(Folder {
+                path,
+                name: name.to_owned(),
+            })
+        };
+        let file = |name: &&str| {
+            let (name, is_folder) = match name.strip_suffix('/') {
+                Some(name) => (name, true),
+                None => (*name, false),
+            };
+            let (place, name) = name.rsplit_once('/').unwrap_or(("Documents", name));
+            LocalFile::new(folder(place), name.to_owned(), is_folder)
+        };
+        Arc::new(names.iter().map(file).collect())
+    }
+
+    fn fit(query: &str, name: &str, program: &str) -> Option<Score> {
+        Query::new(query)?.fit(name, program)
     }
 
     fn how(query: &str, name: &str) -> Option<Fit> {
@@ -626,7 +951,7 @@ mod tests {
         state.set_apps(&[], Arc::new(programs.to_vec()));
         assert_eq!(found(&mut state, "regedit"), ["Registry Editor"]);
         assert_eq!(found(&mut state, "regedi"), ["Registry Editor"]);
-        assert_eq!(found(&mut state, "cmd"), ["Command Prompt", "Git CMD"]);
+        assert_eq!(found_apps(&mut state, "cmd"), ["Command Prompt", "Git CMD"]);
         // The path of a package says nothing.
         let packaged = PinnedApp {
             aumid: Some("Some.App_1!App".into()),
@@ -663,12 +988,12 @@ mod tests {
             "Local Calls",
         ];
         let mut state = state(&["Camera"], &installed);
-        let ca = found(&mut state, "ca");
+        let ca = found_apps(&mut state, "ca");
         assert_eq!(ca[0], "Camera", "pinned");
         assert_eq!(ca[1..4], ["Calendar", "Calculator", "Local Calls"]);
         assert_eq!(ca.iter().filter(|name| *name == "Camera").count(), 1);
         assert_eq!(found(&mut state, "calc"), ["Calculator"]);
-        assert_eq!(found(&mut state, "p")[0], "Paint");
+        assert_eq!(found_apps(&mut state, "p")[0], "Paint");
         assert!(found(&mut state, "qqq").is_empty());
         let many: Vec<String> = (0..200).map(|i| format!("App {i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -676,6 +1001,297 @@ mod tests {
             found(&mut self::state(&[], &many), "app").len(),
             MAX_RESULTS
         );
+    }
+
+    #[test]
+    fn settings_and_tools_are_found_by_name_and_by_other_words() {
+        let mut state = state(&[], &["Notepad", "Paint"]);
+        for (query, name) in [
+            ("mobile hotspot", "Mobile hotspot"),
+            ("hotspot", "Mobile hotspot"),
+            ("tethering", "Mobile hotspot"),
+            ("wifi sharing", "Mobile hotspot"),
+            ("cast", "Cast"),
+            ("miracast", "Cast"),
+            ("Wireless Display", "Cast"),
+            ("wifi", "Wi-Fi"),
+            ("wi-fi", "Wi-Fi"),
+            ("bluetooth", "Bluetooth"),
+            ("display", "Display"),
+            ("resolution", "Display"),
+            ("dark mode", "Colors"),
+            ("wallpaper", "Background"),
+            ("change wallpaper", "Background"),
+            ("uninstall", "Installed apps"),
+            ("autostart", "Startup apps"),
+            ("env", "Environment Variables"),
+            ("path variable", "Environment Variables"),
+            ("regedit", "Registry Editor"),
+            ("devmgmt", "Device Manager"),
+            ("drivers", "Device Manager"),
+            ("taskmgr", "Task Manager"),
+            ("diskmgmt", "Disk Management"),
+            ("eventvwr", "Event Viewer"),
+            ("screenshot", "Snipping Tool"),
+            ("gps", "Location"),
+            ("bt", "Bluetooth"),
+            ("lock", "Lock"),
+            ("reboot", "Restart"),
+            ("power off", "Shut down"),
+            ("log off", "Sign out"),
+        ] {
+            let found = found(&mut state, query);
+            let first = found.first().map(String::as_str);
+            assert_eq!(first, Some(&*format!("[{name}]")), "{query}: {found:?}");
+        }
+        // The other words are not for guesses.
+        let is_found = |state: &mut LauncherState, query: &str, name: &str| {
+            found(state, query).contains(&format!("[{name}]"))
+        };
+        assert!(!is_found(&mut state, "ethering", "Mobile hotspot"));
+        assert!(!is_found(&mut state, "te", "Mobile hotspot"));
+        assert!(is_found(&mut state, "tet", "Mobile hotspot"));
+    }
+
+    #[test]
+    fn an_app_takes_over_the_words_of_its_entry() {
+        let packaged = PinnedApp {
+            aumid: Some("Microsoft.ScreenSketch_8wek!App".into()),
+            ..app("Snipping Tool", "")
+        };
+        let mut state = LauncherState::default();
+        let editor = app("registry editor", "C:\\Windows\\regedit.exe");
+        state.set_apps(&[packaged], Arc::new(vec![editor, app("Paint", "")]));
+        assert_eq!(found(&mut state, "screenshot"), ["Snipping Tool"]);
+        assert_eq!(found(&mut state, "registry"), ["registry editor"]);
+        // An app that fits in both ways is listed once.
+        assert_eq!(found(&mut state, "regedit"), ["registry editor"]);
+        assert_eq!(found(&mut state, "snipping tool"), ["Snipping Tool"]);
+        state.set_apps(&[], Arc::default());
+        assert_eq!(found(&mut state, "screenshot"), ["[Snipping Tool]"]);
+    }
+
+    /// Makers give their apps short names, and people look for the whole ones.
+    #[test]
+    fn packaged_apps_are_found_by_the_name_of_their_package() {
+        let packaged = |name: &str, aumid: &str| PinnedApp {
+            aumid: Some(aumid.to_owned()),
+            ..app(name, "")
+        };
+        let installed = vec![
+            packaged(
+                "Care Center",
+                "AcerInc.AcerCareCenterS_48fr!AcerCare.LightMode",
+            ),
+            packaged("Quick Access", "AcerInc.QuickAccess_48fr!QuickAccessApp"),
+            packaged(
+                "Media Player",
+                "Microsoft.ZuneMusic_8wek!Microsoft.ZuneMusic",
+            ),
+            app("Acer Jumpstart", "C:\\Acer\\wall.exe"),
+        ];
+        let mut state = LauncherState::default();
+        state.set_apps(&[], Arc::new(installed));
+        for query in [
+            "care center",
+            "care",
+            "acer care",
+            "acercare",
+            "Acer Care Center",
+        ] {
+            assert_eq!(found(&mut state, query)[0], "Care Center", "{query}");
+        }
+        assert_eq!(found(&mut state, "zune"), ["Media Player"]);
+        assert_eq!(found(&mut state, "acer quick"), ["Quick Access"]);
+        let acer = found_apps(&mut state, "acer");
+        assert_eq!(acer, ["Acer Jumpstart", "Care Center"], "names come first");
+        // The maker alone would list half of the PC.
+        assert!(found(&mut state, "microsoft")
+            .iter()
+            .all(|name| name != "Media Player"));
+        assert!(!found_apps(&mut state, "lightmode").contains(&"Care Center".into()));
+    }
+
+    #[test]
+    fn a_shortcut_with_an_id_is_still_known_by_its_program() {
+        let shortcut = PinnedApp {
+            aumid: Some("Hermes.Client.Jumpstart".into()),
+            ..app("Acer Jumpstart", "C:\\Acer\\wall.exe")
+        };
+        assert_eq!(program_of(&shortcut), "wall");
+    }
+
+    #[test]
+    fn the_shortest_name_wins_and_nobody_is_sent_to_sleep_by_accident() {
+        let mut state = state(&[], &["Slack", "Sleep Tracker", "Windows Fax"]);
+        assert_eq!(
+            found(&mut state, "wi")[0],
+            "[Wi-Fi]",
+            "closer than Windows Fax"
+        );
+        let sl = found(&mut state, "sl");
+        let sl: Vec<_> = sl.iter().map(String::as_str).collect();
+        assert_eq!(sl[..3], ["Slack", "Sleep Tracker", "[Sleep]"]);
+        assert_eq!(
+            found(&mut state, "sleep")[0],
+            "[Sleep]",
+            "that is no accident"
+        );
+        let re = found(&mut state, "re");
+        let place = |name: &str| re.iter().position(|found| found == name).unwrap();
+        assert!(place("[Restart]") > place("[Registry Editor]"));
+        assert!(place("[Restart]") > place("[Resource Monitor]"));
+    }
+
+    #[test]
+    fn files_have_a_section_of_their_own_below_the_apps() {
+        let mut state = state(&[], &["Notepad", "The Sims"]);
+        state.set_files(files(&[
+            "Thesis/",
+            "Thesis/Notes for thesis.docx",
+            "notes.txt",
+            "Old thesis.pdf",
+            "Photo of Theo Simson.png",
+        ]));
+        assert_eq!(names(&state).len(), 2, "not in the grid");
+        state.reset(true);
+        state.insert("thesis");
+        assert_eq!(
+            names(&state),
+            [
+                "Documents/Thesis",
+                "Thesis/Notes for thesis.docx",
+                "Documents/Old thesis.pdf",
+                "web thesis",
+            ],
+            "without The Sims, which has these letters by accident"
+        );
+        let titles = |state: &LauncherState| -> Vec<_> {
+            let sections = state.sections();
+            sections
+                .iter()
+                .map(|section| (section.title, section.start, section.len))
+                .collect()
+        };
+        assert_eq!(titles(&state), [("Files & Folders", 0, 3), ("Web", 3, 1)]);
+        assert_eq!(state.selected(), Some(0));
+        state.reset(true);
+        state.insert("no");
+        let no = names(&state);
+        assert_eq!(no[0], "Notepad");
+        let newest = "Thesis/Notes for thesis.docx";
+        let first = no.iter().position(|name| name == newest);
+        assert_eq!(titles(&state)[0].1, first.unwrap());
+        assert_eq!(no.last().unwrap(), "web no");
+        state.reset(true);
+        state.insert("n");
+        let one_letter = names(&state);
+        assert!(one_letter.iter().all(|name| !name.contains(".txt")));
+        assert!(state.sections().is_empty(), "a single letter says nothing");
+        // An extension is a part of the name.
+        assert_eq!(found(&mut state, "notes.txt"), ["Documents/notes.txt"]);
+        assert_eq!(
+            found(&mut state, "thesis pdf"),
+            ["Documents/Old thesis.pdf"]
+        );
+        let sims = found(&mut state, "sims");
+        assert_eq!(sims, ["The Sims", "Documents/Photo of Theo Simson.png"]);
+        state.set_files(Arc::default());
+        assert_eq!(found(&mut state, "thesis"), ["The Sims"]);
+    }
+
+    /// The name of a file is long, so a few initials would be in most of them.
+    #[test]
+    fn a_file_is_found_by_words_and_not_by_initials() {
+        let mut state = state(&[], &["Visual Studio Code"]);
+        state.set_files(files(&[
+            "Cash register for IoT.pdf",
+            "Visual Studio Code.pdf",
+            "Broadcast.mp4",
+            "Plaster cast.jpg",
+        ]));
+        assert_eq!(
+            found(&mut state, "cast"),
+            [
+                "[Cast]",
+                "Documents/Plaster cast.jpg",
+                "Documents/Broadcast.mp4",
+            ]
+        );
+        assert_eq!(found(&mut state, "vsc"), ["Visual Studio Code"]);
+        // The words may be in any order.
+        for query in ["iot cash", "cash iot", "register CASH", "iot pdf"] {
+            let cash = ["Documents/Cash register for IoT.pdf"];
+            assert_eq!(found(&mut state, query), cash, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_on_the_desktop_is_no_second_copy_of_an_app() {
+        let mut state = state(&["Brave"], &["Notepad"]);
+        state.set_files(files(&[
+            "Desktop/Brave.lnk",
+            "Desktop/Old Game.url",
+            "Desktop/Brave.txt",
+            "Notepad.LNK/",
+        ]));
+        assert_eq!(found(&mut state, "brave"), ["Brave", "Desktop/Brave.txt"]);
+        assert_eq!(found(&mut state, "old game"), ["Desktop/Old Game"]);
+        let folder = found(&mut state, "notepad");
+        assert_eq!(
+            folder,
+            ["Notepad", "Documents/Notepad.LNK"],
+            "it is a folder"
+        );
+    }
+
+    #[test]
+    fn the_newest_of_many_files_come_first() {
+        let names: Vec<String> = (0..100).map(|i| format!("Report {i:02}.pdf")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut state = state(&[], &[]);
+        state.set_files(files(&names));
+        let reports = found(&mut state, "report");
+        assert_eq!(reports.len(), MAX_FILES);
+        assert_eq!(reports[0], "Documents/Report 00.pdf");
+        assert_eq!(reports[1], "Documents/Report 01.pdf");
+        // Not the shortest name, but the one that fits best, and then the one from today.
+        state.set_files(files(&[
+            "Report from Monday.pdf",
+            "My report.pdf",
+            "Report 1.pdf",
+            "Report.pdf",
+            "Report/",
+            "Report.d/",
+        ]));
+        assert_eq!(
+            found(&mut state, "report"),
+            [
+                "Documents/Report.pdf",
+                "Documents/Report",
+                "Documents/Report from Monday.pdf",
+                "Documents/Report 1.pdf",
+                "Documents/Report.d",
+                "Documents/My report.pdf",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_knows_its_path_and_its_symbol() {
+        let symbol = |name: &str| files(&[name])[0].symbol();
+        assert_eq!(symbol("Holiday.png/"), Symbol::Folder);
+        assert_eq!(symbol("Holiday.PNG"), Symbol::Picture);
+        assert_eq!(symbol("Song.flac"), Symbol::Music);
+        assert_eq!(symbol("Clip.mp4"), Symbol::Play);
+        assert_eq!(symbol("Thesis.docx"), Symbol::File);
+        assert_eq!(symbol("README"), Symbol::File);
+        assert_eq!(symbol("News.url"), Symbol::Globe);
+        let file = &files(&["Desktop/Brave.lnk"])[0];
+        assert_eq!(file.path(), Path::new("C:\\Me\\Desktop\\Brave.lnk"));
+        assert_eq!(file.name(), "Brave");
+        assert_eq!(files(&["ä.lnk"])[0].name(), "ä");
+        assert_eq!(files(&[".lnk"])[0].name(), ".lnk");
     }
 
     #[test]
@@ -765,7 +1381,7 @@ mod tests {
         state.insert("*6 ");
         assert_eq!(names(&state), ["= 42", "web 7*6"]);
         state.reset(false);
-        state.insert("weather");
+        state.insert("tomorrow");
         assert!(state.is_empty());
         assert_eq!(state.selected(), None);
         assert!(!state.step(Key::Down));
@@ -860,9 +1476,29 @@ mod tests {
         state.insert("wo");
         state.set_apps(&[], Arc::new(vec![app("Wordpad", ""), app("Word", "")]));
         assert_eq!(state.query(), "wo");
-        assert_eq!(names(&state), ["Word", "Wordpad"]);
+        assert_eq!(names(&state)[..2], ["Word", "Wordpad"]);
         assert_eq!(state.selected(), Some(0));
         state.select(Some(99));
         assert_eq!(state.selected(), None);
+    }
+
+    #[test]
+    fn new_files_keep_what_is_selected() {
+        let mut state = state(&[], &["Reports"]);
+        state.set_files(files(&["Report.txt", "Report old.txt"]));
+        found(&mut state, "report");
+        assert_eq!(names(&state).len(), 3);
+        state.select(Some(2));
+        state.set_files(files(&["Report new.txt", "Report.txt", "Report old.txt"]));
+        let selected = state.item(state.selected().unwrap());
+        assert!(matches!(selected, Some(Item::File(file)) if file.name() == "Report old.txt"));
+        state.set_files(files(&["Report new.txt"]));
+        assert_eq!(state.selected(), Some(0), "it is gone");
+        // The same with what is no app and no file.
+        found(&mut state, "wifi");
+        let index = state.selected();
+        state.set_files(files(&["Wifi.txt"]));
+        assert_eq!(state.selected(), index);
+        assert!(matches!(state.item(0), Some(Item::System(entry)) if entry.name == "Wi-Fi"));
     }
 }

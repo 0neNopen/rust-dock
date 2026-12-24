@@ -12,7 +12,12 @@ use std::time::{Duration, Instant};
 use windows::core::{Result, RuntimeType};
 use windows::Win32::Foundation::{ERROR_TIMEOUT, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PeekMessageW, PostMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_QUIT,
+};
 use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
 use super::window::WM_SYSTEM_CHANGED;
@@ -301,6 +306,71 @@ impl<R> Drop for Worker<R> {
         } else {
             tracing::warn!(name = thread.thread().name(), "left a worker behind");
         }
+    }
+}
+
+// ----- threads with messages ----------------------------------------------
+
+/// A thread with a queue of messages, without which Windows calls no hook.
+pub struct MessageThread {
+    /// Its number, as soon as it has a queue. Closed when it has ended.
+    number: Receiver<u32>,
+    /// `None` if there was none to be had, and after the end.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MessageThread {
+    /// Such a thread has nothing to finish, so it is left behind sooner.
+    pub const PATIENCE: Duration = Duration::from_millis(200);
+
+    /// Runs `serve` on a new thread. It has to return after `WM_QUIT`.
+    pub fn start(
+        name: &str,
+        priority: THREAD_PRIORITY,
+        serve: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (ready, number) = channel();
+        let run = move || {
+            // SAFETY: the handle always means this thread, and the message can be written.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                // This creates the queue. A message to a thread without one is lost.
+                let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+                let _ = ready.send(GetCurrentThreadId());
+            }
+            serve();
+            drop(ready);
+        };
+        let thread = std::thread::Builder::new().name(name.to_owned()).spawn(run);
+        let thread = thread
+            .map_err(|error| tracing::error!(%error, name, "cannot start a thread"))
+            .ok();
+        Self { number, thread }
+    }
+
+    /// Asks the thread to end, and waits for it unless it hangs. Dropping it does the same.
+    pub fn end(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if let Ok(number) = self.number.recv() {
+            // SAFETY: the thread is still there, because it was not joined.
+            unsafe {
+                let _ = PostThreadMessageW(number, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        match self.number.recv_timeout(Self::PATIENCE) {
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(name = thread.thread().name(), "left a thread behind");
+            }
+            _ => drop(thread.join()),
+        }
+    }
+}
+
+impl Drop for MessageThread {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

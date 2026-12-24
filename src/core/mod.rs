@@ -9,5 +9,8 @@ pub mod geometry;
 pub mod launcher_state;
 pub mod mixer_state;
 pub mod osd;
+pub mod password;
 pub mod settings_state;
 pub mod spectrum;
+pub mod symbol;
+pub mod system_catalog;

@@ -7,7 +7,9 @@
 //! What needs more room, such as the list of networks, has a page that takes the place
 //! of the cards.
 
+mod bluetooth;
 mod page;
+mod prompt;
 mod sound;
 mod wifi;
 
@@ -20,11 +22,14 @@ use crate::core::animation::Spring1D;
 use crate::core::control_state::{
     slider_value, Battery, Brightness, Change, Health, Radio, SystemStatus, Volume,
 };
-use crate::core::events::Surface;
+use crate::core::events::{KeyPress, Surface};
 use crate::core::geometry::RectF;
 use crate::core::mixer_state::{MixerChange, Sounds};
+use crate::core::password::{wipe, Password};
+use crate::platform::bluetooth_devices;
+use crate::platform::clipboard;
 use crate::platform::media::{Media, Track};
-use crate::platform::wifi_scan::{self, Ssid};
+use crate::platform::wifi_scan::{self, Nearby, Ssid};
 use crate::platform::window::EventQueue;
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
 use crate::ui::icons_vec::{Symbol, BATTERY_CELL, GRID};
@@ -33,6 +38,7 @@ use crate::ui::popover::{Placement, PopoverWindow};
 use crate::ui::theme;
 
 use page::{List, Pointer, Rows, FOOT, HEAD};
+use prompt::Prompt;
 
 /// The key of the artwork in the icon cache. No app has a key like this.
 pub const ARTWORK_KEY: &str = "\0artwork";
@@ -45,6 +51,8 @@ pub enum ControlView {
     Main,
     /// The networks nearby.
     WiFi,
+    /// The paired devices.
+    Bluetooth,
     /// The outputs, and the volume of each app.
     Sound,
 }
@@ -54,7 +62,17 @@ impl ControlView {
         match self {
             Self::Main => "",
             Self::WiFi => "Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
             Self::Sound => "Sound",
+        }
+    }
+
+    /// The switch in the head, if the page is about a radio.
+    fn switch(self) -> Option<Control> {
+        match self {
+            Self::Main | Self::Sound => None,
+            Self::WiFi => Some(Control::Wifi),
+            Self::Bluetooth => Some(Control::Bluetooth),
         }
     }
 
@@ -63,6 +81,7 @@ impl ControlView {
         match self {
             Self::Main => ("", None),
             Self::WiFi => ("More Wi-Fi settings", Some(Control::WifiSettings)),
+            Self::Bluetooth => ("More Bluetooth settings", Some(Control::BluetoothSettings)),
             Self::Sound => ("More sound settings", Some(Control::SoundSettings)),
         }
     }
@@ -79,6 +98,7 @@ pub enum Control {
     /// Turns to the page with the networks.
     Networks,
     Bluetooth,
+    /// Turns to the page with the paired devices.
     BluetoothDevices,
     /// Keeps the display on.
     KeepAwake,
@@ -94,16 +114,28 @@ pub enum Control {
     Sounds,
     /// From a page back to the cards.
     Back,
-    /// Looks for networks once more.
+    /// Looks for networks once more, or for devices.
     Rescan,
-    /// Connects to it.
+    /// Connects to it, or asks for its password.
     Network(Ssid),
+    /// The field for the password of a network.
+    Password,
+    /// Shows letters instead of dots, or the other way round.
+    ShowPassword,
+    /// Connects with the password that was typed.
+    Join,
+    /// Does not ask for the password any more.
+    CancelPassword,
     /// Leaves the network, or gives up the attempt to connect to it.
     Disconnect,
     /// The settings of Windows for the access to the location.
     LocationSettings,
     /// The settings of Windows for Wi-Fi.
     WifiSettings,
+    /// Connects or disconnects a Bluetooth device.
+    Device(u32),
+    /// The settings of Windows for Bluetooth.
+    BluetoothSettings,
     /// Plays everything there.
     Output(u32),
     AppMute(u32),
@@ -127,6 +159,15 @@ impl Control {
     fn is_slider(self) -> bool {
         matches!(self, Self::Volume | Self::Brightness | Self::AppVolume(_))
     }
+
+    /// The radio that this switches.
+    fn radio(self, status: &SystemStatus) -> Radio {
+        match self {
+            Self::Wifi => status.wifi,
+            Self::Bluetooth => status.bluetooth,
+            _ => Radio::Missing,
+        }
+    }
 }
 
 /// What the user asks for with the pointer.
@@ -149,6 +190,8 @@ pub struct Content<'a> {
     pub keep_awake: bool,
     /// What the page with the networks shows.
     pub networks: &'a wifi_scan::Report,
+    /// What the page with the paired devices shows.
+    pub devices: &'a bluetooth_devices::Report,
     /// What the page with the outputs and the apps shows.
     pub sounds: &'a Sounds,
 }
@@ -333,11 +376,9 @@ impl Layout {
         self.parts = vec![(Control::Back, parts.back)];
         let (_, settings) = view.foot();
         self.parts.extend(settings.map(|control| (control, foot)));
-        if view == ControlView::WiFi {
-            self.parts.extend([
-                (Control::Rescan, parts.refresh),
-                (Control::Wifi, parts.switch),
-            ]);
+        if let Some(switch) = view.switch() {
+            self.parts
+                .extend([(Control::Rescan, parts.refresh), (switch, parts.switch)]);
         }
         self
     }
@@ -833,18 +874,18 @@ impl Painter<'_, '_> {
             .text(title, &parts.title, style, TextAlign::Leading, ink);
     }
 
-    /// The button that looks for networks, and the switch of the radio.
-    fn wifi_head(
+    /// The button that looks once more, and the switch of the radio.
+    fn radio_head(
         &mut self,
         card: &RectF,
         pointer: &Pointer,
-        status: &SystemStatus,
+        (switch, radio): (Control, Radio),
         motion: &Motion,
     ) {
         const SWITCH: (f32, f32) = (40.0, 22.0);
         let (parts, y) = (page::head(card, self.s), card.center_y());
         let x = parts.refresh.center_x();
-        let is_on = status.wifi == Radio::On;
+        let is_on = radio == Radio::On;
         let on = pointer.on(Control::Rescan).filter(|_| is_on);
         if let Some(is_pressed) = on {
             self.highlight_circle(x, y, 30.0, is_pressed);
@@ -868,12 +909,12 @@ impl Painter<'_, '_> {
         let x = parts.switch.center_x() - width / 2.0;
         let area = RectF::new(x, y - height / 2.0, width, height);
         let area = self.canvas.on_pixels(&area);
-        let share = if status.wifi == Radio::Missing {
+        let share = if radio == Radio::Missing {
             INACTIVE
         } else {
             1.0
         };
-        let is_hovered = pointer.on(Control::Wifi).is_some();
+        let is_hovered = pointer.on(switch).is_some();
         self.toggle(&area, motion.switch.value(), share, is_hovered);
     }
 }
@@ -1024,8 +1065,9 @@ impl Panel {
                 }
                 Card::Head => {
                     painter.head(rect, self.layout.view.title(), &pointer);
-                    if self.layout.view == ControlView::WiFi {
-                        painter.wifi_head(rect, &pointer, status, motion);
+                    if let Some(switch) = self.layout.view.switch() {
+                        let switch = (switch, switch.radio(status));
+                        painter.radio_head(rect, &pointer, switch, motion);
                     }
                 }
                 Card::List => {
@@ -1048,6 +1090,8 @@ pub struct ControlCenter {
     panel: Panel,
     view: ControlView,
     motion: Motion,
+    /// On the page with the networks.
+    prompt: Prompt,
     /// Where it was opened. `None` while it is closed.
     place: Option<Placement>,
     /// The hash of the artwork in the icon cache.
@@ -1056,10 +1100,11 @@ pub struct ControlCenter {
 }
 
 /// What the page of a view lists.
-fn rows<'a>(view: ControlView, content: &Content<'a>) -> Rows<'a> {
+fn rows<'a>(view: ControlView, content: &Content<'a>, prompt: &'a Prompt) -> Rows<'a> {
     match view {
         ControlView::Main => Rows::new(),
-        ControlView::WiFi => wifi::rows(content.status, content.networks),
+        ControlView::WiFi => wifi::rows(content.status, content.networks, prompt),
+        ControlView::Bluetooth => bluetooth::rows(content.status, content.devices),
         ControlView::Sound => sound::rows(content.sounds),
     }
 }
@@ -1070,6 +1115,7 @@ impl ControlCenter {
             panel: Panel::default(),
             view: ControlView::Main,
             motion: Motion::default(),
+            prompt: Prompt::default(),
             place: None,
             artwork: None,
             window: PopoverWindow::new(Surface::ControlCenter, queue)?,
@@ -1122,6 +1168,8 @@ impl ControlCenter {
             return Ok(());
         };
         self.view = view;
+        self.prompt = Prompt::default();
+        self.sync_keys();
         self.panel.press = None;
         self.panel.layout.list = None;
         self.motion = Motion::default();
@@ -1129,11 +1177,12 @@ impl ControlCenter {
         let is_back = view == ControlView::Main;
         self.motion.turn.snap_to(if is_back { -1.0 } else { 1.0 });
         self.motion.turn.set_target(0.0);
-        self.motion.switch.snap_to(switch_of(content));
+        self.motion.switch.snap_to(switch_of(view, content));
         self.show(renderer, &place, content)
     }
 
     pub fn hide(&mut self, renderer: &mut Renderer) {
+        self.prompt = Prompt::default();
         self.window.hide();
         self.panel = Panel::default();
         self.view = ControlView::Main;
@@ -1191,15 +1240,83 @@ impl ControlCenter {
         self.panel.cancel();
     }
 
+    /// Asks for the password of a network, in its row. Returns whether the user can type
+    /// it there.
+    pub fn ask_password(&mut self, network: &Nearby) -> bool {
+        self.prompt.open(network);
+        let has_focus = self.window.take_focus();
+        if !has_focus {
+            self.stop_typing();
+        }
+        has_focus
+    }
+
+    /// Whether the user types a password.
+    pub fn is_typing(&self) -> bool {
+        self.prompt.is_open()
+    }
+
+    /// Whether the keys belong to the Control Center, and not to the app behind it.
+    pub fn needs_keys(&self) -> bool {
+        self.prompt.needs_keys()
+    }
+
+    /// Gives the keys back as soon as nobody here needs them.
+    fn sync_keys(&mut self) {
+        if !self.needs_keys() {
+            self.window.give_back_focus();
+        }
+    }
+
+    /// Takes the password, if it can be one.
+    pub fn take_password(&mut self) -> Option<(Ssid, Password)> {
+        let taken = self.prompt.take();
+        self.sync_keys();
+        taken
+    }
+
+    /// Forgets the password.
+    pub fn stop_typing(&mut self) {
+        self.prompt.close();
+        self.sync_keys();
+    }
+
+    pub fn key_up(&mut self) {
+        self.prompt.key_up();
+        self.sync_keys();
+    }
+
+    pub fn turn_password_shown(&mut self) {
+        self.prompt.turn_shown();
+    }
+
+    /// Returns whether something looks different.
+    pub fn typed(&mut self, c: char) -> bool {
+        self.prompt.typed(c)
+    }
+
+    /// Returns whether something looks different, and what to do.
+    pub fn key(&mut self, press: KeyPress) -> (bool, Option<Command>) {
+        if self.is_typing() && clipboard::is_paste(press) {
+            let text = clipboard::text(self.window.hwnd()).unwrap_or_default();
+            let is_new = self.prompt.insert(&text);
+            wipe(&mut text.into_bytes());
+            return (is_new, None);
+        }
+        let (is_new, control) = self.prompt.key(press);
+        (is_new, control.map(Command::Click))
+    }
+
     pub fn needs_animation_tick(&self) -> bool {
         let list = self.panel.layout.list.as_ref();
         let is_moving = self.motion.is_moving() || list.is_some_and(List::is_moving);
-        self.window.is_open() && is_moving
+        self.window.is_open() && (is_moving || self.prompt.is_moving())
     }
 
     pub fn tick(&mut self, dt: f32) {
         self.window.tick(dt);
         self.motion.tick(dt);
+        self.prompt.tick(dt);
         if let Some(list) = &mut self.panel.layout.list {
             list.tick(dt);
         }
@@ -1215,11 +1332,20 @@ impl ControlCenter {
             self.show(renderer, &place, content)?;
         }
         self.upload_artwork(renderer, content.media)?;
-        let rows = rows(self.view, content);
+        let has_row = wifi::has_row_for(&self.prompt, content.status, content.networks);
+        if self.is_typing() && !has_row {
+            self.stop_typing();
+        }
+        let needs_place = self.prompt.needs_place();
+        let rows = rows(self.view, content, &self.prompt);
         if let Some(list) = &mut self.panel.layout.list {
             list.fill(&rows);
-            self.motion.switch.set_target(switch_of(content));
-            self.motion.is_busy = content.networks.activity.is_scanning;
+            if needs_place {
+                list.reveal(Control::Password);
+            }
+            let switch = switch_of(self.view, content);
+            self.motion.switch.set_target(switch);
+            self.motion.is_busy = is_busy(self.view, content);
         }
         // Something else may be below the pointer now.
         self.panel.point();
@@ -1248,12 +1374,23 @@ impl ControlCenter {
 }
 
 /// Where the switch in the head of the page belongs.
-fn switch_of(content: &Content) -> f32 {
-    f32::from(u8::from(content.status.wifi == Radio::On))
+fn switch_of(view: ControlView, content: &Content) -> f32 {
+    let radio = view.switch().map(|switch| switch.radio(content.status));
+    f32::from(u8::from(radio == Some(Radio::On)))
+}
+
+/// Whether the page is looking for something.
+fn is_busy(view: ControlView, content: &Content) -> bool {
+    match view {
+        ControlView::Main | ControlView::Sound => false,
+        ControlView::WiFi => content.networks.activity.is_scanning,
+        ControlView::Bluetooth => content.devices.activity.is_looking,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::bluetooth::tests as devices;
     use super::sound::tests::sounds;
     use super::wifi::tests::{found, network, ssid};
     use super::*;
@@ -1276,6 +1413,16 @@ mod tests {
                 is_scanning: false,
                 connecting: None,
                 failed: None,
+                is_joining: false,
+            },
+        };
+        const NO_DEVICES: &bluetooth_devices::Report = &bluetooth_devices::Report {
+            devices: bluetooth_devices::Devices::Unknown,
+            activity: bluetooth_devices::Activity {
+                is_looking: false,
+                changing: None,
+                failed: None,
+                refused: None,
             },
         };
         Content {
@@ -1284,6 +1431,7 @@ mod tests {
             media,
             keep_awake: true,
             networks: NOTHING,
+            devices: NO_DEVICES,
             sounds: const {
                 &Sounds {
                     outputs: None,
@@ -1568,7 +1716,11 @@ mod tests {
 
     // ----- pages -----
 
-    const PAGES: [ControlView; 2] = [ControlView::WiFi, ControlView::Sound];
+    const PAGES: [ControlView; 3] = [
+        ControlView::WiFi,
+        ControlView::Bluetooth,
+        ControlView::Sound,
+    ];
 
     #[test]
     fn a_page_takes_exactly_the_place_of_the_cards() {
@@ -1623,7 +1775,8 @@ mod tests {
             networks: &report,
             ..content(&status, None)
         };
-        let rows = rows(ControlView::WiFi, &content);
+        let prompt = Prompt::default();
+        let rows = rows(ControlView::WiFi, &content, &prompt);
         panel.layout.list.as_mut().unwrap().fill(&rows);
         panel.point();
     }
@@ -1716,7 +1869,8 @@ mod tests {
             sounds,
             ..content(&status, None)
         };
-        let rows = rows(ControlView::Sound, &content);
+        let prompt = Prompt::default();
+        let rows = rows(ControlView::Sound, &content, &prompt);
         panel.layout.list.as_mut().unwrap().fill(&rows);
         panel.point();
     }
@@ -1827,10 +1981,12 @@ mod tests {
             ..found(networks)
         };
         let sounds = sounds(2, 8);
+        let devices = devices::found((0..12).map(devices::headset).collect());
         for dpi in [96, 120, 144] {
             let place = place(dpi, 1200, 1.0);
             let mut content = Content {
                 networks: &report,
+                devices: &devices,
                 sounds: &sounds,
                 ..content(&status, Some(&Media::Nothing))
             };
@@ -1875,6 +2031,37 @@ mod tests {
         }
     }
 
+    /// Each page looks at its own radio.
+    #[test]
+    fn the_switch_and_the_arrow_belong_to_the_page() {
+        let status = SystemStatus {
+            wifi: Radio::Off,
+            bluetooth: Radio::On,
+            ..SystemStatus::default()
+        };
+        let mut looking = devices::found(vec![]);
+        looking.activity.is_looking = true;
+        let content = Content {
+            devices: &looking,
+            ..content(&status, None)
+        };
+        let look = |view| (switch_of(view, &content), is_busy(view, &content));
+        assert_eq!(look(ControlView::Bluetooth), (1.0, true));
+        assert_eq!(look(ControlView::WiFi), (0.0, false));
+        assert_eq!(look(ControlView::Sound), (0.0, false));
+
+        let layout = Layout::new(EVERYTHING, &place(96, 1200, 1.0));
+        let page = layout.turned_to(ControlView::Bluetooth, 1.0);
+        let controls: Vec<_> = page.parts.iter().map(|(control, _)| *control).collect();
+        let expected = [
+            Control::Back,
+            Control::BluetoothSettings,
+            Control::Rescan,
+            Control::Bluetooth,
+        ];
+        assert_eq!(controls, expected);
+    }
+
     /// An idle page takes no time of the processor.
     #[test]
     fn a_page_comes_to_rest_when_the_search_is_over() {
@@ -1908,7 +2095,7 @@ mod tests {
             let head = page::head(&layout.card(Card::Head).unwrap(), 1.0);
             assert!(renderer.measure(view.title(), TextStyle::Page) <= head.title.w);
         }
-        for (text, room) in wifi::tests::TEXTS {
+        for (text, room) in wifi::tests::TEXTS.into_iter().chain(devices::TEXTS) {
             let width = renderer.measure(text, TextStyle::Caption);
             assert!(width <= room, "{text}: {width} of {room}");
         }
@@ -1917,6 +2104,7 @@ mod tests {
     fn status(wifi: Radio, name: Option<&str>, volume: Option<(f32, bool)>) -> SystemStatus {
         SystemStatus {
             wifi,
+            bluetooth: wifi,
             network: name.map(|name| Network {
                 name: name.to_owned(),
                 signal: 2,

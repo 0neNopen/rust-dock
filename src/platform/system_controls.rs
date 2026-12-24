@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::audio_events::OWN_CHANGE;
 use super::window::window_rect;
 use super::worker::{latest_only, Board, Outbox, Requests, Signal, Worker};
-use super::{hwnd, window_class, OwnedHandle};
+use super::{flyout, hwnd, window_class, OwnedHandle};
 use crate::core::control_state::{
     signal_from_bars, Battery, Brightness, Change, Handled, Network, Radio, Subsystem,
     SystemStatus, Volume,
@@ -265,9 +265,14 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeWatch_Impl {
         // SAFETY: valid for the call, and maybe not aligned.
         let context = (!data.is_null())
             .then(|| unsafe { (&raw const (*data).guidEventContext).read_unaligned() });
+        let is_own = context == Some(OWN_CHANGE);
+        // Many apps move the level of the microphone all the time.
+        if !is_own && self.1 == Flow::Speaker {
+            flyout::expect();
+        }
         // The level in the data can be outdated when it is its turn, so the
         // worker asks for the current one.
-        self.0.send(if context == Some(OWN_CHANGE) {
+        self.0.send(if is_own {
             Message::Refresh
         } else {
             Message::VolumeChanged(self.1)
@@ -524,6 +529,7 @@ impl IWbemObjectSink_Impl for BrightnessSink_Impl {
         if events.is_null() {
             return Ok(());
         }
+        flyout::expect();
         // SAFETY: WMI passes `count` events, which are valid for the call.
         let events = unsafe { std::slice::from_raw_parts(events, count.max(0) as usize) };
         for event in events.iter().flatten() {
@@ -994,6 +1000,9 @@ fn allow_shutdown() -> Result<()> {
 
 // ----- shell --------------------------------------------------------------
 
+/// Marks the keys that the dock presses itself.
+pub const OWN_KEY: usize = 0x5244_6F63;
+
 /// Keys that are pressed together: each key, and whether it goes up.
 fn strokes(keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
     let down = keys.iter().map(|key| (*key, false));
@@ -1001,7 +1010,8 @@ fn strokes(keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
     down.chain(up).collect()
 }
 
-fn press(keys: &[VIRTUAL_KEY]) {
+/// Returns whether Windows took all of them.
+fn press(keys: &[VIRTUAL_KEY]) -> bool {
     let input = |(key, is_up): (VIRTUAL_KEY, bool)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -1012,6 +1022,7 @@ fn press(keys: &[VIRTUAL_KEY]) {
                 } else {
                     KEYBD_EVENT_FLAGS(0)
                 },
+                dwExtraInfo: OWN_KEY,
                 ..Default::default()
             },
         },
@@ -1019,24 +1030,31 @@ fn press(keys: &[VIRTUAL_KEY]) {
     let inputs: Vec<INPUT> = strokes(keys).into_iter().map(input).collect();
     // SAFETY: the slice holds initialized keyboard inputs.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
+    sent as usize == inputs.len()
+}
+
+fn press_for_shell(key: VIRTUAL_KEY) {
+    if !press(&[VK_LWIN, key]) {
         tracing::warn!("Windows took no input");
     }
 }
 
 /// Opens the notifications of Windows.
 pub fn open_notifications() {
-    press(&[VK_LWIN, VK_N]);
+    press_for_shell(VK_N);
 }
 
 /// Shows the desktop, or brings all windows back.
 pub fn show_desktop() {
-    press(&[VK_LWIN, VK_D]);
+    press_for_shell(VK_D);
 }
 
-/// Call this after a hotkey with Alt. Otherwise the app with the focus would open
-/// its menu bar when Alt goes up, because it did not see any other key.
-pub fn mask_alt_key() {
+/// Presses a key that no keyboard has and that means nothing to any app.
+///
+/// Whoever sees it knows that Alt or the Windows key, which is still down, was not pressed
+/// alone. So neither the menu bar of an app opens when it goes up, nor Start. And whoever
+/// has pressed the last key may take the focus.
+pub fn press_unassigned_key() {
     const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
     press(&[UNASSIGNED]);
 }

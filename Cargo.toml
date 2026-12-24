@@ -30,6 +30,7 @@ windows-numerics = "0.3"
 [dependencies.windows]
 version = "0.62"
 features = [
+    "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
     "Graphics_Effects",

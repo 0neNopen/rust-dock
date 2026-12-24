@@ -97,6 +97,10 @@ pub enum Switch {
     Clock24h,
     Media,
     Launcher,
+    /// Files and folders among the results of the launcher.
+    FileSearch,
+    /// The launcher instead of Start.
+    WinKey,
     /// The wave that music makes on the dock.
     AudioWave,
     /// The pill that shows what the Fn keys change.
@@ -104,7 +108,7 @@ pub enum Switch {
 }
 
 impl Switch {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Autostart,
         Self::HideTaskbar,
         Self::DebugLog,
@@ -115,6 +119,8 @@ impl Switch {
         Self::Clock24h,
         Self::Media,
         Self::Launcher,
+        Self::FileSearch,
+        Self::WinKey,
         Self::AudioWave,
         Self::HardwareOsd,
     ];
@@ -131,6 +137,8 @@ impl Switch {
             Self::Clock24h => &mut config.clock_24h,
             Self::Media => &mut config.control_center_media,
             Self::Launcher => &mut config.enable_launcher,
+            Self::FileSearch => &mut config.launcher_search_files,
+            Self::WinKey => &mut config.intercept_win_key,
             Self::AudioWave => &mut config.dock_audio_wave,
             Self::HardwareOsd => &mut config.show_hardware_osd,
         })
@@ -159,12 +167,14 @@ impl Switch {
             Self::Clock24h => "24-hour clock",
             Self::Media => "Media card",
             Self::Launcher => "Launcher button on the dock",
+            Self::FileSearch => "Find files and folders",
+            Self::WinKey => "Replace Windows key shortcuts",
             Self::AudioWave => "Liquid music wave",
             Self::HardwareOsd => "Show what the Fn keys change",
         }
     }
 
-    /// A second, smaller line.
+    /// What is written below the title, in one or two smaller lines.
     pub fn note(self) -> Option<&'static str> {
         match self {
             Self::HideTaskbar => Some("A watchdog brings it back if rust-dock ever stops."),
@@ -174,6 +184,11 @@ impl Switch {
             }
             Self::Tray => Some("Shows the tray icons that Windows hides."),
             Self::Media => Some("Off by default, because Nusa has media controls."),
+            Self::FileSearch => Some("On the desktop, in Downloads and in Documents."),
+            Self::WinKey => Some(
+                "Replaces Win, Win+S, Win+X, Win+P and Win+A.\n\
+                 Uses a keyboard hook; turn off if a game anti-cheat objects.",
+            ),
             Self::AudioWave => Some("Rests in silence and while the battery is saved."),
             Self::HardwareOsd => {
                 Some("Volume, microphone, brightness and radios, instead of the Windows pop-up.")
@@ -558,7 +573,7 @@ impl Tab {
             Self::Dock => "Set visibility, size, position, and magnification.",
             Self::Appearance => "Tune glass clarity, blur, tint, and contrast live.",
             Self::ControlCenter => "Choose what the island beside the dock shows.",
-            Self::Launcher => "Set up app search and the global hotkeys.",
+            Self::Launcher => "Choose what the launcher finds, and set the global hotkeys.",
         }
     }
 
@@ -598,12 +613,17 @@ impl Tab {
                 &[Row::Switch(Switch::Clock), Row::Switch(Switch::Clock24h)],
             ],
             Self::Launcher => &[
-                &[Row::Switch(Switch::Launcher), Row::Pick(Pick::WebSearch)],
+                &[
+                    Row::Switch(Switch::Launcher),
+                    Row::Pick(Pick::WebSearch),
+                    Row::Switch(Switch::FileSearch),
+                ],
                 &[
                     Row::Hotkey(Shortcut::Launcher),
                     Row::Hotkey(Shortcut::PowerMenu),
                     Row::Hotkey(Shortcut::Project),
                 ],
+                &[Row::Switch(Switch::WinKey)],
             ],
         }
     }

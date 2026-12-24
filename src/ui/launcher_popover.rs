@@ -3,34 +3,38 @@
 //! Unlike everything else above the dock, it takes the focus. It closes as soon as
 //! the user goes on in another window.
 
+use std::borrow::Cow;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use windows::core::Result;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP, VK_V,
+    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::core::animation::Spring1D;
 use crate::core::events::{Key, KeyPress, Surface};
 use crate::core::geometry::RectF;
-use crate::core::launcher_state::{Item, LauncherState, COLUMNS};
+use crate::core::launcher_state::{Item, LauncherState, LocalFile, COLUMNS};
+use crate::core::system_catalog::SystemEntry;
 use crate::dock_store::PinnedApp;
 use crate::platform::clipboard;
 use crate::platform::window::{cursor_position, EventQueue};
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
 use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::Painter;
-use crate::ui::popover::{Buttons, Placement, PopoverWindow};
+use crate::ui::popover::{Armed, Buttons, Placement, PopoverWindow};
 use crate::ui::theme;
 
 /// What a click or Enter asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Choice {
     Launch(PinnedApp),
+    System(&'static SystemEntry),
+    OpenFile(PathBuf),
     Copy(String),
     SearchWeb(String),
 }
@@ -130,11 +134,16 @@ impl Layout {
                 y += section.len.div_ceil(COLUMNS) as f32 * CELL_HEIGHT * s;
             }
         } else {
-            for _ in 0..state.len() {
-                layout
-                    .items
-                    .push(RectF::new(inset, y, width, ROW_HEIGHT * s));
-                y += ROW_HEIGHT * s;
+            let sections = state.sections();
+            for index in 0..state.len() {
+                if let Some(section) = sections.iter().find(|section| section.start == index) {
+                    let title = RectF::new(inset, y, width, TITLE_HEIGHT * s);
+                    layout.titles.push((section.title, title));
+                    y += title.h;
+                }
+                let row = RectF::new(inset, y, width, ROW_HEIGHT * s);
+                layout.items.push(row);
+                y += row.h;
             }
         }
         layout.bottom = y + BOTTOM * s;
@@ -164,6 +173,9 @@ struct Page {
     spot: (f32, f32),
     /// The pointer selects, and not the keys.
     is_pointed: bool,
+    /// The item that is waiting for its second click.
+    armed: Armed,
+    finds_files: bool,
 }
 
 impl Page {
@@ -180,6 +192,8 @@ impl Page {
             pointer: None,
             spot: (0.0, 0.0),
             is_pointed: false,
+            armed: Armed::default(),
+            finds_files: false,
         }
     }
 
@@ -188,10 +202,18 @@ impl Page {
         self.arrange();
     }
 
+    /// `None` if the user does not want to find files.
+    fn set_files(&mut self, files: Option<Arc<Vec<LocalFile>>>) {
+        self.finds_files = files.is_some();
+        self.state.set_files(files.unwrap_or_default());
+        self.arrange();
+    }
+
     /// Lays out again, and stays as far down as before if that is possible.
     fn arrange(&mut self) {
         self.layout = Layout::new(&self.state, &self.pane, self.scale);
         self.scroll_to(self.scroll.target());
+        self.armed = Armed::default();
     }
 
     /// Returns whether it scrolls.
@@ -212,8 +234,15 @@ impl Page {
         // Another item may be below the pointer now.
         let on = self.hit_test(self.spot.0, self.spot.1);
         if self.is_pointed && on.is_some() {
-            self.state.select(on);
+            self.select(on);
         }
+    }
+
+    /// What is not selected any more has to be confirmed twice again.
+    fn select(&mut self, index: Option<usize>) -> bool {
+        let is_new = self.state.select(index);
+        self.armed.keep(self.state.selected());
+        is_new
     }
 
     /// Scrolls just as far as the selected item needs.
@@ -241,6 +270,7 @@ impl Page {
             self.layout = Layout::new(&self.state, &self.pane, self.scale);
             self.scroll.snap_to(0.0);
             self.buttons.cancel();
+            self.armed = Armed::default();
         }
         is_new
     }
@@ -258,6 +288,7 @@ impl Page {
         self.is_pointed = false;
         // All of them, not only until the first one that has an effect.
         let is_new = (0..times).filter(|_| self.state.step(key)).count() > 0;
+        self.armed.keep(self.state.selected().filter(|_| !is_new));
         self.reveal_selected();
         is_new
     }
@@ -272,9 +303,14 @@ impl Page {
         let is_new = match VIRTUAL_KEY(press.code) {
             VK_ESCAPE => return Reaction::Close,
             VK_F4 if press.alt => return Reaction::Close,
+            // Whoever holds the key has not read what the line asks.
+            VK_RETURN if press.is_repeated => false,
             VK_RETURN => {
-                let choice = self.state.selected().and_then(|index| self.choice(index));
-                return choice.map_or(Reaction::Nothing, Reaction::Use);
+                let Some(index) = self.state.selected() else {
+                    return Reaction::Nothing;
+                };
+                let choice = self.confirm(index, Instant::now());
+                return choice.map_or(Reaction::Changed, Reaction::Use);
             }
             VK_BACK => {
                 let is_new = self.state.delete(press.ctrl);
@@ -290,7 +326,7 @@ impl Page {
                 self.is_pointed = false;
                 let last = self.state.len().saturating_sub(1);
                 let index = if press.code == VK_HOME.0 { 0 } else { last };
-                let is_new = self.state.select(Some(index));
+                let is_new = self.select(Some(index));
                 self.reveal_selected();
                 is_new
             }
@@ -299,9 +335,24 @@ impl Page {
         Reaction::of(is_new)
     }
 
+    /// Returns what a click or Enter asks for. The first one on something that costs
+    /// unsaved work only asks back.
+    fn confirm(&mut self, index: usize, now: Instant) -> Option<Choice> {
+        let choice = self.choice(index)?;
+        let is_confirmed = match choice {
+            Choice::System(entry) if entry.action.needs_confirmation() => {
+                self.armed.confirm(index, now)
+            }
+            _ => true,
+        };
+        is_confirmed.then_some(choice)
+    }
+
     fn choice(&self, index: usize) -> Option<Choice> {
         Some(match self.state.item(index)? {
             Item::App(app) => Choice::Launch(app.clone()),
+            Item::System(entry) => Choice::System(entry),
+            Item::File(file) => Choice::OpenFile(file.path()),
             Item::Sum(result) => Choice::Copy(result.to_owned()),
             Item::Web(query) => Choice::SearchWeb(query.to_owned()),
         })
@@ -340,12 +391,12 @@ impl Page {
         }
         self.is_pointed = true;
         let is_new = self.buttons.moved(on);
-        on.is_some() && (self.state.select(on) || is_new)
+        on.is_some() && (self.select(on) || is_new)
     }
 
     fn release(&mut self, on: Option<usize>) -> Option<Choice> {
         let index = self.buttons.release(on)?;
-        self.choice(index)
+        self.confirm(index, Instant::now())
     }
 
     /// The handle on the right, if there is more than the view has room for.
@@ -399,6 +450,9 @@ impl Page {
                 }
                 match self.state.item(index) {
                     Some(Item::App(app)) if self.state.is_grid() => draw_cell(painter, app, &rect),
+                    Some(Item::System(entry)) if self.armed.is_on(index) => {
+                        draw_question(painter, entry, &rect);
+                    }
                     Some(item) => draw_row(painter, item, &rect, is_selected),
                     None => {}
                 }
@@ -427,24 +481,23 @@ impl Page {
         painter.canvas.symbol(Symbol::Search, &symbol, ink.primary);
 
         let (left, right) = (area.x + 40.0 * s, area.right() - 18.0 * s);
-        let (query, style) = (self.state.query(), TextStyle::Input);
         let room = RectF::new(left, area.y, right - left, area.h);
-        let width = painter.canvas.text_width(query, style);
-        // The end is what is being typed, so it stays visible.
-        let shift = (width - room.w).max(0.0);
-        painter.canvas.clipped(&room, |canvas| {
-            if query.is_empty() {
-                let hint = "Search apps, or type a sum";
-                // Beside the caret, not below it.
-                let line = RectF::new(room.x + 5.0 * s, room.y, room.w - 5.0 * s, room.h);
-                canvas.text(hint, &line, style, TextAlign::Leading, ink.secondary);
-            } else {
-                let line = RectF::new(room.x - shift, room.y, width + 2.0, room.h);
-                canvas.text(query, &line, style, TextAlign::Leading, ink.primary);
-            }
-        });
-        let x = left + if query.is_empty() { 0.0 } else { width - shift };
-        painter.caret(x, area.center_y(), 18.0);
+        painter.input(
+            self.state.query(),
+            self.hint(),
+            &room,
+            TextStyle::Input,
+            18.0,
+        );
+    }
+
+    /// What the empty field says.
+    fn hint(&self) -> &'static str {
+        if self.finds_files {
+            "Search apps, settings and files"
+        } else {
+            "Search apps and settings"
+        }
     }
 }
 
@@ -473,40 +526,92 @@ fn draw_cell(painter: &mut Painter, app: &PinnedApp, cell: &RectF) {
     );
 }
 
+/// The place of the icon in a line, and that of the text beside it.
+fn row_areas(painter: &Painter, row: &RectF) -> (RectF, RectF) {
+    let s = painter.s;
+    let x = row.x + (10.0 + ROW_ICON / 2.0) * s;
+    let icon = painter.square(x, row.center_y(), ROW_ICON);
+    let (left, right) = (icon.right() + 12.0 * s, row.right() - 14.0 * s);
+    (icon, RectF::new(left, row.y, right - left, row.h))
+}
+
 fn draw_row(painter: &mut Painter, item: Item, row: &RectF, is_selected: bool) {
     let (ink, s) = (painter.ink, painter.s);
-    let center = (row.x + (10.0 + ROW_ICON / 2.0) * s, row.center_y());
-    let icon = painter.square(center.0, center.1, ROW_ICON);
-    let symbol = |painter: &mut Painter, symbol| {
+    let (icon, text) = row_areas(painter, row);
+    let symbol = match item {
+        Item::App(app) => {
+            painter.canvas.icon(&app.id, &app.display_name, &icon, 1.0);
+            None
+        }
+        Item::System(entry) => Some(entry.symbol),
+        Item::File(file) => Some(file.symbol()),
+        Item::Sum(_) => Some(Symbol::Calculator),
+        Item::Web(_) => Some(Symbol::Globe),
+    };
+    if let Some(symbol) = symbol {
         painter.canvas.recess(&icon, icon.w / 2.0);
         let square = painter.square(icon.center_x(), icon.center_y(), 17.0);
         painter.canvas.symbol(symbol, &square, ink.primary);
-    };
-    let (text, style, verb) = match item {
-        Item::App(app) => {
-            painter.canvas.icon(&app.id, &app.display_name, &icon, 1.0);
-            (app.display_name.clone(), TextStyle::Label, "Open")
+    }
+    // What it is called, where it is, and what Enter does with it.
+    let (name, place, verb) = match item {
+        Item::App(app) => (Cow::Borrowed(&*app.display_name), "", "Open"),
+        Item::System(entry) => {
+            let verb = match entry.action.ends_session() {
+                true => "",
+                false => "Open",
+            };
+            (entry.name.into(), entry.place(), verb)
         }
-        Item::Sum(result) => {
-            symbol(painter, Symbol::Calculator);
-            (format!("= {result}"), TextStyle::Input, "Copy")
-        }
+        Item::File(file) => (file.name().into(), &*file.folder.name, "Open"),
+        Item::Sum(result) => (format!("= {result}").into(), "", "Copy"),
         Item::Web(query) => {
-            symbol(painter, Symbol::Globe);
             let text = format!("Search the web for “{query}”");
-            (text, TextStyle::Label, "Search")
+            (text.into(), "", "Search")
         }
     };
-    let (left, right) = (icon.right() + 12.0 * s, row.right() - 14.0 * s);
+    let style = match item {
+        Item::Sum(_) => TextStyle::Input,
+        _ => TextStyle::Label,
+    };
     let hint_width = 56.0 * s;
-    let line = RectF::new(left, row.y, right - left - hint_width, row.h);
-    painter
-        .canvas
-        .text(&text, &line, style, TextAlign::Leading, ink.primary);
+    let line = RectF {
+        w: text.w - hint_width,
+        ..text
+    };
+    // A long name leaves room for the place, but not for all of a long one.
+    let width = |painter: &mut Painter, text: &str, style| {
+        painter.canvas.text_width(text, style).ceil() + 1.0
+    };
+    let gap = 8.0 * s;
+    let place_width = match place {
+        "" => 0.0,
+        _ => (width(painter, place, TextStyle::Caption) + gap).min(line.w * 0.45),
+    };
+    let name_width = width(painter, &name, style).min(line.w - place_width);
+    let (align, color) = (TextAlign::Leading, ink.primary);
+    let area = RectF {
+        w: name_width,
+        ..line
+    };
+    painter.canvas.text(&name, &area, style, align, color);
+    if !place.is_empty() {
+        let area = RectF::new(area.right() + gap, line.y, place_width - gap, line.h);
+        painter.caption(place, &area, align);
+    }
     if is_selected {
-        let hint = RectF::new(right - hint_width, row.y, hint_width, row.h);
+        let hint = RectF::new(text.right() - hint_width, row.y, hint_width, row.h);
         painter.caption(verb, &hint, TextAlign::Trailing);
     }
+}
+
+/// The line of something that costs unsaved work, after the first click.
+fn draw_question(painter: &mut Painter, entry: &SystemEntry, row: &RectF) {
+    let (icon, text) = row_areas(painter, row);
+    painter.badge(entry.symbol, &icon, 17.0, theme::ACCENT_RED);
+    let question = format!("Press again to {}", entry.name.to_lowercase());
+    let color = painter.ink.primary;
+    painter.label(&question, &text, TextAlign::Leading, color);
 }
 
 // ----- window -------------------------------------------------------------
@@ -514,8 +619,6 @@ fn draw_row(painter: &mut Painter, item: Item, row: &RectF, is_selected: bool) {
 pub struct LauncherPopover {
     /// `None` while it is closed.
     page: Option<Page>,
-    /// The window that had the focus before.
-    before: HWND,
     window: PopoverWindow,
 }
 
@@ -523,7 +626,6 @@ impl LauncherPopover {
     pub fn new(queue: Rc<EventQueue>) -> Result<Self> {
         Ok(Self {
             page: None,
-            before: HWND::default(),
             window: PopoverWindow::with_focus(Surface::Launcher, queue)?,
         })
     }
@@ -540,6 +642,7 @@ impl LauncherPopover {
         place: &Placement,
         pinned: &[PinnedApp],
         installed: Arc<Vec<PinnedApp>>,
+        files: Option<Arc<Vec<LocalFile>>>,
         offers_web: bool,
     ) -> Result<()> {
         let (pane, scale) = pane_of(place);
@@ -557,36 +660,16 @@ impl LauncherPopover {
         });
         (page.pane, page.scale) = (pane, scale);
         page.set_apps(pinned, installed);
+        page.set_files(files);
         Ok(())
     }
 
-    pub fn has_focus(&self) -> bool {
-        // SAFETY: no preconditions.
-        let foreground = unsafe { GetForegroundWindow() };
-        self.window.is_open() && foreground == self.window.hwnd()
-    }
-
-    /// Lets the user type. Windows allows it after a click or a hotkey.
+    /// Lets the user type.
     pub fn take_focus(&mut self) {
-        // SAFETY: plain calls with our own window.
-        unsafe {
-            let before = GetForegroundWindow();
-            if before == self.window.hwnd() {
-                return;
-            }
-            self.before = before;
-            if !SetForegroundWindow(self.window.hwnd()).as_bool() {
-                tracing::warn!("the launcher does not get the focus");
-            }
-        }
+        self.window.take_focus();
     }
 
     pub fn hide(&mut self) {
-        let before = std::mem::take(&mut self.before);
-        if self.has_focus() {
-            // SAFETY: plain call. A window that is gone does not get the focus.
-            let _ = unsafe { SetForegroundWindow(before) };
-        }
         self.page = None;
         self.window.hide();
     }
@@ -640,10 +723,7 @@ impl LauncherPopover {
         let Some(page) = &mut self.page else {
             return Reaction::Nothing;
         };
-        let code = VIRTUAL_KEY(press.code);
-        let is_paste = (code == VK_V && press.ctrl && !press.alt && !press.shift)
-            || (code == VK_INSERT && press.shift);
-        if is_paste {
+        if clipboard::is_paste(press) {
             let text = clipboard::text(self.window.hwnd()).unwrap_or_default();
             return Reaction::of(page.insert(&text));
         }
@@ -704,10 +784,14 @@ impl LauncherPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::launcher_state::Folder;
+    use crate::core::system_catalog::CATALOG;
     use crate::platform::window::OverlayWindow;
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::popover::tests::place;
+    use crate::ui::popover::DOUBLE_CLICK;
     use crate::ui::theme::Ink;
+    use std::time::Duration;
 
     fn app(name: &str) -> PinnedApp {
         PinnedApp {
@@ -721,6 +805,16 @@ mod tests {
 
     fn apps(count: usize) -> Vec<PinnedApp> {
         (0..count).map(|i| app(&format!("App {i:03}"))).collect()
+    }
+
+    fn files(names: &[&str]) -> Arc<Vec<LocalFile>> {
+        let documents = Arc::new(Folder {
+            path: "C:\\Me\\Documents".into(),
+            name: "Documents".into(),
+        });
+        let names = names.iter().map(|name| name.to_string());
+        let files = names.map(|name| LocalFile::new(documents.clone(), name, false));
+        Arc::new(files.collect())
     }
 
     fn page(pinned: usize, installed: usize, place: &Placement) -> Page {
@@ -933,6 +1027,183 @@ mod tests {
         assert_eq!(page.key(alt_f4), Reaction::Close);
     }
 
+    fn type_in(page: &mut Page, text: &str) {
+        page.state.reset(true);
+        page.edited(true);
+        text.chars().for_each(|c| {
+            page.typed(c);
+        });
+    }
+
+    fn entry(name: &str) -> &'static SystemEntry {
+        let mut entries = CATALOG.iter();
+        entries.find(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn settings_files_and_the_session_are_used_like_apps() {
+        let mut page = page(0, 9, &place(96, 1200, 1.0));
+        type_in(&mut page, "tethering");
+        let hotspot = Choice::System(entry("Mobile hotspot"));
+        assert_eq!(page.key(press(VK_RETURN)), Reaction::Use(hotspot));
+        type_in(&mut page, "lock");
+        let lock = Choice::System(entry("Lock"));
+        assert_eq!(page.key(press(VK_RETURN)), Reaction::Use(lock));
+        page.state.set_files(files(&["Thesis.docx"]));
+        type_in(&mut page, "thesis");
+        let file = Choice::OpenFile("C:\\Me\\Documents\\Thesis.docx".into());
+        assert_eq!(page.key(press(VK_RETURN)), Reaction::Use(file));
+    }
+
+    #[test]
+    fn the_empty_field_tells_what_can_be_found() {
+        let mut page = page(0, 9, &place(96, 1200, 1.0));
+        assert_eq!(page.hint(), "Search apps and settings");
+        page.set_files(Some(Arc::default())); // They are not read yet.
+        assert_eq!(page.hint(), "Search apps, settings and files");
+        page.set_files(None);
+        assert_eq!(page.hint(), "Search apps and settings");
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn restart_and_shut_down_have_to_be_confirmed() {
+        let start = Instant::now();
+        for (query, name) in [("restart", "Restart"), ("power off", "Shut down")] {
+            let mut page = page(0, 9, &place(96, 1200, 1.0));
+            type_in(&mut page, query);
+            let choice = Some(Choice::System(entry(name)));
+            assert_eq!(page.confirm(0, start), None);
+            assert!(page.armed.is_on(0));
+            assert_eq!(
+                page.confirm(0, start + DOUBLE_CLICK / 2),
+                None,
+                "a double click"
+            );
+            assert_eq!(page.confirm(0, start + SECOND), choice);
+            // The key changes what the line says.
+            type_in(&mut page, query);
+            assert!(!page.armed.is_on(0), "another text forgets the first press");
+            assert_eq!(page.key(press(VK_RETURN)), Reaction::Changed);
+            assert!(page.armed.is_on(0));
+        }
+    }
+
+    #[test]
+    fn whatever_else_is_chosen_forgets_the_first_press() {
+        let start = Instant::now();
+        type Leave = fn(&mut Page);
+        let ways: [Leave; 5] = [
+            |page| {
+                page.key(press(VK_DOWN));
+                page.key(press(VK_UP));
+            },
+            |page| {
+                page.moved((5, 5), Some(1));
+                page.moved((6, 6), Some(0));
+            },
+            |page| {
+                page.typed('t');
+                page.key(press(VK_BACK));
+            },
+            |page| page.set_apps(&apps(1), Arc::default()),
+            |page| page.set_files(Some(files(&["Restart.txt"]))),
+        ];
+        for leave in ways {
+            let mut page = page(0, 9, &place(96, 1200, 1.0));
+            type_in(&mut page, "restar");
+            assert_eq!(page.confirm(0, start), None);
+            leave(&mut page);
+            assert_eq!(page.state.selected(), Some(0));
+            assert_eq!(page.confirm(0, start + SECOND), None);
+        }
+    }
+
+    /// Who leans on Enter has not read the question.
+    #[test]
+    fn a_held_enter_confirms_nothing() {
+        let mut page = page(0, 9, &place(96, 1200, 1.0));
+        type_in(&mut page, "restart");
+        let held = KeyPress {
+            is_repeated: true,
+            ..press(VK_RETURN)
+        };
+        assert_eq!(page.key(held), Reaction::Nothing);
+        assert!(!page.armed.is_on(0));
+        page.confirm(0, Instant::now() - SECOND);
+        assert_eq!(page.key(held), Reaction::Nothing);
+        assert!(page.armed.is_on(0));
+    }
+
+    #[test]
+    fn files_stand_below_a_title_of_their_own() {
+        let mut page = page(0, 0, &place(96, 1200, 1.0));
+        page.set_apps(&[], Arc::new(vec![app("Notepad"), app("Notes")]));
+        page.set_files(Some(files(&["Notes.txt", "Nothing.txt"])));
+        type_in(&mut page, "not");
+        let Layout { titles, items, .. } = &page.layout;
+        let names: Vec<_> = titles.iter().map(|(title, _)| *title).collect();
+        assert_eq!(names, ["Files & Folders", "Web"]);
+        assert_eq!(items.len(), page.state.len());
+        let first = page.state.sections()[0].start;
+        assert!(titles[0].1.y >= items[first - 1].bottom());
+        assert!(titles[0].1.bottom() <= items[first].y);
+        assert_eq!(items[first].bottom(), items[first + 1].y);
+        assert!(titles[1].1.bottom() <= items.last().unwrap().y);
+        // The first file is revealed together with the title.
+        page.key(press(VK_END));
+        page.scroll.snap_to(page.scroll.target());
+        assert!(page.layout.bottom - page.scroll.target() <= page.layout.view.bottom() + 0.01);
+    }
+
+    /// Everything that a line can show, over light and dark ink.
+    #[test]
+    fn only_a_line_that_waits_for_its_confirmation_is_red() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::Launcher, Rc::default()).unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        for dpi in [96, 144] {
+            let scale = dpi as f32 / 96.0;
+            let mut page = page(0, 9, &place(dpi, 1200, 1.0));
+            page.set_files(Some(files(&["Restaurants.png"])));
+            type_in(&mut page, "resta");
+            let index = (0..page.state.len()).find(|index| {
+                let item = page.state.item(*index);
+                matches!(item, Some(Item::System(entry)) if entry.name == "Restart")
+            });
+            let index = index.unwrap();
+            page.state.select(Some(index));
+            let px = |dips: f32| (dips * scale).ceil() as u32;
+            let size = (px(page.pane.right()), px(page.pane.bottom()));
+            renderer
+                .resize_surface(&mut surface, size.0, size.1, dpi)
+                .unwrap();
+            let glass = Glass {
+                rect: page.pane,
+                radius: theme::PANE_RADIUS,
+                tint: renderer.style().popover(),
+                rim: Rim::Control,
+            };
+            for ink in [Ink::LIGHT, Ink::DARK] {
+                let mut red = |page: &Page| {
+                    let frame = renderer.pixels(&surface, ink, |canvas| {
+                        page.draw(&mut Painter::new(canvas), &glass);
+                    });
+                    frame.places(|[b, _, r, _]| r.saturating_sub(*b) > 100)
+                };
+                page.armed = Armed::default();
+                assert!(red(&page).is_empty(), "nothing is red at first");
+                page.confirm(index, Instant::now());
+                let red = red(&page);
+                let row = page.layout.items[index].to_px(scale);
+                assert!(!red.is_empty() && red.iter().all(|(x, y)| row.contains(*x, *y)));
+            }
+        }
+    }
+
     /// The launcher may open below the pointer. Enter must not start that app.
     #[test]
     fn a_pointer_that_rests_selects_nothing() {
@@ -987,7 +1258,7 @@ mod tests {
         page.typed('x');
         assert_eq!(page.note(), None, "the web is always there");
         page.state.reset(false);
-        page.typed('x');
+        page.typed('~');
         assert_eq!(page.note(), Some("No results"));
     }
 
@@ -1054,8 +1325,16 @@ mod tests {
         for dpi in [96, 120, 144] {
             let place = place(dpi, 1200, 1.0);
             let installed = Arc::new(apps(50));
+            let files = Some(files(&["4 steps.txt"]));
             launcher
-                .show(&renderer, &place, &apps(3), installed.clone(), true)
+                .show(
+                    &renderer,
+                    &place,
+                    &apps(3),
+                    installed.clone(),
+                    files.clone(),
+                    true,
+                )
                 .unwrap();
             launcher.render(&mut renderer).unwrap();
             let window = launcher.window();
@@ -1071,7 +1350,7 @@ mod tests {
             // Also what is typed is drawn, and stays when the dock changes.
             launcher.typed('4');
             launcher
-                .show(&renderer, &place, &apps(4), installed, true)
+                .show(&renderer, &place, &apps(4), installed, files, true)
                 .unwrap();
             launcher.render(&mut renderer).unwrap();
             assert_ne!(launcher.key(press(VK_RETURN)), Reaction::Nothing);

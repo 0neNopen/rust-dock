@@ -26,64 +26,7 @@ use windows_numerics::Vector2;
 /// Width and height of the grid that the shapes are drawn on.
 pub const GRID: f32 = 24.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Symbol {
-    Launcher,
-    /// Signal strength from 0 to 3.
-    Wifi(u8),
-    WifiOff,
-    Bluetooth,
-    BluetoothOff,
-    /// Loudness from 0 to 3.
-    Volume(u8),
-    VolumeMuted,
-    Brightness,
-    /// The empty case. The caller fills it with `BATTERY_CELL`.
-    Battery,
-    Bolt,
-    Sliders,
-    Screenshot,
-    Settings,
-    /// A cup of coffee.
-    KeepAwake,
-    Lock,
-    Sleep,
-    SignOut,
-    Restart,
-    ShutDown,
-    Chevron,
-    ChevronLeft,
-    ChevronUp,
-    /// An arrow to where one came from.
-    Back,
-    Bell,
-    Search,
-    Check,
-    Play,
-    Pause,
-    Previous,
-    Next,
-    Music,
-    Calculator,
-    /// The web.
-    Globe,
-    Dock,
-    /// A drop of glass.
-    Drop,
-    /// A second display behind the first one.
-    Project,
-    /// The next four show the PC on the left, and the second display on the right.
-    PcScreen,
-    Duplicate,
-    Extend,
-    SecondScreen,
-    /// What can play sound.
-    Speaker,
-    Headphones,
-    Monitor,
-    Microphone,
-    MicrophoneMuted,
-}
+pub use crate::core::symbol::Symbol;
 
 /// The inside of `Symbol::Battery` on the grid: left, top, width and height.
 pub const BATTERY_CELL: [f32; 4] = [4.5, 9.5, 12.5, 5.0];
@@ -133,6 +76,11 @@ const MICROPHONE_CUT: &str = "M 8.7 6.5 V 6.1 A 3.3 3.3 0 0 1 15.3 6.1 V 10.9 \
                               M 18.7 11 A 6.7 6.7 0 0 1 17.28 15.12 \
                               M 5.3 11 A 6.7 6.7 0 0 0 14.94 17.02 \
                               M 12 17.7 V 21 M 8.6 21 H 15.4";
+/// Both edges of the eye and its iris, without the place of the slash.
+const EYE_CUT: &str = "M 3 12 A 9.88 9.88 0 0 1 6.02 8.22 M 8.9 6.7 A 9.88 9.88 0 0 1 21 12 \
+                       A 9.88 9.88 0 0 1 17.98 15.78 M 15.1 17.3 A 9.88 9.88 0 0 1 3 12 \
+                       M 11.37 9.17 A 2.9 2.9 0 0 1 14.83 12.63 \
+                       M 12.63 14.83 A 2.9 2.9 0 0 1 9.17 11.37";
 const SLASH: Part = (Pen::Line, "M 4.2 4.2 L 19.8 19.8");
 /// Two displays side by side, and a window on each of them.
 const DISPLAYS: [&str; 2] = [
@@ -310,11 +258,229 @@ impl Symbol {
                 Line,
                 "R 2.8 4 18.4 12.2 2.4 M 12 16.2 V 19.8 M 8.2 19.8 H 15.8",
             )],
+            Self::Mouse => vec![(Line, "R 6.8 2.9 10.4 18.2 5.2 M 12 6.8 V 9.8")],
+            Self::Keyboard => vec![(
+                Line,
+                "R 2.4 5.8 19.2 12.4 2.6 M 6.4 10 H 6.6 M 10.1 10 H 10.3 M 13.8 10 H 14 \
+                 M 17.4 10 H 17.6 M 8.4 14.2 H 15.6",
+            )],
+            Self::Gamepad => vec![(
+                Line,
+                "M 7.8 6.6 H 16.2 A 4.9 4.9 0 0 1 21 10.8 L 21.55 14.9 A 2.7 2.7 0 0 1 16.75 17 \
+                 L 15.3 15.1 H 8.7 L 7.25 17 A 2.7 2.7 0 0 1 2.45 14.9 L 3 10.8 \
+                 A 4.9 4.9 0 0 1 7.8 6.6 Z M 8.5 9.3 V 12.3 M 7 10.8 H 10 M 14.5 10.8 H 14.7 \
+                 M 17.1 10.8 H 17.3",
+            )],
+            Self::Phone => vec![(Line, "R 6.6 2.6 10.8 18.8 2.8 M 10.8 18 H 13.2")],
+            Self::Laptop => vec![(Line, "R 4.4 4.8 15.2 10.6 2.2 M 2.4 19.2 H 21.6")],
             Self::Microphone => vec![(Line, MICROPHONE)],
             Self::MicrophoneMuted => vec![(Line, MICROPHONE_CUT), SLASH],
+            Self::Eye => vec![(
+                Line,
+                "M 3 12 A 9.88 9.88 0 0 1 21 12 A 9.88 9.88 0 0 1 3 12 Z O 12 12 2.9",
+            )],
+            Self::EyeOff => vec![(Line, EYE_CUT), SLASH],
             Self::Drop => vec![(
                 Line,
                 "M 12 3 L 17.24 11.28 A 6.2 6.2 0 1 1 6.76 11.28 Z",
+            )],
+            Self::Hotspot => vec![
+                (
+                    Line,
+                    "M 8.2 8.2 A 5.4 5.4 0 0 0 8.2 15.8 M 15.8 8.2 \
+                     A 5.4 5.4 0 0 1 15.8 15.8 M 5.4 5.4 \
+                     A 9.34 9.34 0 0 0 5.4 18.6 M 18.6 5.4 \
+                     A 9.34 9.34 0 0 1 18.6 18.6",
+                ),
+                (Fill, "O 12 12 1.7"),
+            ],
+            Self::Airplane => vec![(
+                Line,
+                "M 10.3 9 V 4.6 A 1.7 1.7 0 0 1 13.7 4.6 V 9 L 21 13.6 V 15.6 \
+                 L 13.7 13.3 V 18 L 16 19.8 V 21.2 L 12 20 L 8 21.2 V 19.8 \
+                 L 10.3 18 V 13.3 L 3 15.6 V 13.6 Z",
+            )],
+            Self::Shield => vec![(
+                Line,
+                "M 12 2.8 L 19.6 5.6 V 11.4 A 10.4 10.4 0 0 1 12 21.2 \
+                 A 10.4 10.4 0 0 1 4.4 11.4 V 5.6 Z",
+            )],
+            Self::Key => vec![(
+                Line,
+                "O 7.9 16.1 4.4 M 11 13 L 19.8 4.2 M 16.4 7.6 L 19.2 10.4 \
+                 M 13.2 10.8 L 15.2 12.8",
+            )],
+            Self::Ethernet => vec![(
+                Line,
+                "R 8.8 3 6.4 5.6 1.4 R 3 15.4 6.4 5.6 1.4 \
+                 R 14.6 15.4 6.4 5.6 1.4 M 12 8.6 V 12 M 6.2 15.4 V 13.4 \
+                 A 1.4 1.4 0 0 1 7.6 12 H 16.4 A 1.4 1.4 0 0 1 17.8 13.4 V 15.4",
+            )],
+            Self::Activity => vec![(
+                Line,
+                "R 2.8 4 18.4 16 2.8 M 6 12.4 H 8.4 L 10.4 8 L 13.6 16 \
+                 L 15.6 12.4 H 18",
+            )],
+            Self::Cast => vec![
+                (
+                    Line,
+                    "M 3 8.6 V 6.9 A 2.4 2.4 0 0 1 5.4 4.5 H 18.6 \
+                     A 2.4 2.4 0 0 1 21 6.9 V 17.1 A 2.4 2.4 0 0 1 18.6 19.5 \
+                     H 14.2 M 3 12 A 7.5 7.5 0 0 1 10.5 19.5 M 3 15.6 \
+                     A 3.9 3.9 0 0 1 6.9 19.5",
+                ),
+                (Fill, "O 3.8 18.7 1.1"),
+            ],
+            Self::Printer => vec![(
+                Line,
+                "M 6.8 8.4 V 3.4 H 17.2 V 8.4 M 6.8 17.2 H 5.2 \
+                 A 2.2 2.2 0 0 1 3 15 V 10.6 A 2.2 2.2 0 0 1 5.2 8.4 H 18.8 \
+                 A 2.2 2.2 0 0 1 21 10.6 V 15 A 2.2 2.2 0 0 1 18.8 17.2 H 17.2 \
+                 M 6.8 13.8 H 17.2 V 20.6 H 6.8 Z",
+            )],
+            Self::Camera => vec![(
+                Line,
+                "M 8.2 6.8 L 9.6 4.6 H 14.4 L 15.8 6.8 H 18.4 \
+                 A 2.6 2.6 0 0 1 21 9.4 V 16.8 A 2.6 2.6 0 0 1 18.4 19.4 H 5.6 \
+                 A 2.6 2.6 0 0 1 3 16.8 V 9.4 A 2.6 2.6 0 0 1 5.6 6.8 Z \
+                 O 12 13 3.5",
+            )],
+            Self::Touchpad => vec![(Line, "R 2.8 4.6 18.4 14.8 2.6 M 2.8 15 H 21.2 M 12 15 V 19.4")],
+            Self::Pen => vec![(
+                Line,
+                "M 4 20 L 5.2 15.2 L 16.2 4.2 A 2.2 2.2 0 0 1 19.3 4.2 \
+                 L 19.8 4.7 A 2.2 2.2 0 0 1 19.8 7.8 L 8.8 18.8 Z M 13.8 6.6 \
+                 L 17.4 10.2",
+            )],
+            Self::Usb => vec![(
+                Line,
+                "R 6.6 10 10.8 11.2 2.4 M 8.8 10 V 3.2 H 15.2 V 10 M 10.9 6.6 \
+                 H 11.1 M 12.9 6.6 H 13.1",
+            )],
+            Self::Chip => vec![(
+                Line,
+                "R 6.2 6.2 11.6 11.6 2 R 9.9 9.9 4.2 4.2 0.8 M 9.4 2.8 V 6.2 \
+                 M 14.6 2.8 V 6.2 M 9.4 17.8 V 21.2 M 14.6 17.8 V 21.2 \
+                 M 2.8 9.4 H 6.2 M 2.8 14.6 H 6.2 M 17.8 9.4 H 21.2 M 17.8 14.6 \
+                 H 21.2",
+            )],
+            Self::Focus => vec![
+                (Line, "O 12 12 9 O 12 12 4.7"),
+                (Fill, "O 12 12 1.4"),
+            ],
+            Self::Drive => vec![
+                (
+                    Line,
+                    "R 2.8 12.4 18.4 7 2.2 M 3.4 13 L 6.1 5.9 \
+                     A 2.2 2.2 0 0 1 8.1 4.6 H 15.9 A 2.2 2.2 0 0 1 17.9 5.9 \
+                     L 20.6 13",
+                ),
+                (Fill, "O 17 15.9 1.1"),
+            ],
+            Self::Panes => vec![(Line, "R 2.8 4 18.4 16 2.6 M 12 4 V 20 M 12 12 H 21.2")],
+            Self::Wrench => vec![(
+                Line,
+                "M 17.6 3.9 A 5.2 5.2 0 0 0 10.9 10.8 L 4.3 17.4 \
+                 A 1.63 1.63 0 0 0 6.6 19.7 L 13.2 13.1 \
+                 A 5.2 5.2 0 0 0 20.1 6.4 L 16.8 9.7 L 14.3 7.2 Z",
+            )],
+            Self::History => vec![(
+                Line,
+                "M 4.4 8.3 A 8.4 8.4 0 1 1 3.7 13.2 M 3.6 4 V 8.4 H 8 M 12 7.6 \
+                 V 12.4 L 15.2 14.2",
+            )],
+            Self::Clipboard => vec![(
+                Line,
+                "M 8.8 4.6 H 7.6 A 2.6 2.6 0 0 0 5 7.2 V 18.4 \
+                 A 2.6 2.6 0 0 0 7.6 21 H 16.4 A 2.6 2.6 0 0 0 19 18.4 V 7.2 \
+                 A 2.6 2.6 0 0 0 16.4 4.6 H 15.2 R 8.8 2.8 6.4 3.6 1.2 \
+                 M 8.6 11.6 H 15.4 M 8.6 15.6 H 13",
+            )],
+            Self::Info => vec![
+                (Line, "O 12 12 9 M 12 11.2 V 16.4"),
+                (Fill, "O 12 7.9 1.15"),
+            ],
+            Self::Update => vec![(
+                Line,
+                "M 4.2 10.6 A 8 8 0 0 1 18.6 7.6 M 18.9 3.4 V 7.8 H 14.5 \
+                 M 19.8 13.4 A 8 8 0 0 1 5.4 16.4 M 5.1 20.6 V 16.2 H 9.5",
+            )],
+            Self::List => vec![
+                (Line, "M 9 6 H 20.4 M 9 12 H 20.4 M 9 18 H 20.4"),
+                (Fill, "O 4.7 6 1.4 O 4.7 12 1.4 O 4.7 18 1.4"),
+            ],
+            Self::Blocks => vec![(
+                Line,
+                "R 3.4 3.4 7.2 7.2 2 R 3.4 13.4 7.2 7.2 2 R 13.4 13.4 7.2 7.2 2 \
+                 M 17 3.6 V 10.4 M 13.6 7 H 20.4",
+            )],
+            Self::Brush => vec![(
+                Line,
+                "M 9.6 12.4 L 17.9 3.9 A 1.77 1.77 0 0 1 20.4 6.4 L 11.9 14.7 \
+                 M 9.6 12.4 A 3.9 3.9 0 0 0 5.2 16.6 A 3.6 3.6 0 0 1 3.2 19.8 \
+                 A 6.8 6.8 0 0 0 8 20.9 A 4 4 0 0 0 11.9 14.7 Z",
+            )],
+            Self::Picture => vec![(
+                Line,
+                "R 2.8 4.2 18.4 15.6 2.8 O 8.2 9.4 1.7 M 4 18.4 L 9 13.4 \
+                 L 11.8 15.8 L 16 11.6 L 20.8 16.2",
+            )],
+            Self::Letters => vec![(
+                Line,
+                "M 2.8 18.4 L 7.6 5.8 L 12.4 18.4 M 4.4 14.2 H 10.8 \
+                 O 17.4 15.3 3.1 M 20.5 11.8 V 18.4",
+            )],
+            Self::User => vec![(Line, "O 12 7.8 4.3 M 4.2 20.6 A 8 8 0 0 1 19.8 20.6")],
+            Self::Mail => vec![(Line, "R 2.8 5 18.4 14 2.6 M 3.8 7 L 12 13.2 L 20.2 7")],
+            Self::Clock => vec![(Line, "O 12 12 9 M 12 6.8 V 12.2 L 15.6 14.4")],
+            Self::Person => vec![
+                (
+                    Line,
+                    "O 12 12 9 M 7.6 10 L 12 11 L 16.4 10 M 12 11 V 13.4 \
+                     L 9.7 17.4 M 12 13.4 L 14.3 17.4",
+                ),
+                (Fill, "O 12 7.3 1.35"),
+            ],
+            Self::Pointer => vec![(Line, "M 5 4 L 19.6 10.2 L 13.2 13.2 L 10.2 19.6 Z")],
+            Self::Contrast => vec![
+                (Line, "O 12 12 9"),
+                (Fill, "M 12 3 A 9 9 0 0 1 12 21 Z"),
+            ],
+            Self::Captions => vec![(
+                Line,
+                "R 2.8 4.8 18.4 14.4 2.8 M 6.6 15.2 H 11.4 M 14.2 15.2 H 17.4 \
+                 M 6.6 11.4 H 8.4 M 11.2 11.4 H 17.4",
+            )],
+            Self::Pin => vec![(
+                Line,
+                "M 12 21.2 L 6.4 13.6 A 7 7 0 1 1 17.6 13.6 Z O 12 9.4 2.5",
+            )],
+            Self::Terminal => vec![(
+                Line,
+                "R 2.8 4 18.4 16 2.8 M 7 9 L 10.2 12 L 7 15 M 12.6 15.4 H 17",
+            )],
+            Self::Folder => vec![(
+                Line,
+                "M 3 17 V 7.2 A 2.4 2.4 0 0 1 5.4 4.8 H 8.9 L 11.2 7.2 H 18.6 \
+                 A 2.4 2.4 0 0 1 21 9.6 V 17 A 2.4 2.4 0 0 1 18.6 19.4 H 5.4 \
+                 A 2.4 2.4 0 0 1 3 17 Z",
+            )],
+            Self::File => vec![(
+                Line,
+                "M 13.4 2.8 H 7.4 A 2.4 2.4 0 0 0 5 5.2 V 18.8 \
+                 A 2.4 2.4 0 0 0 7.4 21.2 H 16.6 A 2.4 2.4 0 0 0 19 18.8 V 8.4 \
+                 Z M 13.4 2.8 V 8.4 H 19 M 8.8 12.8 H 15.2 M 8.8 16.6 H 13",
+            )],
+            Self::Bin => vec![(
+                Line,
+                "M 3.8 6.6 H 20.2 M 9 6.4 V 4.8 A 1.8 1.8 0 0 1 10.8 3 H 13.2 \
+                 A 1.8 1.8 0 0 1 15 4.8 V 6.4 M 5.8 6.8 L 6.8 18.8 \
+                 A 2.4 2.4 0 0 0 9.2 21 H 14.8 A 2.4 2.4 0 0 0 17.2 18.8 \
+                 L 18.2 6.8 M 10.2 10.8 V 16.6 M 13.8 10.8 V 16.6",
+            )],
+            Self::Moon => vec![(
+                Line,
+                "M 20 14.3 A 8.5 8.5 0 1 1 9.7 4 A 7.3 7.3 0 0 0 20 14.3 Z",
             )],
         }
     }
@@ -534,7 +700,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 52] = [
+    pub(crate) const ALL: [Symbol; 98] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -584,8 +750,54 @@ pub(crate) mod tests {
         Symbol::Speaker,
         Symbol::Headphones,
         Symbol::Monitor,
+        Symbol::Mouse,
+        Symbol::Keyboard,
+        Symbol::Gamepad,
+        Symbol::Phone,
+        Symbol::Laptop,
         Symbol::Microphone,
         Symbol::MicrophoneMuted,
+        Symbol::Eye,
+        Symbol::EyeOff,
+        Symbol::Hotspot,
+        Symbol::Airplane,
+        Symbol::Shield,
+        Symbol::Key,
+        Symbol::Ethernet,
+        Symbol::Activity,
+        Symbol::Cast,
+        Symbol::Printer,
+        Symbol::Camera,
+        Symbol::Touchpad,
+        Symbol::Pen,
+        Symbol::Usb,
+        Symbol::Chip,
+        Symbol::Focus,
+        Symbol::Drive,
+        Symbol::Panes,
+        Symbol::Wrench,
+        Symbol::History,
+        Symbol::Clipboard,
+        Symbol::Info,
+        Symbol::Update,
+        Symbol::List,
+        Symbol::Blocks,
+        Symbol::Brush,
+        Symbol::Picture,
+        Symbol::Letters,
+        Symbol::User,
+        Symbol::Mail,
+        Symbol::Clock,
+        Symbol::Person,
+        Symbol::Pointer,
+        Symbol::Contrast,
+        Symbol::Captions,
+        Symbol::Pin,
+        Symbol::Terminal,
+        Symbol::Folder,
+        Symbol::File,
+        Symbol::Bin,
+        Symbol::Moon,
         // Beyond the top of the scale.
         Symbol::Volume(9),
     ];
@@ -691,6 +903,7 @@ pub(crate) mod tests {
             (Symbol::Wifi(3), Symbol::WifiOff),
             (Symbol::Bluetooth, Symbol::BluetoothOff),
             (Symbol::Microphone, Symbol::MicrophoneMuted),
+            (Symbol::Eye, Symbol::EyeOff),
         ] {
             assert!(!on.parts().contains(&SLASH));
             let parts = off.parts();

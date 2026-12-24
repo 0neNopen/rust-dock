@@ -53,9 +53,20 @@ launcher_hotkey = "Alt+Space"
 power_menu_hotkey = "Alt+X"
 project_hotkey = "Alt+P"
 
+# Lets the Windows key alone and Win+S open the launcher of the dock instead of Start and
+# Search, Win+X the power menu, Win+P the projection and Win+A the Control Center. Every
+# other shortcut stays with Windows. This needs a keyboard hook, which looks at nothing
+# else, stores nothing and rests while an app fills the screen. Turn it off if the
+# anti-cheat of a game objects.
+intercept_win_key = false
+
 # Where the launcher can search the web for what is typed: "google", "bing",
 # "duckduckgo" or "off". Nothing is sent before that is chosen.
 launcher_web_search = "google"
+
+# Lets the launcher also find files and folders: those on the desktop, in Downloads and in
+# Documents, and one level below. It looks at them only when it opens.
+launcher_search_files = true
 
 # The island on the right side: "attached" to the dock behind a divider, or
 # "detached" as its own pill. It holds up to three buttons: the hidden tray icons,
@@ -213,8 +224,10 @@ pub struct Config {
     pub enable_launcher: bool,
     pub launcher_hotkey: String,
     pub launcher_web_search: WebSearch,
+    pub launcher_search_files: bool,
     pub power_menu_hotkey: String,
     pub project_hotkey: String,
+    pub intercept_win_key: bool,
     pub control_pill_style: ControlPillStyle,
     pub show_tray_button: bool,
     pub enable_control_center: bool,
@@ -242,8 +255,10 @@ impl Default for Config {
             enable_launcher: true,
             launcher_hotkey: "Alt+Space".into(),
             launcher_web_search: WebSearch::default(),
+            launcher_search_files: true,
             power_menu_hotkey: "Alt+X".into(),
             project_hotkey: "Alt+P".into(),
+            intercept_win_key: false,
             control_pill_style: ControlPillStyle::default(),
             show_tray_button: true,
             enable_control_center: true,
@@ -310,8 +325,10 @@ impl Config {
                 string("launcher_web_search"),
                 defaults.launcher_web_search,
             ),
+            launcher_search_files: flag("launcher_search_files", defaults.launcher_search_files),
             power_menu_hotkey: text("power_menu_hotkey", defaults.power_menu_hotkey),
             project_hotkey: text("project_hotkey", defaults.project_hotkey),
+            intercept_win_key: flag("intercept_win_key", defaults.intercept_win_key),
             control_pill_style: choice(string("control_pill_style"), defaults.control_pill_style),
             show_tray_button: flag("show_tray_button", defaults.show_tray_button),
             enable_control_center: flag("enable_control_center", defaults.enable_control_center),
@@ -351,8 +368,10 @@ impl Config {
                 "launcher_web_search",
                 text(self.launcher_web_search.as_str()),
             ),
+            ("launcher_search_files", flag(self.launcher_search_files)),
             ("power_menu_hotkey", text(&self.power_menu_hotkey)),
             ("project_hotkey", text(&self.project_hotkey)),
+            ("intercept_win_key", flag(self.intercept_win_key)),
             ("control_pill_style", text(self.control_pill_style.as_str())),
             ("show_tray_button", flag(self.show_tray_button)),
             ("enable_control_center", flag(self.enable_control_center)),
@@ -530,8 +549,10 @@ text_color_mode = "dark"
 enable_launcher = false
 launcher_hotkey = "Ctrl+Alt+K"
 launcher_web_search = "duckduckgo"
+launcher_search_files = false
 power_menu_hotkey = "Ctrl+Shift+X"
 project_hotkey = ""
+intercept_win_key = true
 control_pill_style = "detached"
 show_tray_button = false
 enable_control_center = false
@@ -558,8 +579,10 @@ debug_log = true
             enable_launcher: false,
             launcher_hotkey: "Ctrl+Alt+K".into(),
             launcher_web_search: WebSearch::DuckDuckGo,
+            launcher_search_files: false,
             power_menu_hotkey: "Ctrl+Shift+X".into(),
             project_hotkey: String::new(),
+            intercept_win_key: true,
             control_pill_style: ControlPillStyle::Detached,
             show_tray_button: false,
             enable_control_center: false,
@@ -609,6 +632,8 @@ debug_log = true
         assert!(config.show_hardware_osd);
         assert_eq!(config.launcher_hotkey, "Alt+Space");
         assert_eq!(config.launcher_web_search, WebSearch::Google);
+        assert!(config.launcher_search_files);
+        assert!(!config.intercept_win_key, "nobody asked for a hook");
         assert_eq!(config.power_menu_hotkey, "Alt+X");
         assert_eq!(config.project_hotkey, "Alt+P");
     }

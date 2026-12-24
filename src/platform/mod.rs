@@ -3,6 +3,7 @@
 pub mod audio_events;
 pub mod audio_mixer;
 pub mod audio_wave;
+pub mod bluetooth_devices;
 pub mod clipboard;
 pub mod clock;
 pub mod display_project;
@@ -12,21 +13,24 @@ pub mod fullscreen;
 pub mod hotkeys;
 pub mod icons;
 pub mod launcher_index;
+pub mod local_files;
 pub mod media;
 pub mod power;
 pub mod system_controls;
 pub mod taskbar;
 pub mod tray;
 pub mod wifi_scan;
+pub mod win_key;
 pub mod win_tracker;
 pub mod window;
 pub mod worker;
 
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::sync::Once;
 use std::time::Duration;
 
-use windows::core::{Result, PWSTR};
+use windows::core::{Result, GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -34,6 +38,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, SetProcessWorkingSetSize,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
 
 use crate::core::events::WindowId;
@@ -52,6 +57,15 @@ pub fn window_id(hwnd: HWND) -> WindowId {
 /// A NUL-terminated UTF-16 copy of `text`.
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+/// A folder with a purpose, such as Downloads, wherever the user has moved it.
+pub fn known_folder(id: &GUID) -> Option<PathBuf> {
+    // SAFETY: the string is owned by the caller.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        Some(PathBuf::from(win_tracker::take_shell_string(path)))
+    }
 }
 
 /// The text before the first NUL.

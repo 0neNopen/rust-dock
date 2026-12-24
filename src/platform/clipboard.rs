@@ -11,6 +11,9 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_INSERT, VK_V};
+
+use crate::core::events::KeyPress;
 
 /// Memory that the clipboard can take over.
 struct Memory(HGLOBAL);
@@ -97,6 +100,12 @@ pub fn set_text(owner: HWND, text: &str) -> Result<()> {
     }
     std::mem::forget(memory);
     Ok(())
+}
+
+/// Whether this key inserts what is on the clipboard.
+pub fn is_paste(press: KeyPress) -> bool {
+    let code = VIRTUAL_KEY(press.code);
+    (code == VK_V && press.ctrl && !press.alt && !press.shift) || (code == VK_INSERT && press.shift)
 }
 
 /// `None` if there is no text.

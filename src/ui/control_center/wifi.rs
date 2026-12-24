@@ -7,6 +7,7 @@ use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::Painter;
 
 use super::page::{row_button, row_parts, Note, Pointer, Row, Rows};
+use super::prompt::{self, Prompt};
 use super::Control;
 
 const ROW: f32 = 44.0;
@@ -17,6 +18,8 @@ enum State {
     Connected,
     Connecting,
     Failed,
+    /// It did not take the password that was typed.
+    Refused,
     Saved,
     Open,
     /// Only the user knows its password.
@@ -29,9 +32,10 @@ impl State {
         match network {
             _ if is(activity.connecting) => Self::Connecting,
             network if network.is_connected => Self::Connected,
+            network if is(activity.failed) && network.needs_password() => Self::Refused,
             _ if is(activity.failed) => Self::Failed,
             network if network.profile.is_some() => Self::Saved,
-            network if !network.is_secured => Self::Open,
+            network if !network.is_secured() => Self::Open,
             _ => Self::Locked,
         }
     }
@@ -41,19 +45,20 @@ impl State {
             Self::Connected => Some("Connected"),
             Self::Connecting => Some("Connecting…"),
             Self::Failed => Some("Can’t connect"),
+            Self::Refused => Some(prompt::CHECK),
             Self::Saved => Some("Saved"),
             Self::Open => Some("Open"),
             Self::Locked => None,
         }
     }
 
-    /// What the button of the row does. Windows asks for passwords in its settings.
+    /// What the button of the row does.
     fn button(self) -> &'static str {
         match self {
             Self::Connected => "Disconnect",
             Self::Connecting => "Cancel",
             Self::Failed | Self::Saved | Self::Open => "Connect",
-            Self::Locked => "Connect…",
+            Self::Refused | Self::Locked => "Connect…",
         }
     }
 
@@ -67,9 +72,20 @@ impl State {
 struct NetworkRow<'a> {
     network: &'a Nearby,
     state: State,
+    /// Asks for the password in this row.
+    prompt: Option<&'a Prompt>,
 }
 
-impl NetworkRow<'_> {
+impl<'a> NetworkRow<'a> {
+    /// The usual part of the row. An open one goes on below it.
+    fn head(row: &RectF, s: f32) -> RectF {
+        RectF::new(row.x, row.y, row.w, ROW * s)
+    }
+
+    fn open_prompt(&self) -> Option<&'a Prompt> {
+        self.prompt.filter(|prompt| prompt.is_open())
+    }
+
     fn control(&self) -> Control {
         if self.state.is_in_use() {
             Control::Disconnect
@@ -81,14 +97,18 @@ impl NetworkRow<'_> {
 
 impl Row for NetworkRow<'_> {
     fn height(&self, _: f32) -> f32 {
-        ROW
+        ROW + self.prompt.map_or(0.0, Prompt::height)
     }
 
     fn parts(&self, row: &RectF, s: f32) -> Vec<(Control, RectF)> {
+        let head = Self::head(row, s);
+        if let Some(prompt) = self.open_prompt() {
+            return prompt.controls(&head, s);
+        }
         let area = if self.state.is_in_use() {
-            row_button(row, s)
+            row_button(&head, s)
         } else {
-            *row
+            head
         };
         vec![(self.control(), area)]
     }
@@ -97,6 +117,22 @@ impl Row for NetworkRow<'_> {
         const LOCK: f32 = 15.0;
         let (s, ink) = (painter.s, painter.ink);
         let (network, state) = (self.network, self.state);
+        let whole = row;
+        let row = &Self::head(row, s);
+        let mut detail = state.detail();
+        if let Some(prompt) = self.prompt {
+            let area = painter.canvas.on_pixels(whole);
+            painter.canvas.clipped(&area, |canvas| {
+                canvas.faded(prompt.opacity(), |canvas| {
+                    let painter = &mut Painter::new(canvas);
+                    painter.highlight_row(&area, false);
+                    prompt.draw(painter, row, pointer);
+                });
+            });
+        }
+        if let Some(prompt) = self.open_prompt() {
+            detail = Some(prompt.hint(state == State::Refused));
+        }
         let on = pointer.on(self.control());
         let button = row_button(row, s);
         if let Some(is_pressed) = on.filter(|_| !state.is_in_use()) {
@@ -109,7 +145,7 @@ impl Row for NetworkRow<'_> {
         } else {
             row.right() - 18.0 * s
         };
-        let shows_lock = network.is_secured && (state.is_in_use() || !has_button);
+        let shows_lock = network.is_secured() && (state.is_in_use() || !has_button);
         let end = if has_button {
             row.right() - button.x
         } else {
@@ -119,7 +155,7 @@ impl Row for NetworkRow<'_> {
         let parts = row_parts(row, end, s);
         let symbol = Symbol::Wifi(network.signal);
         painter.row_badge(symbol, &parts.badge, state == State::Connected);
-        painter.row_text(&parts, &network.name, state.detail());
+        painter.row_text(&parts, &network.name, detail);
         if shows_lock {
             let square = painter.square(lock, row.center_y(), LOCK);
             painter.canvas.symbol(Symbol::Lock, &square, ink.quiet);
@@ -135,7 +171,16 @@ fn note(note: Note) -> Rows<'static> {
     vec![Box::new(note)]
 }
 
-pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report) -> Rows<'a> {
+/// Whether the network whose password is asked for has a row.
+pub(super) fn has_row_for(prompt: &Prompt, status: &SystemStatus, report: &Report) -> bool {
+    let Networks::Found(networks) = &report.networks else {
+        return false;
+    };
+    let is_listed = networks.iter().any(|network| prompt.is_in(network.ssid));
+    status.wifi != Radio::Off && is_listed
+}
+
+pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report, prompt: &'a Prompt) -> Rows<'a> {
     if status.wifi == Radio::Off {
         return note(Note::new(Symbol::WifiOff, "Wi-Fi is off"));
     }
@@ -167,6 +212,7 @@ pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report) -> Rows<'a> {
         Box::new(NetworkRow {
             network,
             state: State::of(network, &report.activity),
+            prompt: Some(prompt).filter(|prompt| prompt.is_in(network.ssid)),
         })
     };
     networks.iter().map(row).collect()
@@ -175,6 +221,7 @@ pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report) -> Rows<'a> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::core::password::Security;
     use crate::platform::wifi_scan::Ssid;
 
     pub(crate) fn ssid(name: &str) -> Ssid {
@@ -187,7 +234,7 @@ pub(super) mod tests {
             ssid: ssid(name),
             name: name.to_owned(),
             signal: 2,
-            is_secured: true,
+            security: Security::Wpa2,
             is_connected: false,
             profile: None,
             quality: 50,
@@ -209,7 +256,11 @@ pub(super) mod tests {
     }
 
     /// Small texts, and how wide they may be.
-    pub(crate) const TEXTS: [(&str, f32); 6] = [
+    pub(crate) const TEXTS: [(&str, f32); 9] = [
+        ("Enter the password", 240.0),
+        ("8 to 63 characters", 240.0),
+        // Beside the button of the row.
+        (prompt::CHECK, 180.0),
         ("Disconnect", 68.0),
         ("Cancel", 68.0),
         ("Connect", 68.0),
@@ -235,7 +286,7 @@ pub(super) mod tests {
             ..saved("Home")
         };
         let cafe = Nearby {
-            is_secured: false,
+            security: Security::Open,
             ..network("Cafe")
         };
         let idle = Activity::default();
@@ -259,13 +310,86 @@ pub(super) mod tests {
         assert_eq!(State::of(&cafe, &busy), State::Failed);
     }
 
+    /// Windows has forgotten the password that was wrong, so it is asked for again.
+    #[test]
+    fn after_a_wrong_password_the_row_says_what_to_check() {
+        let activity = Activity {
+            failed: Some(ssid("Far")),
+            ..Activity::default()
+        };
+        let state = State::of(&network("Far"), &activity);
+        assert_eq!(state, State::Refused);
+        assert_eq!(state.detail(), Some("Check the password"));
+        assert_eq!(state.button(), "Connect…");
+        // The one that Windows knows may still be right.
+        assert_eq!(State::of(&saved("Far"), &activity), State::Failed);
+    }
+
+    #[test]
+    fn only_the_row_of_the_network_opens() {
+        let (on, report) = (
+            status(Radio::On),
+            found(vec![saved("Home"), network("Far"), network("Farther")]),
+        );
+        let mut prompt = Prompt::default();
+        let heights = |prompt: &Prompt| {
+            let rows = rows(&on, &report, prompt);
+            rows.iter().map(|row| row.height(200.0)).collect::<Vec<_>>()
+        };
+        assert_eq!(heights(&prompt), [44.0; 3]);
+        assert!(!has_row_for(&prompt, &on, &report));
+        prompt.open(&network("Far"));
+        (0..200).for_each(|_| prompt.tick(0.016));
+        assert_eq!(heights(&prompt), [44.0, 44.0 + prompt.height(), 44.0]);
+        assert!(has_row_for(&prompt, &on, &report));
+
+        let row = RectF::new(6.0, 58.0, 336.0, 44.0 + prompt.height());
+        let rows_now = rows(&on, &report, &prompt);
+        let known = |index: usize| -> Vec<Control> {
+            let parts = rows_now[index].parts(&row, 1.0).into_iter();
+            parts.map(|(control, _)| control).collect()
+        };
+        assert_eq!(known(0), [Control::Network(ssid("Home"))]);
+        assert_eq!(known(1).len(), 3);
+        assert!(!known(1).contains(&Control::Network(ssid("Far"))));
+        for (control, area) in rows_now[1].parts(&row, 1.0) {
+            assert!(
+                area.y >= 58.0 + 44.0 && area.bottom() < row.bottom(),
+                "{control:?}"
+            );
+        }
+        drop(rows_now);
+        // While it closes, a click on its usual part opens it again.
+        prompt.close();
+        let parts = rows(&on, &report, &prompt)[1].parts(&row, 1.0);
+        let head = RectF::new(6.0, 58.0, 336.0, 44.0);
+        assert_eq!(parts, [(Control::Network(ssid("Far")), head)]);
+    }
+
+    #[test]
+    fn a_password_needs_a_network_that_is_there() {
+        let mut prompt = Prompt::default();
+        prompt.open(&network("Far"));
+        let has_row = |wifi, report: &Report| has_row_for(&prompt, &status(wifi), report);
+        let report = found(vec![network("Far")]);
+        assert!(has_row(Radio::On, &report));
+        assert!(!has_row(Radio::Off, &report));
+        assert!(!has_row(Radio::On, &found(vec![network("Farther")])));
+        assert!(!has_row(Radio::On, &Report::default()));
+    }
+
     /// The network that is in use must not go away with a careless click.
     #[test]
     fn only_the_button_leaves_the_network_in_use() {
         let row = RectF::new(6.0, 58.0, 336.0, 44.0);
         let part = |network: &Nearby, activity: &Activity| {
             let state = State::of(network, activity);
-            let parts = NetworkRow { network, state }.parts(&row, 1.0);
+            let row_of = NetworkRow {
+                network,
+                state,
+                prompt: None,
+            };
+            let parts = row_of.parts(&row, 1.0);
             let [part] = parts.try_into().unwrap();
             part
         };
@@ -292,7 +416,8 @@ pub(super) mod tests {
     #[test]
     fn an_empty_list_says_why() {
         let titles = |wifi, report: &Report| {
-            let rows = rows(&status(wifi), report);
+            let prompt = Prompt::default();
+            let rows = rows(&status(wifi), report, &prompt);
             assert_eq!(rows.len(), 1);
             let room = RectF::new(6.0, 58.0, 336.0, 148.0);
             assert_eq!(rows[0].height(room.h), room.h);
@@ -314,7 +439,8 @@ pub(super) mod tests {
     #[test]
     fn every_network_has_a_row_in_the_same_order() {
         let report = found(vec![saved("Home"), network("Far"), network("Farther")]);
-        let rows = rows(&status(Radio::On), &report);
+        let prompt = Prompt::default();
+        let rows = rows(&status(Radio::On), &report, &prompt);
         let row = RectF::new(0.0, 0.0, 336.0, 44.0);
         let controls: Vec<_> = rows.iter().map(|r| r.parts(&row, 1.0)[0].0).collect();
         let expected = ["Home", "Far", "Farther"].map(|name| Control::Network(ssid(name)));

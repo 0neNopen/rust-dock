@@ -26,16 +26,18 @@ use rust_dock::core::dock_state::{
     DockItem, DockPhase, DockState, DockTarget, Popover, RunningWindow, ICON_REST,
 };
 use rust_dock::core::events::{
-    AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WindowId,
+    AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WinKey, WindowId,
 };
 use rust_dock::core::geometry::{RectF, RectPx};
 use rust_dock::core::mixer_state::{MixerChange, MixerState};
 use rust_dock::core::osd::{Notice, Notices, SHOWN_FOR};
 use rust_dock::core::settings_state::Tab;
 use rust_dock::core::spectrum::{Ripple, Stage};
+use rust_dock::core::system_catalog::{Action, SystemEntry, RUN_DIALOG};
 use rust_dock::dock_store::{app_key, DockStore, PinnedApp};
 use rust_dock::platform::audio_mixer::AudioMixer;
 use rust_dock::platform::audio_wave::AudioWave;
+use rust_dock::platform::bluetooth_devices::{self, BluetoothDevices, Devices};
 use rust_dock::platform::clipboard;
 use rust_dock::platform::clock;
 use rust_dock::platform::display_project::DisplaySwitch;
@@ -45,6 +47,7 @@ use rust_dock::platform::fullscreen::{foreground_kind, probe_foreground, Foregro
 use rust_dock::platform::hotkeys::{KeyWatch, Shortcuts, Watched};
 use rust_dock::platform::icons::{IconRequest, IconWorker};
 use rust_dock::platform::launcher_index::{AppList, LauncherIndex};
+use rust_dock::platform::local_files::{FileList, LocalFiles};
 use rust_dock::platform::media::{Media, MediaCommand, MediaWatch};
 use rust_dock::platform::power::{self, PowerWatch};
 use rust_dock::platform::system_controls::{
@@ -52,7 +55,8 @@ use rust_dock::platform::system_controls::{
 };
 use rust_dock::platform::taskbar::{self, TaskbarGuard};
 use rust_dock::platform::tray::{self, TrayIcon, TrayMenuState};
-use rust_dock::platform::wifi_scan::{self, Nearby, Networks, Ssid, WifiScan};
+use rust_dock::platform::wifi_scan::{self, Networks, Ssid, WifiScan};
+use rust_dock::platform::win_key::WinKeyHook;
 use rust_dock::platform::win_tracker::{self, WinEventHooks, WindowTracker};
 use rust_dock::platform::window::{
     cursor_position, dock_canvas_rect, primary_monitor, EventQueue, MonitorInfo, OutsideClickWatch,
@@ -87,11 +91,10 @@ const REFRESH_DELAY_MS: u32 = 50;
 const GEOMETRY_DELAY_MS: u32 = 80;
 /// The settings are written when they have not changed for this long.
 const SAVE_DELAY_MS: u32 = 300;
+/// How long more messages may come in before their picture is drawn.
+const LONGEST_BATCH: Duration = Duration::from_millis(8);
 /// Windows leaves this much space around the hidden tray icons, in DIPs.
 const TRAY_MARGIN: f32 = 12.0;
-
-/// The dialog of Windows that runs a command.
-const RUN_DIALOG: &str = "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}";
 
 /// `None` when another instance is already running.
 fn acquire_single_instance() -> Option<OwnedHandle> {
@@ -144,6 +147,7 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         taskbar::restore_taskbar();
+        flyout::repair();
         tracing::error!("{info}");
         default_hook(info);
     }));
@@ -170,13 +174,22 @@ struct App {
     displays: Option<DisplaySwitch>,
     /// Only while its page of the Control Center is open.
     wifi: Option<WifiScan>,
+    /// The same after its page was closed, until it is known whether a new password
+    /// works. Somebody has to take back a wrong one.
+    joining: Option<WifiScan>,
+    /// Only while the page with the paired devices is open.
+    bluetooth: Option<BluetoothDevices>,
     /// The same for the page with the outputs and the apps.
     mixer: Option<AudioMixer>,
     /// Only while its wave can be seen on the dock. See `Stage`.
     wave: Option<AudioWave>,
+    /// Only while the settings want the pill for the keys. Then Windows' own is hidden.
+    flyout_guard: Option<flyout::Guard>,
     /// Only while the settings want the wave, or to see what the keys change.
     power_watch: Option<PowerWatch>,
     launcher_index: LauncherIndex,
+    /// From the first time that the launcher opens, if the settings allow it.
+    local_files: Option<LocalFiles>,
     icon_worker: IconWorker,
     hooks: WinEventHooks,
     _drop_target: DropRegistration,
@@ -184,6 +197,8 @@ struct App {
     outside_clicks: OutsideClickWatch,
     keys: KeyWatch,
     shortcuts: Shortcuts,
+    /// There is one only while the settings ask for it and nothing covers the screen.
+    win_key: Option<WinKeyHook>,
     /// The user wants the display to stay on.
     keep_awake: Option<KeepAwake>,
     /// `None` while they are closed: then nothing of them exists.
@@ -221,6 +236,8 @@ struct App {
     playing: Media,
     /// What `wifi` has found.
     networks: wifi_scan::Report,
+    /// What `bluetooth` has found.
+    paired: bluetooth_devices::Report,
     /// What `mixer` has found, and what the user has changed since.
     sounds: MixerState,
     /// The shape of the wave, and whether it has to be drawn.
@@ -230,6 +247,7 @@ struct App {
     display_is_on: bool,
     /// What the launcher index has found.
     installed: AppList,
+    files: FileList,
     island: IslandContent,
     layout: DockLayoutSnapshot,
     monitor: MonitorInfo,
@@ -245,6 +263,7 @@ struct App {
     refresh_pending: bool,
     geometry_pending: bool,
     dirty: bool,
+    popover_dirty: bool,
     settings_dirty: bool,
     last_frame: Option<Instant>,
     trim_pending: bool,
@@ -301,10 +320,14 @@ impl App {
             media: None,
             displays: None,
             wifi: None,
+            joining: None,
+            bluetooth: None,
+            flyout_guard: None,
             mixer: None,
             wave: None,
             power_watch: None,
             launcher_index,
+            local_files: None,
             icon_worker,
             hooks,
             _drop_target: drop_target,
@@ -312,6 +335,7 @@ impl App {
             outside_clicks: OutsideClickWatch::default(),
             keys: KeyWatch::default(),
             shortcuts: Shortcuts::default(),
+            win_key: None,
             keep_awake: None,
             settings: None,
             surface,
@@ -338,12 +362,14 @@ impl App {
             notices: Notices::default(),
             playing: Media::default(),
             networks: wifi_scan::Report::default(),
+            paired: bluetooth_devices::Report::default(),
             sounds: MixerState::default(),
             ripple: Ripple::default(),
             wave_dirty: false,
             saves_power: power::saves_power(),
             display_is_on: true,
             installed: AppList::default(),
+            files: FileList::default(),
             saved: config.clone(),
             config,
             config_path,
@@ -363,6 +389,7 @@ impl App {
             refresh_pending: false,
             geometry_pending: false,
             dirty: true,
+            popover_dirty: false,
             settings_dirty: false,
             last_frame: None,
             trim_pending: false,
@@ -386,33 +413,41 @@ impl App {
         self.after_events();
         let mut message = MSG::default();
         while !self.exiting {
-            // SAFETY: standard message loop on the thread that owns the windows.
-            unsafe {
-                if self.is_animating() {
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                        if message.message == WM_QUIT {
-                            return;
-                        }
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                        self.drain_events();
-                    }
-                    self.animation_frame();
-                } else {
-                    // Blocks without any timer: an idle dock uses no CPU.
-                    if GetMessageW(&mut message, None, 0, 0).0 <= 0 {
-                        return;
-                    }
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                    self.drain_events();
+            let is_animating = self.is_animating();
+            if !is_animating {
+                // Blocks without any timer: an idle dock uses no CPU.
+                // SAFETY: standard message loop on the thread that owns the windows.
+                if unsafe { GetMessageW(&mut message, None, 0, 0) }.0 <= 0 {
+                    return;
                 }
+                self.dispatch(&message);
+            }
+            // Everything that has come in since the last picture belongs to the next one.
+            // Each picture waits for the display, and fast typing would wait behind them.
+            let start = Instant::now();
+            while start.elapsed() < LONGEST_BATCH {
+                // SAFETY: as above.
+                if !unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    break;
+                }
+                if message.message == WM_QUIT {
+                    return;
+                }
+                self.dispatch(&message);
+            }
+            if is_animating {
+                self.animation_frame();
             }
             self.after_events();
         }
     }
 
-    fn drain_events(&mut self) {
+    fn dispatch(&mut self, message: &MSG) {
+        // SAFETY: the message is from the queue of this thread.
+        unsafe {
+            let _ = TranslateMessage(message);
+            DispatchMessageW(message);
+        }
         while let Some(event) = self.queue.pop() {
             self.handle(event);
         }
@@ -452,12 +487,13 @@ impl App {
     fn after_events(&mut self) {
         let window = self.window.hwnd();
         // Windows may refuse the focus. The launcher then works like the others.
-        let is_unfocused = self.launcher.window().is_open() && !self.launcher.has_focus();
+        let is_unfocused = self.launcher.window().is_open() && !self.launcher.window().has_focus();
         let watch = self.state.raw_input_should_be_active() || is_unfocused;
         self.outside_clicks.sync(window, watch);
         let keys = match self.state.popover() {
             None | Some(Popover::Preview(_)) => Watched::Nothing,
             Some(Popover::Launcher) if !is_unfocused => Watched::Nothing,
+            Some(Popover::ControlCenter) if self.control_center.needs_keys() => Watched::Nothing,
             Some(Popover::ControlCenter) if self.control_center.view() != ControlView::Main => {
                 Watched::Page
             }
@@ -470,9 +506,7 @@ impl App {
         if self.is_animating() {
             return; // The next animation frame presents.
         }
-        self.renderer.set_waiting(!self.dirty);
-        self.render_settings();
-        self.renderer.set_waiting(true);
+        self.draw_popover_and_settings();
         self.last_frame = None;
         if std::mem::take(&mut self.dirty) {
             self.present();
@@ -498,18 +532,6 @@ impl App {
         let dt = elapsed.max(MIN_FRAME).as_secs_f32();
         self.dirty |= self.state.needs_animation_tick();
         self.state.tick(dt);
-        // Whatever is drawn last for this frame waits for the display.
-        let is_last = !self.dirty && !self.settings_are_moving();
-        if self.osd.needs_animation_tick() {
-            self.renderer
-                .set_waiting(is_last && !self.popover_is_moving());
-            if self.osd.tick(dt) {
-                self.trim_soon();
-            } else {
-                self.render_osd();
-            }
-        }
-        self.renderer.set_waiting(is_last);
         if self.popover_is_moving() {
             self.preview.tick(dt);
             self.control_center.tick(dt);
@@ -526,9 +548,16 @@ impl App {
             }
             self.settings_dirty = true;
         }
-        self.renderer.set_waiting(!self.dirty);
-        self.render_settings();
-        self.renderer.set_waiting(true);
+        if self.osd.needs_animation_tick() {
+            let is_last = !self.dirty && !self.settings_dirty && !self.popover_dirty;
+            self.renderer.set_waiting(is_last);
+            if self.osd.tick(dt) {
+                self.trim_soon();
+            } else {
+                self.render_osd();
+            }
+        }
+        self.draw_popover_and_settings();
         // The last tick settles the springs. `after_events` then draws the
         // resting frame on whole pixels.
         if self.is_animating() && std::mem::take(&mut self.dirty) {
@@ -629,8 +658,28 @@ impl App {
         }
     }
 
-    /// Draws what is open above the dock, if anything.
+    /// Draws both if something has changed. Whatever is drawn last for a frame waits for
+    /// the display, and that may still be the dock.
+    fn draw_popover_and_settings(&mut self) {
+        self.settings_dirty &= self.settings.is_some();
+        self.renderer
+            .set_waiting(!self.dirty && !self.settings_dirty);
+        if self.popover_dirty {
+            self.draw_popover();
+        }
+        self.renderer.set_waiting(!self.dirty);
+        self.render_settings();
+        self.renderer.set_waiting(true);
+    }
+
+    /// Something above the dock has changed. It is drawn once for the next frame.
     fn render_popover(&mut self) {
+        self.popover_dirty = true;
+    }
+
+    /// Draws what is open above the dock, if anything.
+    fn draw_popover(&mut self) {
+        self.popover_dirty = false;
         let rendered = match self.state.popover() {
             None => return,
             Some(Popover::Preview(_)) => self.preview.render(&mut self.renderer),
@@ -641,6 +690,7 @@ impl App {
                     &self.playing,
                     &self.keep_awake,
                     &self.networks,
+                    &self.paired,
                     &self.sounds,
                 );
                 self.control_center.render(&mut self.renderer, &content)
@@ -709,7 +759,8 @@ impl App {
 
     fn refresh_windows(&mut self, force: bool) {
         let windows = self.tracker.enumerate();
-        let foreground = if self.launcher.has_focus() {
+        let typed = [self.launcher.window(), self.control_center.window()];
+        let foreground = if typed.into_iter().any(PopoverWindow::has_focus) {
             self.foreground // It only stands in front of that app.
         } else {
             win_tracker::foreground_window()
@@ -811,6 +862,7 @@ impl App {
         let before = self.state.phase();
         self.state
             .set_environment(environment.fullscreen, environment.overlapped);
+        self.sync_win_key();
         if self.state.phase() != before {
             tracing::debug!(?environment, phase = ?self.state.phase(), "dock phase changed");
             if self.state.phase() != DockPhase::Visible {
@@ -892,12 +944,19 @@ impl App {
         if let Some(system) = &mut self.system {
             system.listen(shows_keys);
         }
+        if shows_keys != self.flyout_guard.is_some() {
+            self.flyout_guard = shows_keys.then(flyout::Guard::start);
+        }
         if !shows_keys {
             self.hide_osd();
         }
         if !(has_center && self.config.control_center_media) {
             self.media = None;
             self.playing = Media::Unknown;
+        }
+        if !self.config.launcher_search_files {
+            self.local_files = None;
+            self.files = FileList::default();
         }
     }
 
@@ -957,13 +1016,13 @@ impl App {
                 bounds.height() as f32 / dpi,
             )
         });
+        flyout::expect(); // First, because the first frame of the pill takes some time.
         if let Err(error) = self.osd.show(&self.renderer, &place, open, notice) {
             self.osd.hide();
             return self.recover_from(&error);
         }
         self.window
             .start_timer(TimerId::HideOsd, SHOWN_FOR.as_millis() as u32);
-        flyout::hide();
         self.render_osd();
     }
 
@@ -1024,6 +1083,22 @@ impl App {
             Shortcut::Project => config.project_hotkey.as_str(),
         });
         self.shortcuts.sync(self.window.hwnd(), wanted);
+        self.sync_win_key();
+    }
+
+    /// Replaces the Windows key if the settings ask for that, but only while there is
+    /// something to open. A game never sees the hook.
+    fn sync_win_key(&mut self) {
+        let settings = self.settings.as_ref();
+        let is_recording = settings.is_some_and(SettingsWindow::is_recording);
+        let is_wanted = self.config.intercept_win_key && self.state.can_summon() && !is_recording;
+        let wanted = is_wanted.then_some(self.config.enable_control_center);
+        if wanted != self.win_key.as_ref().map(WinKeyHook::has_center) {
+            // Never two at a time.
+            self.win_key = None;
+            let window = window_id(self.window.hwnd());
+            self.win_key = wanted.map(|has_center| WinKeyHook::start(window, has_center));
+        }
     }
 
     fn schedule_trim(&mut self) {
@@ -1284,12 +1359,11 @@ impl App {
             }
             AppEvent::ForegroundMoved => self.check_geometry_soon(),
             AppEvent::TaskbarShown => self.taskbar_shown(),
+            // A key was pressed, perhaps without any effect.
             AppEvent::FlyoutShown => {
                 let status = self.controls.status();
-                match self.notices.repeat(status, Instant::now()) {
-                    Some(notice) => self.show_notice(notice),
-                    None if self.osd.window().is_open() => flyout::hide(),
-                    None => {}
+                if let Some(notice) = self.notices.repeat(status, Instant::now()) {
+                    self.show_notice(notice);
                 }
             }
             AppEvent::DisplayChanged => self.display_changed(),
@@ -1307,6 +1381,8 @@ impl App {
             AppEvent::ExplorerRestarted => {
                 self.tray.refresh(self.monitor.dpi);
                 self.reapply_taskbar();
+                self.flyout_guard = None; // It has watched the Explorer that is gone.
+                self.sync_workers();
                 self.refresh_windows(true);
                 if primary_monitor() != self.monitor {
                     self.display_changed();
@@ -1356,7 +1432,18 @@ impl App {
                 }
                 // Not before that: Windows lets only the app take the focus that
                 // got the last key, and this one goes to the app in front.
-                system_controls::mask_alt_key();
+                system_controls::press_unassigned_key();
+            }
+            AppEvent::WinKey(key) => {
+                // The hook only looks at a key that goes to the app in front, so the dock
+                // needs one of its own to take the focus.
+                system_controls::press_unassigned_key();
+                self.toggle(match key {
+                    WinKey::Launcher => Popover::Launcher,
+                    WinKey::PowerMenu => Popover::PowerMenu,
+                    WinKey::Project => Popover::Project,
+                    WinKey::ControlCenter => Popover::ControlCenter,
+                });
             }
             AppEvent::Typed(Surface::Settings, c) => {
                 self.use_settings(|settings| settings.typed(c));
@@ -1387,6 +1474,23 @@ impl App {
             }
             AppEvent::CloseRequested(_) => self.close_settings(),
             AppEvent::ConfigPreviewChanged(config) => self.preview_config(*config),
+            AppEvent::Typed(Surface::ControlCenter, c) => {
+                let is_new = self.control_center.typed(c);
+                self.control_center_used(is_new, None);
+            }
+            AppEvent::KeyDown(Surface::ControlCenter, press) => {
+                let (is_new, command) = self.control_center.key(press);
+                self.control_center_used(is_new, command);
+            }
+            AppEvent::KeyUp(Surface::ControlCenter) => self.control_center.key_up(),
+            AppEvent::KeyUp(_) => {}
+            // Without the keys, nobody can finish the password.
+            AppEvent::Deactivated(Surface::ControlCenter) => {
+                if self.control_center.is_typing() {
+                    self.close_popover();
+                }
+                self.control_center.key_up();
+            }
             AppEvent::Typed(_, c) => {
                 let is_new = self.launcher.typed(c);
                 self.launcher_used(Reaction::of(is_new));
@@ -1643,6 +1747,7 @@ impl App {
                     &self.playing,
                     &self.keep_awake,
                     &self.networks,
+                    &self.paired,
                     &self.sounds,
                 );
                 self.control_center.show(&self.renderer, &place, &content)
@@ -1670,7 +1775,8 @@ impl App {
 
     fn popover_shown(&mut self, shown: Result<()>) {
         match shown {
-            Ok(()) => self.render_popover(),
+            // At once, because only a window that can be seen may take the focus.
+            Ok(()) => self.draw_popover(),
             Err(error) => {
                 self.close_popover();
                 self.recover_from(&error);
@@ -1750,7 +1856,17 @@ impl App {
         let window = Some(window_id(self.window.hwnd()));
         match view {
             ControlView::Main => {}
-            ControlView::WiFi => self.wifi = Some(WifiScan::start(window)),
+            ControlView::WiFi => {
+                let wifi = self.joining.take();
+                let wifi = wifi.unwrap_or_else(|| WifiScan::start(window));
+                wifi.scan();
+                self.wifi = Some(wifi);
+            }
+            ControlView::Bluetooth => {
+                let bluetooth = BluetoothDevices::start(window);
+                bluetooth.look();
+                self.bluetooth = Some(bluetooth);
+            }
             ControlView::Sound => self.mixer = Some(AudioMixer::start(window)),
         }
         let content = content(
@@ -1759,6 +1875,7 @@ impl App {
             &self.playing,
             &self.keep_awake,
             &self.networks,
+            &self.paired,
             &self.sounds,
         );
         let turned = self.control_center.turn_to(view, &self.renderer, &content);
@@ -1767,8 +1884,13 @@ impl App {
 
     /// Ends what the pages of the Control Center have started.
     fn close_pages(&mut self) {
-        if self.wifi.take().is_some() {
+        if let Some(wifi) = self.wifi.take() {
+            self.joining = Some(wifi).filter(|wifi| wifi.read().activity.is_joining);
             self.networks = wifi_scan::Report::default();
+            self.trim_soon();
+        }
+        if self.bluetooth.take().is_some() {
+            self.paired = bluetooth_devices::Report::default();
             self.trim_soon();
         }
         if self.mixer.take().is_some() {
@@ -1819,9 +1941,24 @@ impl App {
             self.sync_island();
         }
         if let Some(wifi) = &self.wifi {
-            let networks = wifi.read();
+            let mut networks = wifi.read();
+            if self.control_center.is_typing() {
+                networks.hold_still(&self.networks);
+            }
             is_new |= networks != self.networks;
             self.networks = networks;
+        }
+        self.joining = self
+            .joining
+            .take()
+            .filter(|wifi| wifi.read().activity.is_joining);
+        if let Some(bluetooth) = &self.bluetooth {
+            let paired = bluetooth.read();
+            if paired.activity.refused.is_some() {
+                return self.control_clicked(Control::BluetoothSettings);
+            }
+            is_new |= paired != self.paired;
+            self.paired = paired;
         }
         if let Some(mixer) = &self.mixer {
             is_new |= self.sounds.update(mixer.read());
@@ -1841,10 +1978,15 @@ impl App {
             }
         }
         let installed = self.launcher_index.apps();
-        if !Arc::ptr_eq(&installed, &self.installed) {
-            self.installed = installed;
+        let files = self.local_files.as_ref().map(LocalFiles::files);
+        let files = files.unwrap_or_default();
+        let has_new_apps = !Arc::ptr_eq(&installed, &self.installed);
+        if has_new_apps {
             // Listing them leaves a lot of the shell behind.
             self.trim_soon();
+        }
+        if has_new_apps || files != self.files {
+            (self.installed, self.files) = (installed, files);
             if self.launcher.window().is_open() {
                 self.sync_popover();
             }
@@ -1920,6 +2062,9 @@ impl App {
             Control::Project => return self.toggle(Popover::Project),
             // Without a radio, the page says what is wrong.
             Control::Wifi | Control::Networks => return self.turn_to(ControlView::WiFi),
+            Control::Bluetooth | Control::BluetoothDevices => {
+                return self.turn_to(ControlView::Bluetooth);
+            }
             Control::Sounds => return self.turn_to(ControlView::Sound),
             Control::Back => return self.turn_to(ControlView::Main),
             Control::Output(id) => {
@@ -1932,21 +2077,48 @@ impl App {
                 }
                 return self.render_popover();
             }
-            Control::Rescan | Control::Disconnect => {
+            Control::Rescan => {
                 if let Some(wifi) = &self.wifi {
-                    match control {
-                        Control::Rescan => wifi.scan(),
-                        _ => wifi.disconnect(),
+                    wifi.scan();
+                }
+                if let Some(bluetooth) = &self.bluetooth {
+                    bluetooth.look();
+                }
+                return;
+            }
+            Control::Disconnect => {
+                if let Some(wifi) = &self.wifi {
+                    wifi.disconnect();
+                }
+                return;
+            }
+            Control::Device(id) if self.choose_device(id) => {
+                self.receive_reports();
+                return self.render_popover();
+            }
+            Control::Network(ssid) if self.choose_network(ssid) => {
+                self.receive_reports();
+                return self.render_popover();
+            }
+            Control::Join => {
+                if let Some((ssid, password)) = self.control_center.take_password() {
+                    if let Some(wifi) = &self.wifi {
+                        wifi.join(ssid, password);
                     }
                 }
-                return;
+                self.receive_reports();
+                return self.render_popover();
             }
-            Control::Network(ssid) if !self.needs_password(ssid) => {
-                if let Some(wifi) = &self.wifi {
-                    wifi.connect(ssid);
-                }
-                return;
+            Control::CancelPassword => {
+                self.control_center.stop_typing();
+                self.receive_reports(); // The list may move again.
+                return self.render_popover();
             }
+            Control::ShowPassword => {
+                self.control_center.turn_password_shown();
+                return self.render_popover();
+            }
+            Control::Password => return,
             _ => {}
         }
         // Everything else happens outside of the Control Center.
@@ -1954,11 +2126,11 @@ impl App {
         let open = |target| win_tracker::launch_app(target, None);
         match control {
             Control::Screenshot => open("ms-screenclip:"),
-            // Windows asks for the password there.
+            // For example with an account. Windows asks for it there.
             Control::Network(_) | Control::WifiSettings => open("ms-settings:network-wifi"),
             Control::LocationSettings => open("ms-settings:privacy-location"),
             Control::SoundSettings => open("ms-settings:sound"),
-            Control::Bluetooth | Control::BluetoothDevices => open("ms-settings:bluetooth"),
+            Control::Device(_) | Control::BluetoothSettings => open("ms-settings:bluetooth"),
             Control::Lock => system_controls::lock_screen(),
             Control::Sleep => self.sleep(),
             Control::Settings => self.open_settings(Tab::General),
@@ -1966,13 +2138,37 @@ impl App {
         }
     }
 
-    /// Whether only the user can connect to this network.
-    fn needs_password(&self, ssid: Ssid) -> bool {
+    /// Connects to a network, or asks for its password in place. Returns `false` if only
+    /// the settings of Windows can go on.
+    fn choose_network(&mut self, ssid: Ssid) -> bool {
         let Networks::Found(networks) = &self.networks.networks else {
-            return true;
+            return false;
         };
         let network = networks.iter().find(|network| network.ssid == ssid);
-        network.is_none_or(Nearby::needs_password)
+        let (Some(network), Some(wifi)) = (network, &self.wifi) else {
+            return false;
+        };
+        if network.needs_password() {
+            return network.security.takes_password() && self.control_center.ask_password(network);
+        }
+        self.control_center.stop_typing();
+        wifi.connect(ssid);
+        true
+    }
+
+    /// Connects a Bluetooth device, or disconnects it. Returns `false` if only the
+    /// settings of Windows can go on.
+    fn choose_device(&mut self, id: u32) -> bool {
+        let (Devices::Found(devices), Some(bluetooth)) = (&self.paired.devices, &self.bluetooth)
+        else {
+            return false;
+        };
+        let device = devices.iter().find(|device| device.id == id);
+        let device = device.filter(|device| device.can_connect);
+        if let Some(device) = device {
+            bluetooth.connect(id, !device.is_connected);
+        }
+        device.is_some()
     }
 
     // ----- settings -------------------------------------------------------
@@ -2129,6 +2325,9 @@ impl App {
             &place,
             self.store.pinned(),
             self.installed.clone(),
+            self.config
+                .launcher_search_files
+                .then(|| self.files.clone()),
             self.config.launcher_web_search != WebSearch::Off,
         );
         self.popover_shown(shown);
@@ -2136,6 +2335,14 @@ impl App {
         if !is_open && self.launcher.window().is_open() {
             self.launcher.take_focus();
             self.launcher_index.refresh();
+            match &self.local_files {
+                Some(files) => files.refresh(),
+                None if self.config.launcher_search_files => {
+                    let window = window_id(self.window.hwnd());
+                    self.local_files = Some(LocalFiles::start(Some(window)));
+                }
+                None => {}
+            }
         }
     }
 
@@ -2167,6 +2374,8 @@ impl App {
             Choice::Launch(app) => {
                 win_tracker::launch_app(app.launch_target(), app.aumid.as_deref());
             }
+            Choice::System(entry) => self.use_system_entry(entry),
+            Choice::OpenFile(path) => win_tracker::launch_app(&path.to_string_lossy(), None),
             Choice::Copy(result) => {
                 if let Err(error) = clipboard::set_text(self.window.hwnd(), &result) {
                     tracing::warn!(%error, "cannot copy the result");
@@ -2177,6 +2386,22 @@ impl App {
                     win_tracker::launch_app(&url, None);
                 }
             }
+        }
+    }
+
+    fn use_system_entry(&mut self, entry: &'static SystemEntry) {
+        match &entry.action {
+            Action::Page(target) | Action::Tool(target, "") => {
+                win_tracker::launch_app(target, None);
+            }
+            Action::Tool(program, arguments) => {
+                win_tracker::launch_program(std::slice::from_ref(program), arguments, false);
+            }
+            Action::Lock => system_controls::lock_screen(),
+            Action::Sleep => self.sleep(),
+            Action::SignOut => system_controls::end_session(SessionEnd::SignOut),
+            Action::Restart => system_controls::end_session(SessionEnd::Restart),
+            Action::ShutDown => system_controls::end_session(SessionEnd::ShutDown),
         }
     }
 
@@ -2380,6 +2605,7 @@ impl App {
         match command {
             TrayCommand::ToggleDock => {
                 self.state.set_user_hidden(!self.state.user_hidden());
+                self.sync_win_key();
                 self.sync_popover();
             }
             TrayCommand::SetMode(mode) => self.change_config(Config {
@@ -2478,6 +2704,7 @@ impl Drop for App {
         // At once, not after the icon worker has finished a slow request. The
         // guard and its watchdog stay until the end.
         taskbar::restore_taskbar();
+        self.win_key = None;
         self.launcher_index.stop();
         self.save_config();
         // Their GPU surfaces must go before the renderer does.
@@ -2499,6 +2726,7 @@ fn content<'a>(
     playing: &'a Media,
     keep_awake: &Option<KeepAwake>,
     networks: &'a wifi_scan::Report,
+    devices: &'a bluetooth_devices::Report,
     sounds: &'a MixerState,
 ) -> Content<'a> {
     Content {
@@ -2507,6 +2735,7 @@ fn content<'a>(
         media: config.control_center_media.then_some(playing),
         keep_awake: keep_awake.is_some(),
         networks,
+        devices,
         sounds: sounds.sounds(),
     }
 }

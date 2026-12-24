@@ -42,6 +42,8 @@ pub struct KeyPress {
     pub shift: bool,
     pub alt: bool,
     pub win: bool,
+    /// The key is held, and Windows repeats it.
+    pub is_repeated: bool,
 }
 
 /// A hotkey from the settings. It works in every app.
@@ -54,6 +56,28 @@ pub enum Shortcut {
 
 impl Shortcut {
     pub const ALL: [Self; 3] = [Self::PowerMenu, Self::Launcher, Self::Project];
+}
+
+/// What the Windows key opens while the dock replaces it: alone, or with a letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinKey {
+    /// Alone, or with S.
+    Launcher,
+    /// With X.
+    PowerMenu,
+    /// With P.
+    Project,
+    /// With A.
+    ControlCenter,
+}
+
+impl WinKey {
+    pub const ALL: [Self; 4] = [
+        Self::Launcher,
+        Self::PowerMenu,
+        Self::Project,
+        Self::ControlCenter,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +150,12 @@ pub enum AppEvent {
     /// A key went down anywhere (only while something above the dock needs it).
     Key(Key),
     Shortcut(Shortcut),
-    /// The next three come only from windows that take the focus.
+    /// The Windows key, while the dock replaces it.
+    WinKey(WinKey),
+    /// The next ones come only from windows that take the focus.
     Typed(Surface, char),
     KeyDown(Surface, KeyPress),
+    KeyUp(Surface),
     /// The user works with an ordinary window of ours.
     Activated(Surface),
     /// The user went on in another window.

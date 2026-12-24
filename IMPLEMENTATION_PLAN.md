@@ -78,11 +78,18 @@
 
 ## Phase 3 — Optical, Audio & Anti-Mainstream Daily-Driver Polish (Tasks 14–20)
 
-*All Phase 3 modules strictly preserve `< 30 MB` idle Working Set, `0.0%` idle CPU, zero WebView2, and zero global keyboard hooks.*
+*All Phase 3 modules strictly preserve `< 30 MB` idle Working Set, `0.0%` idle CPU, zero WebView2, and zero global keyboard hooks by default (the opt-in `intercept_win_key` of Task 16.5 is the only one).*
 
 **Phase 3A status (Tasks 14–16): Completed & Shipped on `main` @ `3fd333f` (`502/502` tests, `1.25 MiB` binary, default `Attached` dock).** New config keys: `dock_audio_wave = false`, `show_hardware_osd = true`, `control_pill_style = "attached"`.
 
-### Phase 3A+ — Shell & Connectivity Polish *(Next Active Wave — branch `feat/phase3a-polish-shell`)*
+### Phase 3A+ — Shell & Connectivity Polish *(Completed on branch `feat/phase3a-polish-shell`)*
+
+**Phase 3A+ status (Tasks 16.1–16.5): Completed on the feature branch (`616/616` tests, `1.39 MiB` binary).** New config keys: `launcher_search_files = true`, `intercept_win_key = false`. What was built differently from the text below, and why:
+- **16.2:** `System.Devices.Aep.BatteryLevel` does not exist, so the battery comes from the PnP property of the device. Windows lets a program connect and disconnect audio devices only; all others open `ms-settings:bluetooth`.
+- **16.3:** `EnumWindows` does not list the pop-up of Windows, `FindWindowExW` does. Hiding alone left it on the screen for one frame with about every twentieth key, so it is transparent as well while our pill is there. A guard thread does both (`ARCHITECTURE.md`, Rule 1).
+- **16.4:** The catalog has `132` entries. The file search takes up to `1,500` entries, because the three folders of the test PC alone hold about `1,320`. `Care Center` was in the index already; missing were the name of its maker (`acer care`) and two shortcuts beside the folder `Programs`.
+- **16.5:** The hook does not only rest while an app fills the screen, it is removed.
+- **Beyond the tasks:** Several messages are now drawn as one picture, because the launcher was up to `450 ms` behind quick typing. The guard of the pop-up starts again with Explorer.
 
 - **Task 16.1 — Inline Wi-Fi Password Input (`platform/wifi_scan.rs`, `ui/control_center/wifi.rs`):** Clicking an unsaved WPA2/WPA3-Personal network expands an in-place Clear Glass password row (`•` masked input + Show/Hide eye + `Connect`/`Cancel`) inside `← Wi-Fi` (temporarily taking keyboard focus cleanly like Launcher, zeroizing password buffer immediately after `WlanSetProfile` + `WlanConnect`, never logging passwords). WPA-Enterprise (802.1X) still links cleanly to `ms-settings:network-wifi`.
 - **Task 16.2 — In-Place Clear Liquid-Glass `← Bluetooth` Sub-Page (`platform/bluetooth_devices.rs`, `ui/control_center/bluetooth.rs`):** Clicking `Bluetooth >` transitions Control Center **in-place** to `ControlView::Bluetooth` (`← Bluetooth` header + Refresh + ON/OFF toggle + paired Bluetooth Classic/BLE devices via WinRT `DeviceInformation` / Win32 Bluetooth showing `Connected`/`Paired`, device-type icon, optional battery %, 1-click Connect/Disconnect where supported, and `Add device / More Bluetooth settings` footer). Zero background handles when closed (`0 MB` idle).

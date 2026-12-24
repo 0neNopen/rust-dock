@@ -36,16 +36,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE,
     WHEEL_DELTA, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMECHANGE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     WS_SYSMENU,
 };
 
-use super::{hotkeys, power, taskbar, win_tracker};
+use super::{hotkeys, power, taskbar, win_key, win_tracker};
 use crate::core::events::{AppEvent, KeyPress, Surface, TimerId};
 use crate::core::geometry::RectPx;
 
@@ -57,6 +57,8 @@ pub const WM_WIN_EVENTS: u32 = WM_APP + 2;
 pub const WM_SYSTEM_CHANGED: u32 = WM_APP + 4;
 /// `AudioWave` has another shape for the wave.
 pub const WM_WAVE_MOVED: u32 = WM_APP + 5;
+/// The Windows key was pressed while the dock replaces it.
+pub const WM_WIN_KEY: u32 = WM_APP + 6;
 
 pub const WIN_EVENT_WINDOWS: u32 = 1;
 pub const WIN_EVENT_FOREGROUND: u32 = 2;
@@ -177,6 +179,8 @@ struct WindowState {
     /// `None` for a click-through window, which reports no pointer events.
     surface: Option<Surface>,
     kind: Kind,
+    /// See `OverlayWindow::set_typed`.
+    is_typed: Cell<bool>,
     /// Where a dialog can be moved: its first rows, without the button on the
     /// right. In pixels.
     drag_area: Cell<(i32, i32)>,
@@ -317,6 +321,7 @@ impl OverlayWindow {
                 queue,
                 surface,
                 kind,
+                is_typed: Cell::new(false),
                 drag_area: Cell::new((0, 0)),
                 half_typed: Cell::new(None),
                 tracking: Cell::new(false),
@@ -371,6 +376,12 @@ impl OverlayWindow {
     /// See `WindowState::drag_area`.
     pub fn set_drag_area(&self, height: i32, button: i32) {
         self._state.drag_area.set((height, button));
+    }
+
+    /// Lets an overlay report keys and text for a while, like one that was made
+    /// `with_focus`. It needs the focus for that. Clicks still do not give it to it.
+    pub fn set_typed(&self, is_typed: bool) {
+        self._state.is_typed.set(is_typed);
     }
 
     /// Brings the window to the front and lets the user type. Windows allows it
@@ -614,7 +625,9 @@ unsafe fn try_state<'a>(hwnd: HWND) -> Option<&'a WindowState> {
 }
 
 /// The key of a `WM_KEYDOWN`, and which modifiers are held down with it.
-fn key_press(wparam: WPARAM) -> KeyPress {
+fn key_press(wparam: WPARAM, lparam: LPARAM) -> KeyPress {
+    /// Set if the key was already down.
+    const WAS_DOWN: isize = 1 << 30;
     // SAFETY: no preconditions. The highest bit is set while the key is down.
     let is_down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
     KeyPress {
@@ -623,6 +636,7 @@ fn key_press(wparam: WPARAM) -> KeyPress {
         shift: is_down(VK_SHIFT),
         alt: is_down(VK_MENU),
         win: is_down(VK_LWIN) || is_down(VK_RWIN),
+        is_repeated: lparam.0 & WAS_DOWN != 0,
     }
 }
 
@@ -686,6 +700,7 @@ fn focus_message(
     surface: Surface,
     message: u32,
     wparam: WPARAM,
+    lparam: LPARAM,
 ) -> Option<LRESULT> {
     let push = |event| state.queue.push(event);
     match message {
@@ -695,7 +710,8 @@ fn focus_message(
             }
         }
         // Not to Windows: Alt+F4 would close the dock.
-        WM_KEYDOWN | WM_SYSKEYDOWN => push(AppEvent::KeyDown(surface, key_press(wparam))),
+        WM_KEYDOWN | WM_SYSKEYDOWN => push(AppEvent::KeyDown(surface, key_press(wparam, lparam))),
+        WM_KEYUP => push(AppEvent::KeyUp(surface)),
         // Alt alone opens the menu of a window, which this one does not have.
         WM_SYSKEYUP | WM_SYSCHAR => {}
         WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU => {}
@@ -745,8 +761,8 @@ unsafe extern "system" fn window_proc(
             return reply;
         }
     }
-    if state.kind != Kind::Overlay {
-        if let Some(reply) = focus_message(state, surface, message, wparam) {
+    if state.kind != Kind::Overlay || state.is_typed.get() {
+        if let Some(reply) = focus_message(state, surface, message, wparam, lparam) {
             return reply;
         }
     }
@@ -811,6 +827,11 @@ unsafe extern "system" fn window_proc(
         WM_WAVE_MOVED => push(AppEvent::WaveMoved),
         WM_HOTKEY => {
             if let Some(event) = hotkeys::event_of(wparam.0) {
+                push(event);
+            }
+        }
+        WM_WIN_KEY => {
+            if let Some(event) = win_key::event_of(wparam.0) {
                 push(event);
             }
         }
@@ -1098,6 +1119,15 @@ mod tests {
             let expected = Some(AppEvent::KeyDown(surface, press));
             assert_eq!(send(message, key.0.into()), (0, expected));
         }
+        // Windows repeats a key that is held, and tells that it was already down.
+        let held = unsafe {
+            let (key, was_down) = (WPARAM(VK_DOWN.0.into()), LPARAM(1 << 30));
+            SendMessageW(window.hwnd(), WM_KEYDOWN, Some(key), Some(was_down));
+            queue.pop()
+        };
+        assert!(matches!(held, Some(AppEvent::KeyDown(_, press)) if press.is_repeated));
+        let expected = Some(AppEvent::KeyUp(surface));
+        assert_eq!(send(WM_KEYUP, VK_DOWN.0.into()), (0, expected));
         // Alt would open a menu that does not exist, and take the next key.
         assert_eq!(send(WM_SYSCOMMAND, SC_KEYMENU as usize), (0, None));
 
@@ -1193,6 +1223,41 @@ mod tests {
         // SAFETY: the same.
         let reply = unsafe { SendMessageW(window.hwnd(), WM_MOUSEACTIVATE, None, None) };
         assert_eq!(reply.0, MA_NOACTIVATE as isize);
+    }
+
+    /// The Control Center, while it asks for a password.
+    #[test]
+    fn an_overlay_can_be_typed_into_for_a_while() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let surface = Surface::ControlCenter;
+        let window = OverlayWindow::new(surface, queue.clone()).unwrap();
+        let send = |message, wparam: usize| {
+            // SAFETY: a plain message to our own window.
+            unsafe { SendMessageW(window.hwnd(), message, Some(WPARAM(wparam)), None) };
+            queue.pop()
+        };
+        let messages = [
+            (WM_CHAR, 'a' as usize, AppEvent::Typed(surface, 'a')),
+            (
+                WM_ACTIVATE,
+                WA_INACTIVE as usize,
+                AppEvent::Deactivated(surface),
+            ),
+        ];
+        for _ in 0..2 {
+            window.set_typed(true);
+            for (message, wparam, event) in messages.clone() {
+                assert_eq!(send(message, wparam), Some(event));
+            }
+            window.set_typed(false);
+            for (message, wparam, _) in messages.clone() {
+                assert_eq!(send(message, wparam), None);
+            }
+        }
+        // SAFETY: a read-only query of our own window.
+        let style = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) } as u32;
+        assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
     }
 
     #[test]

@@ -19,12 +19,12 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_CommonPrograms, FOLDERID_Programs, IEnumShellItems, IShellItem,
-    SHCreateItemFromParsingName, SHGetKnownFolderPath, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_CommonStartMenu, FOLDERID_StartMenu, IEnumShellItems, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 
 use super::drag_drop::{pin_from_shortcut, read_shortcut};
+use super::known_folder;
 use super::win_tracker::take_shell_string;
 use super::worker::{Board, Signal, Worker};
 use crate::core::events::WindowId;
@@ -125,17 +125,17 @@ fn shortcut_app(path: &Path) -> Option<PinnedApp> {
     Some(app)
 }
 
-/// The Start Menu of all users comes first: programs put their own shortcuts there.
+/// The Start Menu of all users comes first: programs put their own shortcuts there. Most
+/// are in its folder `Programs`, but some makers of PCs put theirs beside it.
+fn start_menus() -> Vec<PathBuf> {
+    let folders = [FOLDERID_CommonStartMenu, FOLDERID_StartMenu];
+    folders.iter().filter_map(known_folder).collect()
+}
+
 fn shortcuts() -> Vec<Found> {
     let mut found = Vec::new();
-    for folder in [FOLDERID_CommonPrograms, FOLDERID_Programs] {
-        // SAFETY: the string is owned by the caller.
-        let path = unsafe {
-            SHGetKnownFolderPath(&folder, KF_FLAG_DEFAULT, None).map(|path| take_shell_string(path))
-        };
-        if let Ok(path) = path {
-            collect_shortcuts(Path::new(&path), 0, &mut found);
-        }
+    for folder in start_menus() {
+        collect_shortcuts(&folder, 0, &mut found);
     }
     found
 }
@@ -180,6 +180,31 @@ fn fingerprint(shortcuts: &[Found]) -> Option<u64> {
     Some(hasher.finish())
 }
 
+/// With what the next look is compared. After a list with gaps, everything is read again.
+fn known_state(fingerprint: Option<u64>, is_complete: bool) -> Option<u64> {
+    fingerprint.filter(|_| is_complete)
+}
+
+/// `None` for a shortcut, and for an app that has no name because it is just being removed.
+///
+/// # Safety
+/// COM is initialized on this thread.
+unsafe fn packaged_app(item: &IShellItem) -> Option<PinnedApp> {
+    let name = |form| {
+        let name = item.GetDisplayName(form).ok();
+        name.map(|name| take_shell_string(name))
+    };
+    // Only the ID of a packaged app has the form `family!app`.
+    let id = name(SIGDN_PARENTRELATIVEPARSING).filter(|id| id.contains('!'))?;
+    Some(PinnedApp {
+        id: app_key("", Some(&id)),
+        exe_path: String::new(),
+        aumid: Some(id),
+        display_name: name(SIGDN_NORMALDISPLAY)?,
+        launch_path: None,
+    })
+}
+
 /// Adds the packaged apps. The same folder lists shortcuts, too, but without
 /// what is needed to group their windows with them.
 fn packaged_apps(signal: &Signal, apps: &mut Vec<PinnedApp>) -> Result<()> {
@@ -195,26 +220,17 @@ fn packaged_apps(signal: &Signal, apps: &mut Vec<PinnedApp>) -> Result<()> {
             let Some(item) = next[0].take().filter(|_| count == 1) else {
                 break;
             };
-            let id = take_shell_string(item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)?);
-            // Only the ID of a packaged app has the form `family!app`.
-            if id.contains('!') {
-                apps.push(PinnedApp {
-                    id: app_key("", Some(&id)),
-                    exe_path: String::new(),
-                    aumid: Some(id),
-                    display_name: take_shell_string(item.GetDisplayName(SIGDN_NORMALDISPLAY)?),
-                    launch_path: None,
-                });
-            }
+            apps.extend(packaged_app(&item));
         }
     }
     Ok(())
 }
 
-/// `None` if the thread has to end.
-fn scan(shortcuts: &[Found], signal: &Signal) -> Option<Vec<PinnedApp>> {
+/// All apps, and whether the list has no gaps. `None` if the thread has to end.
+fn scan(shortcuts: &[Found], signal: &Signal) -> Option<(Vec<PinnedApp>, bool)> {
     let mut apps = Vec::new();
-    if let Err(error) = packaged_apps(signal, &mut apps) {
+    let packaged = packaged_apps(signal, &mut apps);
+    if let Err(error) = &packaged {
         tracing::warn!(%error, "cannot list packaged apps");
     }
     for (path, _) in shortcuts {
@@ -223,7 +239,7 @@ fn scan(shortcuts: &[Found], signal: &Signal) -> Option<Vec<PinnedApp>> {
         }
         apps.extend(shortcut_app(path));
     }
-    (!signal.is_stopped()).then(|| tidy(apps))
+    (!signal.is_stopped()).then(|| (tidy(apps), packaged.is_ok()))
 }
 
 /// Lists the installed apps in the background.
@@ -249,10 +265,10 @@ impl LauncherIndex {
                 if now.is_some() && now == last {
                     continue;
                 }
-                if let Some(apps) = scan(&shortcuts, &requests.signal) {
+                if let Some((apps, is_complete)) = scan(&shortcuts, &requests.signal) {
                     tracing::debug!(count = apps.len(), "listed the installed apps");
                     output.write(|list| *list = Arc::new(apps));
-                    last = now;
+                    last = known_state(now, is_complete);
                 }
             }
         });
@@ -362,6 +378,28 @@ mod tests {
         assert_eq!(apps[1].id, "chrome", "the first one wins");
     }
 
+    /// The makers of PCs put some of theirs beside the folder `Programs`, and Windows shows
+    /// them as well.
+    #[test]
+    fn the_whole_start_menu_is_searched() {
+        let folders = start_menus();
+        assert_eq!(folders.len(), 2, "that of all users, and that of this one");
+        for folder in &folders {
+            assert!(folder.join("Programs").is_dir(), "{folder:?}");
+        }
+        assert_ne!(folders[0], folders[1]);
+    }
+
+    /// A single app without a name must not hide those behind it, and a list with gaps
+    /// must not stay until the next app is installed.
+    #[test]
+    fn what_could_not_be_read_is_read_again() {
+        let found = Some(7);
+        assert_eq!(known_state(found, true), Some(7));
+        assert_eq!(known_state(found, false), None);
+        assert_eq!(known_state(None, true), None);
+    }
+
     #[test]
     fn shortcuts_are_found_in_folders_but_not_among_autostart_programs() {
         let folder = tempfile::tempdir().unwrap();
@@ -441,6 +479,15 @@ mod tests {
         for app in apps.iter() {
             assert!(!app.display_name.ends_with(".lnk"), "{app:?}");
             assert!(!app.id.is_empty() && app.aumid.as_deref() != Some(""));
+        }
+        // Every packaged app that Windows lists is here, under the same name.
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let mut packaged = Vec::new();
+        packaged_apps(&Signal::default(), &mut packaged).unwrap();
+        assert!(packaged.len() > 5);
+        for app in &packaged {
+            assert!(apps.contains(app), "{app:?}");
         }
     }
 
