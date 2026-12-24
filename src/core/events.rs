@@ -30,6 +30,7 @@ pub enum Key {
     Down,
     Left,
     Right,
+    Backspace,
 }
 
 /// A key that went down in a window of ours that has the focus.
@@ -71,6 +72,8 @@ pub enum TimerId {
     Clock,
     /// The settings have not changed for a moment, so they can be written.
     SaveConfig,
+    /// The pill that shows what a key has changed was there for long enough.
+    HideOsd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,15 +106,21 @@ pub enum AppEvent {
     ForegroundChanged,
     ForegroundMoved,
     TaskbarShown,
+    /// Windows shows a new volume or brightness itself.
+    FlyoutShown,
     DisplayChanged,
     SettingsChanged,
     ExplorerRestarted,
     IconsReady,
     /// The workers behind the Control Center have a report.
     SystemChanged,
-    /// The charger was plugged in or out, the battery level changed, or the PC has
-    /// woken up.
+    /// The charger was plugged in or out, the battery level changed, Windows begins or
+    /// stops to save it, or the PC has woken up.
     PowerChanged,
+    /// The display went on or off.
+    DisplayPower(bool),
+    /// There is another shape for the wave on the dock.
+    WaveMoved,
     /// The clock was set, or the time zone changed.
     TimeChanged,
     /// A key went down anywhere (only while something above the dock needs it).

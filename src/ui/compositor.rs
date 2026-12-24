@@ -5,6 +5,7 @@
 //! chain is presented only when something changed.
 
 use std::collections::HashSet;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result, BOOL, HSTRING};
@@ -23,9 +24,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -71,6 +72,7 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 use crate::config::Config;
 use crate::core::dock_state::{DockState, DockTarget, Popover};
 use crate::core::geometry::RectF;
+use crate::core::spectrum::Ripple;
 use crate::platform::icons::IconImage;
 use crate::platform::window::EventQueue;
 use crate::ui::dock_layout::DockLayoutSnapshot;
@@ -78,6 +80,7 @@ use crate::ui::glass_effect::{Frost, FrostBrush};
 use crate::ui::icons_vec::{Glyphs, Symbol, DIM, GRID};
 use crate::ui::shadow::PaneShadow;
 use crate::ui::theme::{self, ColorRgba, GlassStyle, Ink, Layer};
+use crate::ui::wave;
 
 /// GPU memory allowed for app icons.
 pub const BITMAP_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -463,6 +466,15 @@ struct PictureLayer {
     size: (u32, u32),
 }
 
+/// The wave, on a picture of its own. It moves 30 times in a second, and nothing else on
+/// the dock has to be painted again for that.
+struct WaveLayer {
+    visual: SpriteVisual,
+    swap: SwapChain,
+    /// In pixels.
+    size: (u32, u32),
+}
+
 /// What an ordinary window shows. Its text is not on clear glass, so it has an ink
 /// of its own.
 #[derive(Debug, Clone, Copy)]
@@ -485,6 +497,8 @@ pub struct GlassSurface {
     foreground: SpriteVisual,
     panes: Vec<GlassPane>,
     picture: Option<PictureLayer>,
+    /// In the first pane, below everything that stands on it.
+    wave: Option<WaveLayer>,
     /// `None` where the effect does not exist. Glass is opaque there.
     frost: Option<FrostBrush>,
     /// The blur of `frost`, in pixels.
@@ -510,6 +524,14 @@ impl GlassSurface {
     pub fn invalidate(&mut self) {
         self.swap = None;
         self.picture = None;
+        let _ = self.remove_wave();
+    }
+
+    fn remove_wave(&mut self) -> Result<()> {
+        if let (Some(layer), Some(pane)) = (self.wave.take(), self.panes.first()) {
+            pane.container.Children()?.Remove(&layer.visual)?;
+        }
+        Ok(())
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -542,6 +564,8 @@ pub enum TextStyle {
     Caption,
     /// The name of a page.
     Title,
+    /// The same, in a small popover.
+    Page,
     Headline,
     /// The two lines of the clock on the dock.
     Time,
@@ -558,6 +582,7 @@ impl TextStyle {
             Self::Label => theme::FONT_SIZE_LABEL,
             Self::Caption => theme::FONT_SIZE_CAPTION,
             Self::Title => theme::FONT_SIZE_TITLE,
+            Self::Page => theme::FONT_SIZE_PAGE,
             Self::Headline => theme::FONT_SIZE_HEADLINE,
             Self::Time => theme::FONT_SIZE_TIME,
             Self::Date => theme::FONT_SIZE_DATE,
@@ -814,6 +839,7 @@ impl Renderer {
             foreground,
             panes: Vec::new(),
             picture: None,
+            wave: None,
             frost: self.frost_brush(),
             blur: 0.0,
             dense_frost: None,
@@ -979,6 +1005,46 @@ impl Renderer {
         swap.present(self.waits)
     }
 
+    /// Shows the wave in the first pane of a surface, wherever that is now. While the
+    /// water is still, nothing of it exists.
+    pub fn render_wave(
+        &mut self,
+        surface: &mut GlassSurface,
+        ripple: &Ripple,
+        scale: f32,
+    ) -> Result<()> {
+        let dpi = surface.dpi_scale();
+        let place = surface.panes.first().and_then(|pane| pane.placed);
+        let picture = place.and_then(|Placed { rect, .. }| {
+            let width = rect.w.round().max(1.0) as u32;
+            Some((rect, wave::paint(ripple, width, scale, dpi)?))
+        });
+        let Some((pane, picture)) = picture else {
+            return surface.remove_wave();
+        };
+        let size = (picture.width, picture.height);
+        if !matches!(&surface.wave, Some(layer) if layer.size == size) {
+            surface.remove_wave()?;
+            let visual = self.compositor.CreateSpriteVisual()?;
+            let swap = self.create_swap_chain(&visual, size, surface.dpi)?;
+            let layers = surface.panes[0].container.Children()?;
+            layers.InsertAtTop(&visual)?;
+            surface.wave = Some(WaveLayer { visual, swap, size });
+        }
+        if let Some(layer) = &surface.wave {
+            layer.visual.SetOffset(Vector3 {
+                X: 0.0,
+                Y: pane.h - picture.height as f32,
+                Z: 0.0,
+            })?;
+            let (pixels, pitch) = (picture.bgra.as_ptr().cast(), 4 * picture.width);
+            // SAFETY: the picture is as large as the target.
+            unsafe { layer.swap.target.CopyFromMemory(None, pixels, pitch)? };
+            layer.swap.present(false)?;
+        }
+        Ok(())
+    }
+
     /// The same for an ordinary window. Its size does not follow that of the dock.
     pub fn render_dialog(
         &mut self,
@@ -1113,6 +1179,7 @@ impl Renderer {
                 ink,
                 scale,
                 dpi_scale: dpi as f32 / 96.0,
+                place: Matrix3x2::identity(),
             });
             let ended = context.EndDraw(None, None);
             context.SetTarget(None);
@@ -1297,6 +1364,8 @@ pub struct Canvas<'a> {
     ink: Ink,
     scale: f32,
     dpi_scale: f32,
+    /// Where everything is drawn, from `transformed`.
+    place: Matrix3x2,
 }
 
 fn inset_shape(rect: &RectF, radius: f32, inset: f32) -> D2D1_ROUNDED_RECT {
@@ -1345,6 +1414,41 @@ impl Canvas<'_> {
         (self.ink, self.scale) = (ink, scale);
         draw(self);
         (self.ink, self.scale) = before;
+    }
+
+    /// Draws somewhere else, or turned.
+    pub fn transformed(&mut self, transform: Matrix3x2, draw: impl FnOnce(&mut Self)) {
+        let before = self.place;
+        self.place = transform * before;
+        unsafe { self.gpu.context.SetTransform(&self.place) };
+        draw(self);
+        self.place = before;
+        unsafe { self.gpu.context.SetTransform(&before) };
+    }
+
+    /// Draws everything as one picture that is not quite there, from 0 to 1.
+    pub fn faded(&mut self, opacity: f32, draw: impl FnOnce(&mut Self)) {
+        if opacity >= 1.0 {
+            return draw(self);
+        }
+        const EVERYWHERE: f32 = 100_000.0;
+        let layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: d2d_rect(&RectF::new(
+                -EVERYWHERE,
+                -EVERYWHERE,
+                2.0 * EVERYWHERE,
+                2.0 * EVERYWHERE,
+            )),
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Matrix3x2::identity(),
+            opacity: opacity.max(0.0),
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.gpu.context.PushLayer(&layer, None) };
+        draw(self);
+        unsafe { self.gpu.context.PopLayer() };
     }
 
     /// With the edges on whole pixels, where shapes and symbols are crisp.
@@ -1592,13 +1696,16 @@ impl Canvas<'_> {
         let unit = rect.w / GRID;
         let pen = theme::SYMBOL_STROKE * self.scale / unit;
         let spread = theme::MARK_SHADOW_SPREAD / unit;
-        let place = |drop: f32| Matrix3x2 {
-            M11: unit,
-            M12: 0.0,
-            M21: 0.0,
-            M22: unit,
-            M31: rect.x,
-            M32: rect.y + drop,
+        let place = |drop: f32| {
+            let on_grid = Matrix3x2 {
+                M11: unit,
+                M12: 0.0,
+                M21: 0.0,
+                M22: unit,
+                M31: rect.x,
+                M32: rect.y + drop,
+            };
+            on_grid * self.place
         };
         let draw = |path: &ID2D1PathGeometry, width: f32, color: ColorRgba| unsafe {
             context.DrawGeometry(path, self.solid(color), width, &self.gpu.round_stroke);
@@ -1623,7 +1730,7 @@ impl Canvas<'_> {
             unsafe { context.FillGeometry(fill, self.solid(color), None) };
             draw(fill, pen / 2.0, color); // rounds the corners
         }
-        unsafe { context.SetTransform(&Matrix3x2::identity()) };
+        unsafe { context.SetTransform(&self.place) };
     }
 
     /// One line of text above its shadow, which fades with it.
@@ -2004,6 +2111,59 @@ pub(crate) mod tests {
             .render_dock(&mut surface, &state, &layout, &content)
             .unwrap();
         renderer.trim();
+    }
+
+    /// A dock without music has nothing of it on the GPU.
+    #[test]
+    fn the_wave_exists_only_while_it_moves() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let queue = Rc::new(EventQueue::default());
+        let window = OverlayWindow::new(Surface::Dock, queue).unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        let ripple = |level: f32| Ripple {
+            bands: [level; crate::core::spectrum::BANDS],
+            time: 1.0,
+        };
+        for dpi in [96, 144] {
+            renderer
+                .resize_surface(&mut surface, 1200, 200, dpi)
+                .unwrap();
+            // Before the dock was drawn, there is no glass for it.
+            renderer
+                .render_wave(&mut surface, &ripple(1.0), 1.0)
+                .unwrap();
+            for width in [500.0, 560.0] {
+                let glass = pane(RectF::new(40.0, 20.0, width, 62.0), theme::GLASS_TINT_DARK);
+                renderer
+                    .render(&mut surface, &[glass], 1.0, |_| {})
+                    .unwrap();
+                let children = |surface: &GlassSurface| {
+                    let layers = surface.panes[0].container.Children().unwrap();
+                    layers.Count().unwrap()
+                };
+                for level in [0.4, 1.0, 0.0, 0.6, 0.0] {
+                    renderer
+                        .render_wave(&mut surface, &ripple(level), 1.0)
+                        .unwrap();
+                    let is_there = level > 0.0;
+                    assert_eq!(surface.wave.is_some(), is_there);
+                    // The blur, the tint and the wave.
+                    assert_eq!(children(&surface), 2 + i32::from(is_there));
+                    if let Some(layer) = &surface.wave {
+                        let scale = dpi as f32 / 96.0;
+                        assert_eq!(layer.size.0, (width * scale) as u32);
+                        assert!((layer.size.1 as f32) < 24.0 * scale, "a low strip");
+                    }
+                }
+            }
+        }
+        renderer
+            .render_wave(&mut surface, &ripple(1.0), 1.0)
+            .unwrap();
+        surface.invalidate();
+        assert!(surface.wave.is_none());
     }
 
     /// The window region is `to_px`. A pane that is one pixel wider would lose

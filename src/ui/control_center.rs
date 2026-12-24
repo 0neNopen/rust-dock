@@ -3,26 +3,70 @@
 //! Between the cards, the desktop stays visible as it is. Each card has its own
 //! pane of glass, and all of them share one window, one swap chain and one shadow.
 //! Nothing of that exists while the Control Center is closed.
+//!
+//! What needs more room, such as the list of networks, has a page that takes the place
+//! of the cards.
+
+mod page;
+mod sound;
+mod wifi;
 
 use std::rc::Rc;
 
 use windows::core::Result;
+use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::core::animation::Spring1D;
 use crate::core::control_state::{
     slider_value, Battery, Brightness, Change, Health, Radio, SystemStatus, Volume,
 };
 use crate::core::events::Surface;
 use crate::core::geometry::RectF;
+use crate::core::mixer_state::{MixerChange, Sounds};
 use crate::platform::media::{Media, Track};
+use crate::platform::wifi_scan::{self, Ssid};
 use crate::platform::window::EventQueue;
-use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign};
+use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
 use crate::ui::icons_vec::{Symbol, BATTERY_CELL, GRID};
-use crate::ui::painter::Painter;
+use crate::ui::painter::{faded, Painter};
 use crate::ui::popover::{Placement, PopoverWindow};
 use crate::ui::theme;
 
+use page::{List, Pointer, Rows, FOOT, HEAD};
+
 /// The key of the artwork in the icon cache. No app has a key like this.
 pub const ARTWORK_KEY: &str = "\0artwork";
+
+/// What the Control Center shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlView {
+    /// All cards.
+    #[default]
+    Main,
+    /// The networks nearby.
+    WiFi,
+    /// The outputs, and the volume of each app.
+    Sound,
+}
+
+impl ControlView {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Main => "",
+            Self::WiFi => "Wi-Fi",
+            Self::Sound => "Sound",
+        }
+    }
+
+    /// The button that leads to the settings of Windows.
+    fn foot(self) -> (&'static str, Option<Control>) {
+        match self {
+            Self::Main => ("", None),
+            Self::WiFi => ("More Wi-Fi settings", Some(Control::WifiSettings)),
+            Self::Sound => ("More sound settings", Some(Control::SoundSettings)),
+        }
+    }
+}
 
 /// Something in the Control Center that reacts to the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +76,7 @@ pub enum Control {
     Project,
     Settings,
     Wifi,
-    /// Opens the list of networks.
+    /// Turns to the page with the networks.
     Networks,
     Bluetooth,
     BluetoothDevices,
@@ -46,6 +90,26 @@ pub enum Control {
     Brightness,
     Mute,
     Volume,
+    /// Turns to the page with the outputs and the apps.
+    Sounds,
+    /// From a page back to the cards.
+    Back,
+    /// Looks for networks once more.
+    Rescan,
+    /// Connects to it.
+    Network(Ssid),
+    /// Leaves the network, or gives up the attempt to connect to it.
+    Disconnect,
+    /// The settings of Windows for the access to the location.
+    LocationSettings,
+    /// The settings of Windows for Wi-Fi.
+    WifiSettings,
+    /// Plays everything there.
+    Output(u32),
+    AppMute(u32),
+    AppVolume(u32),
+    /// The settings of Windows for sound.
+    SoundSettings,
 }
 
 impl Control {
@@ -61,7 +125,7 @@ impl Control {
     }
 
     fn is_slider(self) -> bool {
-        matches!(self, Self::Volume | Self::Brightness)
+        matches!(self, Self::Volume | Self::Brightness | Self::AppVolume(_))
     }
 }
 
@@ -70,6 +134,8 @@ impl Control {
 pub enum Command {
     Click(Control),
     Change(Change),
+    /// Something about an app or an output.
+    Mix(MixerChange),
 }
 
 /// Everything that the cards show.
@@ -81,6 +147,10 @@ pub struct Content<'a> {
     /// `None` if the settings do not want a media card.
     pub media: Option<&'a Media>,
     pub keep_awake: bool,
+    /// What the page with the networks shows.
+    pub networks: &'a wifi_scan::Report,
+    /// What the page with the outputs and the apps shows.
+    pub sounds: &'a Sounds,
 }
 
 /// The symbols of the Mini Control Island. What does not exist is dimmed, like
@@ -99,10 +169,16 @@ fn wifi_symbol(status: &SystemStatus) -> Symbol {
 
 fn volume_symbol(status: &SystemStatus) -> Symbol {
     match status.volume {
-        Some(Volume { muted: true, .. }) => Symbol::VolumeMuted,
-        Some(Volume { level, .. }) => Symbol::Volume((level * 3.0).ceil().clamp(0.0, 3.0) as u8),
+        Some(Volume { level, muted }) => loudness(level, muted),
         None => Symbol::Volume(0),
     }
+}
+
+pub(super) fn loudness(level: f32, is_muted: bool) -> Symbol {
+    if is_muted {
+        return Symbol::VolumeMuted;
+    }
+    Symbol::Volume((level * 3.0).ceil().clamp(0.0, 3.0) as u8)
 }
 
 fn wifi_detail(status: &SystemStatus) -> &str {
@@ -139,6 +215,10 @@ enum Card {
     Brightness,
     Volume,
     Battery,
+    /// The three cards of a page.
+    Head,
+    List,
+    Foot,
 }
 
 /// The rows from top to bottom, with their heights. The cards of a row share its
@@ -183,6 +263,7 @@ impl Modules {
 /// Where everything is, in window DIPs. The edges of the cards are on whole pixels.
 #[derive(Debug, Default)]
 struct Layout {
+    view: ControlView,
     modules: Modules,
     /// The scale of the dock, or less where the monitor is too low for that.
     scale: f32,
@@ -190,6 +271,8 @@ struct Layout {
     height: f32,
     cards: Vec<(Card, RectF)>,
     parts: Vec<(Control, RectF)>,
+    /// The rows of a page.
+    list: Option<List>,
 }
 
 impl Layout {
@@ -233,6 +316,32 @@ impl Layout {
         layout
     }
 
+    /// A page in the place of these cards.
+    fn turned_to(mut self, view: ControlView, dpi_scale: f32) -> Self {
+        let (s, bottom) = (self.scale, self.height);
+        let gap = theme::CONTROL_CARD_GAP * s;
+        let card = |top: f32, bottom: f32| {
+            RectF::new(0.0, top, self.width, bottom - top).rounded(dpi_scale)
+        };
+        let head = card(0.0, HEAD * s);
+        let foot = card(bottom - FOOT * s, bottom);
+        let list = card(HEAD * s + gap, bottom - FOOT * s - gap);
+        self.view = view;
+        self.cards = vec![(Card::Head, head), (Card::List, list), (Card::Foot, foot)];
+        self.list = Some(List::new(&list, s));
+        let parts = page::head(&head, s);
+        self.parts = vec![(Control::Back, parts.back)];
+        let (_, settings) = view.foot();
+        self.parts.extend(settings.map(|control| (control, foot)));
+        if view == ControlView::WiFi {
+            self.parts.extend([
+                (Control::Rescan, parts.refresh),
+                (Control::Wifi, parts.switch),
+            ]);
+        }
+        self
+    }
+
     fn add_parts(&mut self, card: Card, rect: &RectF) {
         let s = self.scale;
         let mut add = |control, area| self.parts.push((control, area));
@@ -266,35 +375,32 @@ impl Layout {
             Card::Volume => {
                 add(Control::Mute, RectF::new(rect.x, rect.y, rect.h, rect.h));
                 add(Control::Volume, slider(rect, s).area);
+                add(Control::Sounds, slider(rect, s).more);
             }
-            Card::Battery => {}
+            Card::Battery | Card::Head | Card::List | Card::Foot => {}
         }
-    }
-
-    fn card(&self, card: Card) -> Option<RectF> {
-        let mut cards = self.cards.iter();
-        cards.find(|(c, _)| *c == card).map(|(_, rect)| *rect)
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<Control> {
         let mut parts = self.parts.iter();
         let part = parts.find(|(_, area)| area.contains(x, y));
-        part.map(|(control, _)| *control)
+        let in_list = || self.list.as_ref()?.hit_test(x, y);
+        part.map(|(control, _)| *control).or_else(in_list)
     }
 
     /// The track of a slider.
     fn track(&self, control: Control) -> Option<RectF> {
-        let card = match control {
-            Control::Volume => Card::Volume,
-            Control::Brightness => Card::Brightness,
-            _ => return None,
-        };
-        self.card(card).map(|card| slider(&card, self.scale).track)
+        let mut parts = self.parts.iter();
+        let part = parts.find(|(known, _)| *known == control);
+        let in_list = || self.list.as_ref()?.area(control);
+        let area = part.map(|(_, area)| *area).or_else(in_list)?;
+        let is_slider = control.is_slider();
+        is_slider.then(|| area.inset(REACH * self.scale, 0.0))
     }
 
     fn radius(&self, card: Card, rect: &RectF) -> f32 {
         match card {
-            Card::Brightness | Card::Volume => rect.h / 2.0,
+            Card::Brightness | Card::Volume | Card::Head => rect.h / 2.0,
             _ => (theme::CONTROL_PILL_RADIUS * self.scale).min(rect.h / 2.0),
         }
     }
@@ -306,22 +412,29 @@ struct SliderParts {
     value: RectF,
     /// Where a press moves the knob.
     area: RectF,
+    /// The button that opens more, along the right edge. Not every slider has one, but
+    /// all of them leave the room, so that they are equally long.
+    more: RectF,
 }
+
+/// The knob of a slider reaches beyond the ends of its track.
+const REACH: f32 = 10.0;
 
 fn slider(card: &RectF, s: f32) -> SliderParts {
     const ICON: f32 = 20.0;
     const TRACK: f32 = 6.0;
-    /// The knob reaches beyond the ends of the track.
-    const REACH: f32 = 10.0;
+    const MORE: f32 = 32.0;
     let (left, middle) = (card.x + 50.0 * s, card.center_y());
-    let right = card.right() - 60.0 * s;
+    let more = card.right() - MORE * s;
+    let right = more - 44.0 * s;
     let icon_x = card.x + 14.0 * s;
     let reach = REACH * s;
     SliderParts {
         icon: RectF::new(icon_x, middle - ICON / 2.0 * s, ICON * s, ICON * s),
         track: RectF::new(left, middle - TRACK / 2.0 * s, right - left, TRACK * s),
-        value: RectF::new(card.right() - 50.0 * s, card.y, 36.0 * s, card.h),
+        value: RectF::new(more - 38.0 * s, card.y, 36.0 * s, card.h),
         area: RectF::new(left, card.y, right - left, card.h).inset(-reach, 0.0),
+        more: RectF::new(more, card.y, MORE * s, card.h),
     }
 }
 
@@ -377,45 +490,101 @@ fn player(card: &RectF, s: f32) -> PlayerParts {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Press {
-    on: Control,
+    /// `None` on an empty place of a list.
+    on: Option<Control>,
     x: f32,
+    y: f32,
+    /// How far the list was scrolled then.
+    scrolled: f32,
+    /// The pointer moves the list. That is no click.
+    is_pull: bool,
 }
 
 /// The cards, and what the pointer does with them.
 #[derive(Debug, Default)]
 struct Panel {
     layout: Layout,
+    /// Where the pointer was seen last, in window DIPs.
+    pointer: Option<(f32, f32)>,
     hover: Option<Control>,
     press: Option<Press>,
 }
 
 impl Panel {
+    /// Finds out what is below the pointer now, also after something has moved there.
+    /// Returns whether that looks different.
+    fn point(&mut self) -> bool {
+        let on = self.pointer.and_then(|(x, y)| self.layout.hit_test(x, y));
+        std::mem::replace(&mut self.hover, on) != on
+    }
+
     fn press(&mut self, x: f32, y: f32) -> Option<Command> {
-        let on = self.layout.hit_test(x, y)?;
-        self.hover = Some(on);
-        self.press = Some(Press { on, x });
+        self.pointer = Some((x, y));
+        self.point();
+        let list = self.layout.list.as_ref();
+        let list = list.filter(|list| list.contains(x, y));
+        if self.hover.is_none() && list.is_none() {
+            return None;
+        }
+        self.press = Some(Press {
+            on: self.hover,
+            x,
+            y,
+            scrolled: list.map_or(0.0, List::scrolled),
+            is_pull: false,
+        });
         self.slide()
     }
 
     /// Returns whether something looks different, and what to do.
     fn moved(&mut self, x: f32, y: f32) -> (bool, Option<Command>) {
-        if let Some(press) = self.press.as_mut().filter(|press| press.on.is_slider()) {
-            press.x = x;
-            return (true, self.slide());
+        self.pointer = Some((x, y));
+        if let Some(press) = &mut self.press {
+            if press.on.is_some_and(Control::is_slider) {
+                press.x = x;
+                return (true, self.slide());
+            }
+            if self.pull(y) {
+                return (true, None);
+            }
         }
-        let hover = self.layout.hit_test(x, y);
-        (std::mem::replace(&mut self.hover, hover) != hover, None)
+        (self.point(), None)
+    }
+
+    /// Moves a list like paper that the pointer holds.
+    fn pull(&mut self, y: f32) -> bool {
+        /// A click may slip as far as this.
+        const SLACK: f32 = 6.0;
+        let (Some(press), Some(list)) = (&mut self.press, &mut self.layout.list) else {
+            return false;
+        };
+        if !list.contains(press.x, press.y) {
+            return false;
+        }
+        if !press.is_pull {
+            if (y - press.y).abs() < SLACK * self.layout.scale {
+                return false;
+            }
+            press.y = y;
+        }
+        press.is_pull = list.pull(press.scrolled, y - press.y);
+        if press.is_pull {
+            self.hover = None;
+        }
+        press.is_pull
     }
 
     fn release(&mut self, x: f32, y: f32) -> Option<Command> {
         let press = self.press.take();
-        self.hover = self.layout.hit_test(x, y);
-        let on = press?.on;
+        self.pointer = Some((x, y));
+        self.point();
+        let on = press.filter(|press| !press.is_pull)?.on?;
         (self.hover == Some(on) && !on.is_slider()).then_some(Command::Click(on))
     }
 
     /// The pointer went away. Returns whether something looks different.
     fn left(&mut self) -> bool {
+        self.pointer = None;
         self.hover.take().is_some()
     }
 
@@ -426,20 +595,39 @@ impl Panel {
     /// The value below a pointer that drags a slider.
     fn slide(&self) -> Option<Command> {
         let press = self.press?;
-        let track = self.layout.track(press.on)?;
+        let on = press.on?;
+        let track = self.layout.track(on)?;
         let value = slider_value(press.x, track.x, track.w);
-        Some(Command::Change(match press.on {
-            Control::Brightness => Change::Brightness(value),
-            _ => Change::Volume(value),
-        }))
+        Some(match on {
+            Control::Brightness => Command::Change(Change::Brightness(value)),
+            Control::AppVolume(app) => Command::Mix(MixerChange::Level(app, value)),
+            _ => Command::Change(Change::Volume(value)),
+        })
     }
 
     /// Where the knob of a slider is while it is dragged, from 0 to 1. Values are
     /// whole percents, but the knob moves as smoothly as the pointer.
-    fn dragged(&self, control: Control) -> Option<f32> {
-        let press = self.press.filter(|press| press.on == control)?;
-        let track = self.layout.track(control)?;
-        Some(((press.x - track.x) / track.w).clamp(0.0, 1.0))
+    fn dragged(&self) -> Option<(Control, f32)> {
+        let press = self.press?;
+        let on = press.on?;
+        let track = self.layout.track(on)?;
+        Some((on, ((press.x - track.x) / track.w).clamp(0.0, 1.0)))
+    }
+
+    /// The control under the pointer, and whether it is held down.
+    fn active(&self) -> Option<(Control, bool)> {
+        let hover = self.hover?;
+        match self.press {
+            Some(press) if press.on != Some(hover) => None,
+            press => Some((hover, press.is_some())),
+        }
+    }
+
+    fn pointer(&self) -> Pointer {
+        Pointer {
+            active: self.active(),
+            dragged: self.dragged(),
+        }
     }
 }
 
@@ -476,9 +664,14 @@ impl Painter<'_, '_> {
         }
         self.label(title, &parts.title, TextAlign::Leading, self.ink.primary);
         self.caption(detail, &parts.detail, TextAlign::Leading);
-        let chevron = self.square(parts.more.center_x(), card.center_y(), 16.0);
-        self.canvas
-            .symbol(Symbol::Chevron, &chevron, self.ink.quiet);
+        self.chevron(&parts.more);
+    }
+
+    /// The button at the right end of a card that opens more.
+    fn chevron(&mut self, area: &RectF) {
+        let square = self.square(area.center_x(), area.center_y(), 16.0);
+        let ink = self.ink.quiet;
+        self.canvas.symbol(Symbol::Chevron, &square, ink);
     }
 
     /// `value` is `None` without a device. `knob` is where the pointer holds it.
@@ -490,32 +683,44 @@ impl Painter<'_, '_> {
         knob: Option<f32>,
         is_on: bool,
     ) {
-        const KNOB: f32 = 16.0;
-        let parts = slider(card, self.s);
-        let ink = self.ink.primary;
-        let faded = ink.with_alpha(ink.a * INACTIVE);
+        let (parts, ink) = (slider(card, self.s), self.ink);
         let (x, y) = (parts.icon.center_x(), parts.icon.center_y());
         let icon = self.square(x, y, 20.0);
-        let color = if value.is_some() { ink } else { faded };
-        self.canvas.symbol(symbol, &icon, color);
-
-        let track = parts.track;
-        let radius = track.h / 2.0;
-        self.canvas.recess(&track, radius);
         let Some(value) = value else {
-            return;
+            let ink = faded(ink.primary, INACTIVE);
+            self.canvas.symbol(symbol, &icon, ink);
+            return self.canvas.recess(&parts.track, parts.track.h / 2.0);
         };
+        self.canvas.symbol(symbol, &icon, ink.primary);
+        self.track(&parts.track, value, knob, is_on);
+        let percent = format!("{:.0}%", value * 100.0);
+        let color = if is_on { ink.primary } else { ink.quiet };
+        self.label(&percent, &parts.value, TextAlign::Trailing, color);
+    }
+
+    /// The track of a slider with its knob, which the pointer may hold elsewhere.
+    fn track(&mut self, track: &RectF, value: f32, knob: Option<f32>, is_on: bool) {
+        const KNOB: f32 = 16.0;
+        let radius = track.h / 2.0;
+        if is_on {
+            self.canvas.recess(track, radius);
+        }
         let filled = track.w * knob.unwrap_or(value);
         let fill = RectF::new(track.x, track.y, filled, track.h);
-        let color = if is_on { theme::ACCENT_BLUE } else { faded };
+        let color = if is_on {
+            theme::ACCENT_BLUE
+        } else {
+            faded(self.ink.primary, INACTIVE)
+        };
         if filled > 0.0 {
             self.canvas.fill(&fill, radius.min(filled / 2.0), color);
         }
-        self.canvas
-            .knob(track.x + filled, track.center_y(), KNOB * self.s);
-        let percent = format!("{:.0}%", value * 100.0);
-        let color = if is_on { ink } else { self.ink.quiet };
-        self.label(&percent, &parts.value, TextAlign::Trailing, color);
+        if !is_on {
+            // On top, because only its edge can be seen on white.
+            self.canvas.recess(track, radius);
+        }
+        let (x, y) = (track.x + filled, track.center_y());
+        self.canvas.knob(x, y, KNOB * self.s);
     }
 
     fn battery(&mut self, card: &RectF, battery: Battery) {
@@ -555,7 +760,7 @@ impl Painter<'_, '_> {
         }
     }
 
-    fn media(&mut self, card: &RectF, media: &Media, hover: Option<(Control, bool)>) {
+    fn media(&mut self, card: &RectF, media: &Media, pointer: &Pointer) {
         let parts = player(card, self.s);
         let track = match media {
             Media::Track(track) => Some(track),
@@ -599,7 +804,7 @@ impl Painter<'_, '_> {
             (Control::Next, Symbol::Next),
         ];
         for ((control, symbol), area) in buttons.into_iter().zip(parts.buttons) {
-            if let Some((_, is_pressed)) = hover.filter(|(on, _)| *on == control) {
+            if let Some(is_pressed) = pointer.on(control) {
                 self.highlight_circle(area.center_x(), area.center_y(), 30.0, is_pressed);
             }
             let color = if track.is_some() {
@@ -613,50 +818,157 @@ impl Painter<'_, '_> {
     }
 }
 
-impl Panel {
-    /// The control under the pointer, and whether it is held down.
-    fn active(&self) -> Option<(Control, bool)> {
-        let hover = self.hover?;
-        match self.press {
-            Some(press) if press.on != hover => None,
-            press => Some((hover, press.is_some())),
+impl Painter<'_, '_> {
+    /// The head of a page, up to its title.
+    fn head(&mut self, card: &RectF, title: &str, pointer: &Pointer) {
+        let (parts, s) = (page::head(card, self.s), self.s);
+        let (x, y) = (parts.back.x + 22.0 * s, card.center_y());
+        if let Some(is_pressed) = pointer.on(Control::Back) {
+            self.highlight_circle(x, y, 30.0, is_pressed);
+        }
+        let square = self.square(x, y, 20.0);
+        self.canvas.symbol(Symbol::Back, &square, self.ink.primary);
+        let (style, ink) = (TextStyle::Page, self.ink.primary);
+        self.canvas
+            .text(title, &parts.title, style, TextAlign::Leading, ink);
+    }
+
+    /// The button that looks for networks, and the switch of the radio.
+    fn wifi_head(
+        &mut self,
+        card: &RectF,
+        pointer: &Pointer,
+        status: &SystemStatus,
+        motion: &Motion,
+    ) {
+        const SWITCH: (f32, f32) = (40.0, 22.0);
+        let (parts, y) = (page::head(card, self.s), card.center_y());
+        let x = parts.refresh.center_x();
+        let is_on = status.wifi == Radio::On;
+        let on = pointer.on(Control::Rescan).filter(|_| is_on);
+        if let Some(is_pressed) = on {
+            self.highlight_circle(x, y, 30.0, is_pressed);
+        }
+        let square = self.square(x, y, 18.0);
+        let ink = self.ink.primary;
+        let share = if is_on && !motion.is_busy {
+            1.0
+        } else {
+            INACTIVE
+        };
+        let center = Vector2 {
+            X: square.center_x(),
+            Y: square.center_y(),
+        };
+        let turned = Matrix3x2::rotation_around(motion.spin, center);
+        self.canvas.transformed(turned, |canvas| {
+            canvas.symbol(Symbol::Restart, &square, ink.with_alpha(ink.a * share));
+        });
+        let (width, height) = (SWITCH.0 * self.s, SWITCH.1 * self.s);
+        let x = parts.switch.center_x() - width / 2.0;
+        let area = RectF::new(x, y - height / 2.0, width, height);
+        let area = self.canvas.on_pixels(&area);
+        let share = if status.wifi == Radio::Missing {
+            INACTIVE
+        } else {
+            1.0
+        };
+        let is_hovered = pointer.on(Control::Wifi).is_some();
+        self.toggle(&area, motion.switch.value(), share, is_hovered);
+    }
+}
+
+/// What moves on a page.
+#[derive(Debug)]
+struct Motion {
+    /// How far the content of a new page is away from its place: from 1 on the right,
+    /// or from -1 on the left, to 0.
+    turn: Spring1D,
+    /// The switch in the head, from 0 to 1.
+    switch: Spring1D,
+    /// The angle of the arrow that stands for a search.
+    spin: f32,
+    /// A search goes on.
+    is_busy: bool,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            turn: Spring1D::new(0.0, 24.0, 0.004),
+            switch: Spring1D::new(0.0, 30.0, 0.004),
+            spin: 0.0,
+            is_busy: false,
+        }
+    }
+}
+
+impl Motion {
+    fn tick(&mut self, dt: f32) {
+        /// In degrees per second.
+        const SPEED: f32 = 300.0;
+        self.turn.tick(dt);
+        self.switch.tick(dt);
+        if self.is_busy || self.spin > 0.0 {
+            self.spin += SPEED * dt;
+        }
+        if self.spin >= 360.0 {
+            // It ends where it began, when the search is over.
+            self.spin = if self.is_busy { self.spin % 360.0 } else { 0.0 };
         }
     }
 
-    fn draw(&self, painter: &mut Painter, glass: &[Glass], content: &Content) {
-        let s = self.layout.scale;
-        let active = self.active();
-        let status = content.status;
+    fn is_moving(&self) -> bool {
+        let is_turning = !self.turn.is_settled() || !self.switch.is_settled();
+        is_turning || self.is_busy || self.spin > 0.0
+    }
+}
+
+impl Panel {
+    /// The glass of all cards, and what lights up below their rims.
+    fn draw_glass(&self, painter: &mut Painter, glass: &[Glass]) {
+        let pointer = self.pointer();
         for ((card, rect), glass) in self.layout.cards.iter().zip(glass) {
-            let on = |control| active.filter(|(hover, _)| *hover == control);
-            let whole = match card {
-                Card::Screenshot => on(Control::Screenshot),
-                Card::Project => on(Control::Project),
-                Card::Settings => on(Control::Settings),
-                Card::Wifi => on(Control::Wifi),
-                Card::Bluetooth => on(Control::Bluetooth),
-                Card::KeepAwake => on(Control::KeepAwake),
-                Card::Lock => on(Control::Lock),
-                Card::Sleep => on(Control::Sleep),
+            let control = match card {
+                Card::Screenshot => Some(Control::Screenshot),
+                Card::Project => Some(Control::Project),
+                Card::Settings => Some(Control::Settings),
+                Card::Wifi => Some(Control::Wifi),
+                Card::Bluetooth => Some(Control::Bluetooth),
+                Card::KeepAwake => Some(Control::KeepAwake),
+                Card::Lock => Some(Control::Lock),
+                Card::Sleep => Some(Control::Sleep),
+                Card::Foot => self.layout.view.foot().1,
                 Card::Media | Card::Brightness | Card::Volume | Card::Battery => None,
+                Card::Head | Card::List => None,
             };
-            if let Some((_, is_pressed)) = whole {
+            if let Some(is_pressed) = control.and_then(|control| pointer.on(control)) {
                 painter.highlight(rect, glass.radius, is_pressed);
             }
             painter.canvas.glass(glass);
+        }
+    }
+
+    fn draw(&self, painter: &mut Painter, content: &Content, rows: &Rows, motion: &Motion) {
+        let s = self.layout.scale;
+        let pointer = self.pointer();
+        let status = content.status;
+        for (card, rect) in &self.layout.cards {
+            // The small buttons that the card itself does not stand for.
             let small = match card {
-                Card::Wifi => on(Control::Networks),
-                Card::Bluetooth => on(Control::BluetoothDevices),
-                Card::Volume => on(Control::Mute),
-                _ => None,
+                Card::Wifi => vec![(Control::Networks, toggle(rect, s).more)],
+                Card::Bluetooth => vec![(Control::BluetoothDevices, toggle(rect, s).more)],
+                Card::Volume => {
+                    let parts = slider(rect, s);
+                    vec![(Control::Mute, parts.icon), (Control::Sounds, parts.more)]
+                }
+                _ => vec![],
             };
-            if let Some((control, is_pressed)) = small {
-                let center = if control == Control::Mute {
-                    slider(rect, s).icon.center_x()
-                } else {
-                    toggle(rect, s).more.center_x()
-                };
-                painter.highlight_circle(center, rect.center_y(), 28.0, is_pressed);
+            for (control, area) in small {
+                if let Some(is_pressed) = pointer.on(control) {
+                    let (x, y) = (area.center_x(), rect.center_y());
+                    painter.highlight_circle(x, y, 28.0, is_pressed);
+                }
             }
             match card {
                 Card::Screenshot => {
@@ -687,7 +999,7 @@ impl Panel {
                 Card::Sleep => painter.tile(rect, Symbol::Sleep, "Sleep", false),
                 Card::Media => {
                     if let Some(media) = content.media {
-                        painter.media(rect, media, active);
+                        painter.media(rect, media, &pointer);
                     }
                 }
                 Card::Brightness => {
@@ -695,19 +1007,35 @@ impl Panel {
                         Brightness::Level(level) => Some(level),
                         Brightness::Unknown | Brightness::Unsupported => None,
                     };
-                    let knob = self.dragged(Control::Brightness);
+                    let knob = pointer.knob(Control::Brightness);
                     painter.slider(rect, Symbol::Brightness, value, knob, true);
                 }
                 Card::Volume => {
                     let value = status.volume.map(|volume| volume.level);
                     let is_on = status.volume.is_some_and(|volume| !volume.muted);
-                    let knob = self.dragged(Control::Volume);
+                    let knob = pointer.knob(Control::Volume);
                     painter.slider(rect, volume_symbol(status), value, knob, is_on);
+                    painter.chevron(&slider(rect, s).more);
                 }
                 Card::Battery => {
                     if let Some(battery) = content.battery {
                         painter.battery(rect, battery);
                     }
+                }
+                Card::Head => {
+                    painter.head(rect, self.layout.view.title(), &pointer);
+                    if self.layout.view == ControlView::WiFi {
+                        painter.wifi_head(rect, &pointer, status, motion);
+                    }
+                }
+                Card::List => {
+                    if let Some(list) = &self.layout.list {
+                        list.draw(painter, rows, &pointer);
+                    }
+                }
+                Card::Foot => {
+                    let (label, _) = self.layout.view.foot();
+                    painter.button(rect, Symbol::Settings, None, label);
                 }
             }
         }
@@ -718,6 +1046,8 @@ impl Panel {
 
 pub struct ControlCenter {
     panel: Panel,
+    view: ControlView,
+    motion: Motion,
     /// Where it was opened. `None` while it is closed.
     place: Option<Placement>,
     /// The hash of the artwork in the icon cache.
@@ -725,10 +1055,21 @@ pub struct ControlCenter {
     window: PopoverWindow,
 }
 
+/// What the page of a view lists.
+fn rows<'a>(view: ControlView, content: &Content<'a>) -> Rows<'a> {
+    match view {
+        ControlView::Main => Rows::new(),
+        ControlView::WiFi => wifi::rows(content.status, content.networks),
+        ControlView::Sound => sound::rows(content.sounds),
+    }
+}
+
 impl ControlCenter {
     pub fn new(queue: Rc<EventQueue>) -> Result<Self> {
         Ok(Self {
             panel: Panel::default(),
+            view: ControlView::Main,
+            motion: Motion::default(),
             place: None,
             artwork: None,
             window: PopoverWindow::new(Surface::ControlCenter, queue)?,
@@ -739,6 +1080,10 @@ impl ControlCenter {
         &self.window
     }
 
+    pub fn view(&self) -> ControlView {
+        self.view
+    }
+
     /// Opens the Control Center, or moves it. The caller renders it next.
     pub fn show(
         &mut self,
@@ -746,7 +1091,16 @@ impl ControlCenter {
         place: &Placement,
         content: &Content,
     ) -> Result<()> {
-        let layout = Layout::new(Modules::of(content), place);
+        let mut layout = if self.view == ControlView::Main {
+            Layout::new(Modules::of(content), place)
+        } else {
+            // A page stays as large as the cards were, also if one of them goes away.
+            let cards = Layout::new(self.panel.layout.modules, place);
+            cards.turned_to(self.view, place.monitor.dpi_scale())
+        };
+        if let Some(before) = &self.panel.layout.list {
+            layout.list = layout.list.map(|list| list.with_scroll_of(before));
+        }
         let rect = place.rect(layout.width, layout.height);
         let scaled = Placement {
             scale: layout.scale,
@@ -757,9 +1111,33 @@ impl ControlCenter {
         self.window.open(renderer, &scaled, &rect)
     }
 
+    /// Turns to another page, in the same place. The caller renders it next.
+    pub fn turn_to(
+        &mut self,
+        view: ControlView,
+        renderer: &Renderer,
+        content: &Content,
+    ) -> Result<()> {
+        let Some(place) = self.place.filter(|_| view != self.view) else {
+            return Ok(());
+        };
+        self.view = view;
+        self.panel.press = None;
+        self.panel.layout.list = None;
+        self.motion = Motion::default();
+        // Forward from the right, and back from the left.
+        let is_back = view == ControlView::Main;
+        self.motion.turn.snap_to(if is_back { -1.0 } else { 1.0 });
+        self.motion.turn.set_target(0.0);
+        self.motion.switch.snap_to(switch_of(content));
+        self.show(renderer, &place, content)
+    }
+
     pub fn hide(&mut self, renderer: &mut Renderer) {
         self.window.hide();
         self.panel = Panel::default();
+        self.view = ControlView::Main;
+        self.motion = Motion::default();
         self.place = None;
         if self.artwork.take().is_some() {
             renderer.remove_icon(ARTWORK_KEY);
@@ -797,6 +1175,12 @@ impl ControlCenter {
         self.panel.release(x, y)
     }
 
+    /// Scrolls a page. Returns whether something looks different.
+    pub fn wheel(&mut self, notches: f32) -> bool {
+        let list = self.panel.layout.list.as_mut();
+        list.is_some_and(|list| list.wheel(notches))
+    }
+
     /// Returns whether something looks different.
     pub fn left(&mut self) -> bool {
         self.panel.left()
@@ -807,8 +1191,18 @@ impl ControlCenter {
         self.panel.cancel();
     }
 
+    pub fn needs_animation_tick(&self) -> bool {
+        let list = self.panel.layout.list.as_ref();
+        let is_moving = self.motion.is_moving() || list.is_some_and(List::is_moving);
+        self.window.is_open() && is_moving
+    }
+
     pub fn tick(&mut self, dt: f32) {
         self.window.tick(dt);
+        self.motion.tick(dt);
+        if let Some(list) = &mut self.panel.layout.list {
+            list.tick(dt);
+        }
     }
 
     /// Draws a frame. Does nothing while the Control Center is closed.
@@ -816,11 +1210,20 @@ impl ControlCenter {
         let Some(place) = self.place else {
             return Ok(());
         };
-        if self.panel.layout.modules != Modules::of(content) {
+        let is_main = self.view == ControlView::Main;
+        if is_main && self.panel.layout.modules != Modules::of(content) {
             self.show(renderer, &place, content)?;
         }
         self.upload_artwork(renderer, content.media)?;
-        let panel = &self.panel;
+        let rows = rows(self.view, content);
+        if let Some(list) = &mut self.panel.layout.list {
+            list.fill(&rows);
+            self.motion.switch.set_target(switch_of(content));
+            self.motion.is_busy = content.networks.activity.is_scanning;
+        }
+        // Something else may be below the pointer now.
+        self.panel.point();
+        let (panel, motion) = (&self.panel, &self.motion);
         let tint = renderer.style().popover();
         let pane = |(card, rect): &(Card, RectF)| Glass {
             rect: *rect,
@@ -830,29 +1233,70 @@ impl ControlCenter {
         };
         let glass: Vec<Glass> = panel.layout.cards.iter().map(pane).collect();
         self.window.render(renderer, &glass, |canvas| {
-            panel.draw(&mut Painter::new(canvas), &glass, content);
+            panel.draw_glass(&mut Painter::new(canvas), &glass);
+            /// How far the content of a new page comes from.
+            const WAY: f32 = 26.0;
+            let away = motion.turn.value();
+            let slide = Matrix3x2::translation(away * WAY * canvas.scale(), 0.0);
+            canvas.faded(1.0 - away.abs(), |canvas| {
+                canvas.transformed(slide, |canvas| {
+                    panel.draw(&mut Painter::new(canvas), content, &rows, motion);
+                });
+            });
         })
     }
 }
 
+/// Where the switch in the head of the page belongs.
+fn switch_of(content: &Content) -> f32 {
+    f32::from(u8::from(content.status.wifi == Radio::On))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::sound::tests::sounds;
+    use super::wifi::tests::{found, network, ssid};
     use super::*;
     use crate::core::control_state::Network;
     use crate::platform::icons::IconImage;
     use crate::platform::media::Artwork;
+    use crate::platform::wifi_scan::{Activity, Nearby, Networks, Report};
+    use crate::platform::window::OverlayWindow;
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::compositor::TextStyle;
     use crate::ui::popover::tests::place;
+    use crate::ui::theme::Ink;
     use std::sync::Arc;
 
     /// On a PC without a battery.
     fn content<'a>(status: &'a SystemStatus, media: Option<&'a Media>) -> Content<'a> {
+        const NOTHING: &wifi_scan::Report = &wifi_scan::Report {
+            networks: Networks::Unknown,
+            activity: Activity {
+                is_scanning: false,
+                connecting: None,
+                failed: None,
+            },
+        };
         Content {
             status,
             battery: None,
             media,
             keep_awake: true,
+            networks: NOTHING,
+            sounds: const {
+                &Sounds {
+                    outputs: None,
+                    apps: Vec::new(),
+                }
+            },
+        }
+    }
+
+    impl Layout {
+        fn card(&self, card: Card) -> Option<RectF> {
+            let mut cards = self.cards.iter();
+            cards.find(|(c, _)| *c == card).map(|(_, rect)| *rect)
         }
     }
 
@@ -861,7 +1305,7 @@ mod tests {
         brightness: true,
         battery: true,
     };
-    const CONTROLS: [Control; 16] = [
+    const CONTROLS: [Control; 17] = [
         Control::Screenshot,
         Control::Project,
         Control::Settings,
@@ -878,6 +1322,7 @@ mod tests {
         Control::Brightness,
         Control::Mute,
         Control::Volume,
+        Control::Sounds,
     ];
 
     fn every_combination() -> impl Iterator<Item = Modules> {
@@ -1053,7 +1498,7 @@ mod tests {
             let SliderParts { track, .. } = slider(&panel.layout.card(card).unwrap(), 1.0);
             let y = track.center_y();
             assert_eq!(panel.press(track.center_x(), y), slide(0.5));
-            assert_eq!(panel.dragged(control), Some(0.5));
+            assert_eq!(panel.dragged(), Some((control, 0.5)));
             for (x, y, value) in [
                 (track.x + track.w * 0.25, -900.0, 0.25),
                 (-900.0, y, 0.0),
@@ -1063,9 +1508,9 @@ mod tests {
             }
             // The knob is exactly below the pointer, not at a whole percent.
             panel.moved(track.x + track.w * 0.3333, y);
-            assert!((panel.dragged(control).unwrap() - 0.3333).abs() < 0.0001);
+            assert!((panel.dragged().unwrap().1 - 0.3333).abs() < 0.0001);
             assert_eq!(panel.release(9000.0, y), None, "the last value was sent");
-            assert_eq!(panel.dragged(control), None);
+            assert_eq!(panel.dragged(), None);
             assert_eq!(panel.moved(track.center_x(), y).1, None, "only a hover");
         }
     }
@@ -1103,6 +1548,370 @@ mod tests {
         let hit = |icon: RectF| panel.layout.hit_test(icon.center_x(), icon.center_y());
         assert_eq!(hit(icon(Card::Volume)), Some(Control::Mute));
         assert_eq!(hit(icon(Card::Brightness)), None);
+    }
+
+    #[test]
+    fn both_sliders_are_equally_long() {
+        let panel = panel();
+        let parts = |card| slider(&panel.layout.card(card).unwrap(), 1.0);
+        let (light, sound) = (parts(Card::Brightness), parts(Card::Volume));
+        assert_eq!(
+            (light.track.x, light.track.w),
+            (sound.track.x, sound.track.w)
+        );
+        for parts in [light, sound] {
+            assert!(parts.area.right() <= parts.value.x + 0.01 + REACH);
+            assert!(parts.track.right() < parts.value.x);
+            assert!(parts.value.right() <= parts.more.x);
+        }
+    }
+
+    // ----- pages -----
+
+    const PAGES: [ControlView; 2] = [ControlView::WiFi, ControlView::Sound];
+
+    #[test]
+    fn a_page_takes_exactly_the_place_of_the_cards() {
+        for view in PAGES {
+            for dpi in [96, 120, 144] {
+                for (height, scale) in [(1600, 1.5), (1200, 1.0), (1080, 0.85), (900, 1.0)] {
+                    for modules in every_combination() {
+                        let place = place(dpi, height, scale);
+                        let dpi_scale = place.monitor.dpi_scale();
+                        let cards = Layout::new(modules, &place);
+                        let size = (cards.width, cards.height);
+                        let page = cards.turned_to(view, dpi_scale);
+                        assert_eq!((page.width, page.height), size);
+                        let around = page.cards.iter().map(|(_, rect)| *rect);
+                        let around = around.reduce(RectF::union).unwrap();
+                        assert_eq!((around.x, around.y), (0.0, 0.0));
+                        assert_eq!((around.w, around.h), size, "nothing is stacked");
+                        let [(_, head), (_, list), (_, foot)] = page.cards[..] else {
+                            panic!("a page has three cards");
+                        };
+                        let gap = 8.0 * page.scale;
+                        for (above, below) in [(head, list), (list, foot)] {
+                            let apart = below.y - above.bottom();
+                            assert!((apart - gap).abs() < 1.01 / dpi_scale, "{apart}");
+                        }
+                        assert!(list.h >= 3.0 * 44.0 * page.scale, "{list:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn names(count: usize) -> Vec<String> {
+        (1..=count).map(|n| format!("Network {n}")).collect()
+    }
+
+    /// The page with the networks, on the laptop of this project.
+    fn page_of(networks: Vec<Nearby>) -> Panel {
+        let place = place(96, 1200, 1.0);
+        let mut panel = Panel {
+            layout: Layout::new(EVERYTHING, &place).turned_to(ControlView::WiFi, 1.0),
+            ..Panel::default()
+        };
+        fill(&mut panel, networks);
+        panel
+    }
+
+    fn fill(panel: &mut Panel, networks: Vec<Nearby>) {
+        let status = status(Radio::On, None, None);
+        let report = found(networks);
+        let content = Content {
+            networks: &report,
+            ..content(&status, None)
+        };
+        let rows = rows(ControlView::WiFi, &content);
+        panel.layout.list.as_mut().unwrap().fill(&rows);
+        panel.point();
+    }
+
+    fn unknown(names: &[String]) -> Vec<Nearby> {
+        names.iter().map(|name| network(name)).collect()
+    }
+
+    fn click_at(panel: &mut Panel, (x, y): (f32, f32)) -> Option<Command> {
+        panel.press(x, y);
+        panel.release(x, y)
+    }
+
+    fn middle(area: RectF) -> (f32, f32) {
+        (area.center_x(), area.center_y())
+    }
+
+    #[test]
+    fn everything_on_a_page_can_be_reached() {
+        let names = names(12);
+        let mut networks = unknown(&names);
+        networks[0].is_connected = true;
+        let mut panel = page_of(networks);
+        for control in [
+            Control::Back,
+            Control::Rescan,
+            Control::Wifi,
+            Control::WifiSettings,
+        ] {
+            let at = center(&panel, control);
+            let expected = Some(Command::Click(control));
+            assert_eq!(click_at(&mut panel, at), expected);
+        }
+        let rows = names[1..].iter().map(|name| Control::Network(ssid(name)));
+        for control in std::iter::once(Control::Disconnect).chain(rows) {
+            // The wheel brings it into view.
+            let list = |panel: &Panel| panel.layout.list.as_ref().unwrap().area(control);
+            for _ in 0..40 {
+                let (x, y) = middle(list(&panel).unwrap());
+                if panel.layout.hit_test(x, y) == Some(control) {
+                    break;
+                }
+                let list = panel.layout.list.as_mut().unwrap();
+                list.wheel(-0.25);
+                list.tick(0.1);
+            }
+            let at = middle(list(&panel).unwrap());
+            let expected = Some(Command::Click(control));
+            assert_eq!(click_at(&mut panel, at), expected);
+        }
+    }
+
+    /// The strongest network is another one after every search.
+    #[test]
+    fn a_list_that_changes_during_a_click_connects_to_nothing_else() {
+        let names = names(3);
+        let mut panel = page_of(unknown(&names));
+        let list = panel.layout.list.as_ref().unwrap();
+        let first = Control::Network(ssid(&names[0]));
+        let (x, y) = middle(list.area(first).unwrap());
+        panel.press(x, y);
+        assert_eq!(panel.active(), Some((first, true)));
+        let mut other = unknown(&names);
+        other.swap(0, 1);
+        fill(&mut panel, other);
+        assert_eq!(panel.active(), None, "nothing is lit any more");
+        assert_eq!(panel.release(x, y), None);
+        // The pointer has not moved, but it is on another row now.
+        let second = Control::Network(ssid(&names[1]));
+        assert_eq!(panel.active(), Some((second, false)));
+        fill(&mut panel, vec![]);
+        assert_eq!(panel.active(), None);
+    }
+
+    /// The page with one output and `apps` apps.
+    fn sound_page(apps: u32) -> Panel {
+        let place = place(96, 1200, 1.0);
+        let layout = Layout::new(EVERYTHING, &place).turned_to(ControlView::Sound, 1.0);
+        let mut panel = Panel {
+            layout,
+            ..Panel::default()
+        };
+        fill_sound(&mut panel, &sounds(1, apps));
+        panel
+    }
+
+    fn fill_sound(panel: &mut Panel, sounds: &Sounds) {
+        let status = SystemStatus::default();
+        let content = Content {
+            sounds,
+            ..content(&status, None)
+        };
+        let rows = rows(ControlView::Sound, &content);
+        panel.layout.list.as_mut().unwrap().fill(&rows);
+        panel.point();
+    }
+
+    #[test]
+    fn the_slider_of_an_app_changes_only_that_app() {
+        let mut panel = sound_page(6);
+        let level = |value| Some(Command::Mix(MixerChange::Level(1, value)));
+        let slider = Control::AppVolume(1);
+        // The same after scrolling: the knob is where it can be seen.
+        for scrolled in [0.0, 40.0] {
+            panel.layout.list.as_mut().unwrap().pull(0.0, -scrolled);
+            let track = panel.layout.track(slider).unwrap();
+            let y = track.center_y();
+            assert_eq!(panel.press(track.center_x(), y), level(0.5));
+            assert_eq!(panel.dragged(), Some((slider, 0.5)));
+            // Far away from the row, and the list stays where it is.
+            let quarter = track.x + track.w * 0.25;
+            assert_eq!(panel.moved(quarter, y + 200.0), (true, level(0.25)));
+            let list = panel.layout.list.as_ref().unwrap();
+            assert_eq!(list.scrolled(), scrolled);
+            assert_eq!(panel.release(quarter, y + 200.0), None);
+        }
+    }
+
+    #[test]
+    fn an_app_that_ends_during_a_drag_takes_the_slider_with_it() {
+        let mut panel = sound_page(2);
+        let track = panel.layout.track(Control::AppVolume(1)).unwrap();
+        panel.press(track.center_x(), track.center_y());
+        fill_sound(&mut panel, &sounds(1, 1));
+        assert_eq!(panel.dragged(), None);
+        let (x, y) = (track.x, track.center_y());
+        assert_eq!(panel.moved(x, y).1, None, "nothing else gets quieter");
+        assert_eq!(panel.release(x, y), None);
+    }
+
+    #[test]
+    fn outputs_and_silent_apps_are_buttons() {
+        let mut panel = sound_page(2);
+        for control in [
+            Control::Output(0),
+            Control::AppMute(1),
+            Control::SoundSettings,
+            Control::Back,
+        ] {
+            let list = panel.layout.list.as_ref().unwrap();
+            let area = list.area(control);
+            let at = area.map_or_else(|| center(&panel, control), middle);
+            let expected = Some(Command::Click(control));
+            assert_eq!(click_at(&mut panel, at), expected);
+        }
+        let nowhere = panel.layout.card(Card::Head).unwrap();
+        let at = (nowhere.right() - 30.0, nowhere.center_y());
+        assert_eq!(click_at(&mut panel, at), None, "no switch of a radio");
+    }
+
+    /// Also for those who have no wheel, or have switched it off in the background.
+    #[test]
+    fn a_list_that_is_held_moves_and_is_not_clicked() {
+        let mut panel = page_of(unknown(&names(12)));
+        let scrolled = |panel: &Panel| panel.layout.list.as_ref().unwrap().scrolled();
+        let (x, y) = middle(panel.layout.card(Card::List).unwrap());
+        assert_eq!(panel.press(x, y), None);
+        assert_eq!(panel.moved(x, y - 5.0), (false, None), "a click may slip");
+        assert_eq!(scrolled(&panel), 0.0);
+        assert_eq!(panel.moved(x, y - 10.0), (true, None));
+        assert_eq!(panel.moved(x, y - 50.0), (true, None));
+        assert_eq!(scrolled(&panel), 40.0);
+        assert_eq!(panel.active(), None);
+        assert_eq!(panel.release(x, y - 50.0), None, "no click");
+        // A short list has nothing to move. A long way on one row is still a click.
+        let names = names(2);
+        let mut panel = page_of(unknown(&names));
+        let first = Control::Network(ssid(&names[0]));
+        let area = panel.layout.list.as_ref().unwrap().area(first).unwrap();
+        let (x, top) = (area.center_x(), area.y + 2.0);
+        panel.press(x, top);
+        panel.moved(x, top + 30.0);
+        let expected = Some(Command::Click(first));
+        assert_eq!(panel.release(x, top + 30.0), expected);
+    }
+
+    #[test]
+    fn a_press_beside_the_list_does_not_move_it() {
+        let mut panel = page_of(unknown(&names(12)));
+        let (x, y) = center(&panel, Control::Rescan);
+        panel.press(x, y);
+        panel.moved(x, y + 200.0);
+        assert_eq!(panel.layout.list.as_ref().unwrap().scrolled(), 0.0);
+        assert_eq!(panel.release(x, y + 200.0), None);
+    }
+
+    #[test]
+    fn a_page_opens_in_place_and_leads_back() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut control_center = ControlCenter::new(Rc::default()).unwrap();
+        let status = status(Radio::On, Some("Home"), Some((0.4, false)));
+        let mut networks = unknown(&names(12));
+        networks[0].is_connected = true;
+        let report = Report {
+            activity: Activity {
+                is_scanning: true,
+                ..Activity::default()
+            },
+            ..found(networks)
+        };
+        let sounds = sounds(2, 8);
+        for dpi in [96, 120, 144] {
+            let place = place(dpi, 1200, 1.0);
+            let mut content = Content {
+                networks: &report,
+                sounds: &sounds,
+                ..content(&status, Some(&Media::Nothing))
+            };
+            control_center.show(&renderer, &place, &content).unwrap();
+            control_center.render(&mut renderer, &content).unwrap();
+            let bounds = control_center.window().bounds();
+            for view in PAGES {
+                control_center.turn_to(view, &renderer, &content).unwrap();
+                assert_eq!(control_center.view(), view);
+                control_center.render(&mut renderer, &content).unwrap();
+                assert_eq!(control_center.window().bounds(), bounds);
+                assert!(control_center.needs_animation_tick(), "it slides in");
+                assert!(control_center.wheel(-2.0));
+                (0..90).for_each(|_| control_center.tick(1.0 / 60.0));
+                let list = control_center.panel.layout.list.as_ref().unwrap();
+                assert_eq!(list.scrolled(), 176.0);
+                // The dock lays out again when a window opens somewhere.
+                control_center.show(&renderer, &place, &content).unwrap();
+                control_center.render(&mut renderer, &content).unwrap();
+                let list = control_center.panel.layout.list.as_ref().unwrap();
+                assert_eq!(list.scrolled(), 176.0, "it stays where it was");
+                // A card that goes away meanwhile does not move the page.
+                content.media = None;
+                control_center.render(&mut renderer, &content).unwrap();
+                control_center.show(&renderer, &place, &content).unwrap();
+                assert_eq!(control_center.window().bounds(), bounds);
+                content.media = Some(&Media::Nothing);
+                let back = ControlView::Main;
+                control_center.turn_to(back, &renderer, &content).unwrap();
+                control_center.render(&mut renderer, &content).unwrap();
+                assert_eq!(control_center.window().bounds(), bounds);
+                assert!(!control_center.wheel(-2.0), "cards do not scroll");
+            }
+            // The next time, it begins with the cards.
+            control_center
+                .turn_to(PAGES[0], &renderer, &content)
+                .unwrap();
+            control_center.hide(&mut renderer);
+            assert_eq!(control_center.view(), ControlView::Main);
+            assert!(!control_center.window().has_gpu_resources());
+            assert!(!control_center.needs_animation_tick());
+        }
+    }
+
+    /// An idle page takes no time of the processor.
+    #[test]
+    fn a_page_comes_to_rest_when_the_search_is_over() {
+        let mut motion = Motion::default();
+        assert!(!motion.is_moving());
+        motion.turn.snap_to(1.0);
+        motion.turn.set_target(0.0);
+        motion.is_busy = true;
+        (0..200).for_each(|_| motion.tick(1.0 / 60.0));
+        assert!(motion.turn.is_settled() && motion.is_moving());
+        assert!((0.0..360.0).contains(&motion.spin));
+        motion.is_busy = false;
+        let turns = (0..200).take_while(|_| {
+            motion.tick(1.0 / 60.0);
+            motion.is_moving()
+        });
+        assert!(turns.count() < 75, "it only ends its turn");
+        assert_eq!(motion.spin, 0.0);
+    }
+
+    #[test]
+    fn the_texts_of_the_pages_fit() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        for view in PAGES {
+            let layout = Layout::new(EVERYTHING, &place(96, 1200, 1.0)).turned_to(view, 1.0);
+            let foot = layout.card(Card::Foot).unwrap();
+            let width = renderer.measure(view.foot().0, TextStyle::Label);
+            assert!(width <= Painter::button_room(&foot, 1.0));
+            let head = page::head(&layout.card(Card::Head).unwrap(), 1.0);
+            assert!(renderer.measure(view.title(), TextStyle::Page) <= head.title.w);
+        }
+        for (text, room) in wifi::tests::TEXTS {
+            let width = renderer.measure(text, TextStyle::Caption);
+            assert!(width <= room, "{text}: {width} of {room}");
+        }
     }
 
     fn status(wifi: Radio, name: Option<&str>, volume: Option<(f32, bool)>) -> SystemStatus {
@@ -1174,6 +1983,38 @@ mod tests {
             );
         }
         assert_eq!(Control::Lock.change(&status), None, "not a switch");
+    }
+
+    /// Without its blue, the filled part is white, and so is the page of a browser.
+    #[test]
+    fn a_muted_slider_has_an_edge_on_white() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::ControlCenter, Rc::default()).unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        let track = RectF::new(10.0, 17.0, 200.0, 6.0);
+        for dpi in [96, 120, 144] {
+            let scale = dpi as f32 / 96.0;
+            let px = |dips: f32| (dips * scale) as u32;
+            renderer
+                .resize_surface(&mut surface, px(220.0), px(40.0), dpi)
+                .unwrap();
+            for value in [1.0, 0.6] {
+                let frame = renderer.pixels(&surface, Ink::LIGHT, |canvas| {
+                    Painter::new(canvas).track(&track, value, None, false);
+                });
+                let on_white = |x: f32, y: f32| {
+                    let [_, light, _, alpha] = frame.at(x * scale, y);
+                    255 - alpha + light
+                };
+                for x in [40.0, 100.0, 180.0] {
+                    let edge = on_white(x, (track.y * scale).round());
+                    let middle = on_white(x, track.center_y() * scale);
+                    assert!(edge < 230 && middle > 240, "{edge}, {middle} at {x}");
+                }
+            }
+        }
     }
 
     #[test]

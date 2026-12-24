@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, w, Error, Result, BSTR, HRESULT, PCWSTR};
+use windows::core::{implement, w, Error, Ref, Result, BSTR, HRESULT, PCWSTR};
 use windows::Devices::Radios::{Radio as WindowsRadio, RadioAccessStatus, RadioKind, RadioState};
 use windows::Foundation::TypedEventHandler;
 use windows::Networking::Connectivity::{
@@ -23,7 +23,7 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    eCapture, eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
 };
 use windows::Win32::Security::{
@@ -45,9 +45,9 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Wmi::{
-    IWbemCallResult, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-    WBEM_FLAG_RETURN_WBEM_COMPLETE,
+    IWbemCallResult, IWbemClassObject, IWbemLocator, IWbemObjectSink, IWbemObjectSink_Impl,
+    IWbemServices, WbemLocator, WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
@@ -58,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_SYSCOMMAND,
 };
 
+use super::audio_events::OWN_CHANGE;
 use super::window::window_rect;
 use super::worker::{latest_only, Board, Outbox, Requests, Signal, Worker};
 use super::{hwnd, window_class, OwnedHandle};
@@ -67,6 +68,7 @@ use crate::core::control_state::{
 };
 use crate::core::events::WindowId;
 use crate::core::geometry::RectPx;
+use crate::core::osd::{Changes, Source};
 
 /// A radio needs about a second to start.
 const RADIO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -76,6 +78,12 @@ const NETWORK_SETTLE: Duration = Duration::from_millis(50);
 /// A drag moves the brightness slider faster than a display can follow.
 const BRIGHTNESS_SETTLE: Duration = Duration::from_millis(30);
 const WMI_TIMEOUT_MS: i32 = 2000;
+/// WMI needs most of a second to forget a listener. Nobody has to wait for that.
+const BRIGHTNESS_PATIENCE: Duration = Duration::from_millis(100);
+/// For this long after a change of this dock, Windows may still report what came of it.
+const VOLUME_ECHO: Duration = Duration::from_millis(300);
+const BRIGHTNESS_ECHO: Duration = Duration::from_secs(1);
+const RADIO_ECHO: Duration = Duration::from_secs(3);
 /// Lets the hand leave the mouse. Its last movement would wake the PC again.
 const SLEEP_DELAY: Duration = Duration::from_millis(400);
 /// The taskbar gets the focus after about 15 ms, and is ready for a key soon after.
@@ -92,20 +100,54 @@ enum Message {
     Refresh,
     /// Nobody is looking. Give back what takes memory.
     Rest,
-    /// The default audio device is another one now.
-    DeviceChanged,
+    /// The default device is another one now.
+    DeviceChanged(Flow),
+    /// Somebody else has changed the volume of a device, or has muted it.
+    VolumeChanged(Flow),
+    /// The display has another brightness, whoever has set it.
+    BrightnessChanged(f32),
+    /// Hear of everything that is changed elsewhere, or do not.
+    Listen(bool),
 }
 
-/// What the workers have found, and which changes they have finished.
-type Report = (SystemStatus, Handled);
+/// The direction of the sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Speaker,
+    Microphone,
+}
+
+/// What the workers have found, which changes they have finished, and what was changed
+/// elsewhere.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Report {
+    pub status: SystemStatus,
+    pub handled: Handled,
+    pub changes: Changes,
+}
 
 impl Board<Report> {
     /// Notes what a subsystem knows after it has finished the change `number`.
-    fn report(&self, subsystem: Subsystem, number: u64, note: impl FnOnce(&mut SystemStatus)) {
-        self.write(|(status, handled)| {
-            note(status);
-            *handled = handled.with(subsystem, number);
+    fn report(&self, subsystem: Subsystem, number: u64, note: impl FnOnce(&mut Report)) {
+        self.write(|report| {
+            note(report);
+            report.handled = report.handled.with(subsystem, number);
         });
+    }
+}
+
+/// When this dock has changed something itself. What Windows reports right after that
+/// is no news.
+#[derive(Debug, Clone, Copy, Default)]
+struct OwnChange(Option<Instant>);
+
+impl OwnChange {
+    fn mark(&mut self) {
+        self.0 = Some(Instant::now());
+    }
+
+    fn echoes(&self, time: Duration) -> bool {
+        self.0.is_some_and(|then| then.elapsed() < time)
     }
 }
 
@@ -115,6 +157,7 @@ pub struct SystemControls {
     workers: [Worker<Message>; 3],
     board: Arc<Board<Report>>,
     last_number: u64,
+    is_listening: bool,
 }
 
 impl SystemControls {
@@ -128,11 +171,20 @@ impl SystemControls {
         Self {
             workers: [
                 start("audio", serve_audio),
-                start("brightness", serve_brightness),
+                start("brightness", serve_brightness).with_patience(BRIGHTNESS_PATIENCE),
                 start("radios", serve_radios),
             ],
             board,
             last_number: 0,
+            is_listening: false,
+        }
+    }
+
+    /// Whether to hear of the microphone, and of a brightness that is changed elsewhere.
+    pub fn listen(&mut self, is_wanted: bool) {
+        if std::mem::replace(&mut self.is_listening, is_wanted) != is_wanted {
+            let tell = |worker: &Worker<Message>| worker.send(Message::Listen(is_wanted));
+            self.workers.iter().for_each(tell);
         }
     }
 
@@ -173,7 +225,7 @@ fn log_failure(what: &str, result: Result<()>) {
 
 // ----- audio --------------------------------------------------------------
 
-/// Watches for another default output device, such as headphones.
+/// Watches for another default device, such as headphones.
 #[implement(IMMNotificationClient)]
 struct DeviceWatch(Outbox<Message>);
 
@@ -188,8 +240,14 @@ impl IMMNotificationClient_Impl for DeviceWatch_Impl {
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
-        if flow == eRender && role == eConsole {
-            self.0.send(Message::DeviceChanged);
+        if role == eConsole && [eRender, eCapture].contains(&flow) {
+            let is_speaker = flow == eRender;
+            let flow = if is_speaker {
+                Flow::Speaker
+            } else {
+                Flow::Microphone
+            };
+            self.0.send(Message::DeviceChanged(flow));
         }
         Ok(())
     }
@@ -200,30 +258,42 @@ impl IMMNotificationClient_Impl for DeviceWatch_Impl {
 
 /// Watches the volume of one device.
 #[implement(IAudioEndpointVolumeCallback)]
-struct VolumeWatch(Outbox<Message>);
+struct VolumeWatch(Outbox<Message>, Flow);
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeWatch_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        // SAFETY: valid for the call, and maybe not aligned.
+        let context = (!data.is_null())
+            .then(|| unsafe { (&raw const (*data).guidEventContext).read_unaligned() });
         // The level in the data can be outdated when it is its turn, so the
         // worker asks for the current one.
-        self.0.send(Message::Refresh);
+        self.0.send(if context == Some(OWN_CHANGE) {
+            Message::Refresh
+        } else {
+            Message::VolumeChanged(self.1)
+        });
         Ok(())
     }
 }
 
-/// The default output device.
-struct Speaker {
+/// The default device of one direction. A microphone that is only asked for its volume
+/// does not record.
+struct AudioDevice {
     volume: IAudioEndpointVolume,
     watch: IAudioEndpointVolumeCallback,
 }
 
-impl Speaker {
-    fn open(devices: &IMMDeviceEnumerator, outbox: Outbox<Message>) -> Result<Self> {
+impl AudioDevice {
+    fn open(devices: &IMMDeviceEnumerator, flow: Flow, outbox: Outbox<Message>) -> Result<Self> {
+        let direction = match flow {
+            Flow::Speaker => eRender,
+            Flow::Microphone => eCapture,
+        };
         // SAFETY: plain COM calls on a thread that has initialized COM.
         unsafe {
-            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device = devices.GetDefaultAudioEndpoint(direction, eConsole)?;
             let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-            let watch: IAudioEndpointVolumeCallback = VolumeWatch(outbox).into();
+            let watch: IAudioEndpointVolumeCallback = VolumeWatch(outbox, flow).into();
             volume.RegisterControlChangeNotify(&watch)?;
             Ok(Self { volume, watch })
         }
@@ -241,23 +311,23 @@ impl Speaker {
     }
 
     fn set(&self, change: Change) -> Result<()> {
-        // SAFETY: as above. A null context means that nobody caused the event.
+        // SAFETY: as above.
         unsafe {
-            let nobody = std::ptr::null();
+            let this_dock = &OWN_CHANGE;
             match change {
                 Change::Volume(level) => {
                     let level = level.clamp(0.0, 1.0);
-                    self.volume.SetMasterVolumeLevelScalar(level, nobody)?;
-                    self.volume.SetMute(false, nobody)
+                    self.volume.SetMasterVolumeLevelScalar(level, this_dock)?;
+                    self.volume.SetMute(false, this_dock)
                 }
-                Change::Muted(muted) => self.volume.SetMute(muted, nobody),
+                Change::Muted(muted) => self.volume.SetMute(muted, this_dock),
                 _ => Ok(()),
             }
         }
     }
 }
 
-impl Drop for Speaker {
+impl Drop for AudioDevice {
     fn drop(&mut self) {
         // SAFETY: registered in `open`.
         unsafe {
@@ -276,20 +346,43 @@ fn serve_audio(requests: &Requests<Message>, board: &Board<Report>) {
     let watch: IMMNotificationClient = DeviceWatch(requests.outbox()).into();
     // SAFETY: as above. The watch is unregistered below.
     let watching = unsafe { devices.RegisterEndpointNotificationCallback(&watch) };
-    let open = || {
-        Speaker::open(&devices, requests.outbox())
-            .map_err(|error| tracing::debug!(%error, "no audio device"))
+    let open = |flow| {
+        AudioDevice::open(&devices, flow, requests.outbox())
+            .map_err(|error| tracing::debug!(%error, ?flow, "no audio device"))
             .ok()
     };
 
-    let mut speaker = open();
+    let mut speaker = open(Flow::Speaker);
+    let mut microphone: Option<AudioDevice> = None;
+    let mut is_listening = false;
+    let mut own = OwnChange::default();
     let mut handled = 0;
+    // What was changed elsewhere since the last report.
+    let mut changed: Vec<Flow> = Vec::new();
     loop {
-        let volume = speaker.as_ref().and_then(Speaker::read);
+        let volume = speaker.as_ref().and_then(AudioDevice::read);
         if volume.is_none() {
             speaker = None; // Its device is gone.
         }
-        board.report(Subsystem::Audio, handled, |status| status.volume = volume);
+        let recording = microphone.as_ref().and_then(AudioDevice::read);
+        if recording.is_none() {
+            microphone = None;
+        }
+        let is_muted = recording.map(|recording| recording.muted);
+        board.report(Subsystem::Audio, handled, |report| {
+            let Report {
+                status, changes, ..
+            } = report;
+            if changed.contains(&Flow::Speaker) {
+                changes.count(Source::Volume);
+            }
+            // Many apps move the level of the microphone all the time.
+            if changed.contains(&Flow::Microphone) && status.microphone != is_muted {
+                changes.count(Source::Microphone);
+            }
+            (status.volume, status.microphone) = (volume, is_muted);
+        });
+        changed.clear();
         let Some(batch) = requests.next_batch(Duration::ZERO) else {
             break;
         };
@@ -300,18 +393,30 @@ fn serve_audio(requests: &Requests<Message>, board: &Board<Report>) {
                     if let Some(speaker) = &speaker {
                         log_failure("cannot change the volume", speaker.set(change));
                     }
+                    own.mark();
                     handled = number;
                 }
-                Message::DeviceChanged => {
+                Message::DeviceChanged(Flow::Speaker) => {
                     drop(speaker.take());
-                    speaker = open();
+                    speaker = open(Flow::Speaker);
                 }
-                Message::Refresh if speaker.is_none() => speaker = open(),
-                Message::Refresh | Message::Rest => {}
+                Message::DeviceChanged(Flow::Microphone) => {
+                    drop(microphone.take());
+                    microphone = is_listening.then(|| open(Flow::Microphone)).flatten();
+                }
+                // Some devices answer a change with one of their own.
+                Message::VolumeChanged(Flow::Speaker) if own.echoes(VOLUME_ECHO) => {}
+                Message::VolumeChanged(flow) => changed.push(flow),
+                Message::Listen(is_wanted) => {
+                    is_listening = is_wanted;
+                    microphone = is_wanted.then(|| open(Flow::Microphone)).flatten();
+                }
+                Message::Refresh if speaker.is_none() => speaker = open(Flow::Speaker),
+                Message::Refresh | Message::Rest | Message::BrightnessChanged(_) => {}
             }
         }
     }
-    drop(speaker);
+    drop((speaker, microphone));
     if watching.is_ok() {
         // SAFETY: registered above.
         unsafe {
@@ -323,7 +428,7 @@ fn serve_audio(requests: &Requests<Message>, board: &Board<Report>) {
 // ----- brightness ---------------------------------------------------------
 
 /// The built-in display, through WMI. It is connected only while the Control
-/// Center is open.
+/// Center is open, or while somebody wants to hear of every change.
 struct Display {
     wmi: IWbemServices,
     /// The object that sets the brightness, and the input that it takes.
@@ -410,6 +515,64 @@ impl Display {
     }
 }
 
+/// Gets every new brightness of the display from WMI.
+#[implement(IWbemObjectSink)]
+struct BrightnessSink(Outbox<Message>);
+
+impl IWbemObjectSink_Impl for BrightnessSink_Impl {
+    fn Indicate(&self, count: i32, events: *const Option<IWbemClassObject>) -> Result<()> {
+        if events.is_null() {
+            return Ok(());
+        }
+        // SAFETY: WMI passes `count` events, which are valid for the call.
+        let events = unsafe { std::slice::from_raw_parts(events, count.max(0) as usize) };
+        for event in events.iter().flatten() {
+            let mut percent = VARIANT::default();
+            // SAFETY: a valid out pointer.
+            unsafe { event.Get(w!("Brightness"), 0, &mut percent, None, None)? };
+            let level = i32::try_from(&percent)? as f32 / 100.0;
+            self.0
+                .send(Message::BrightnessChanged(level.clamp(0.0, 1.0)));
+        }
+        Ok(())
+    }
+
+    fn SetStatus(&self, _: i32, _: HRESULT, _: &BSTR, _: Ref<IWbemClassObject>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Listens for as long as it exists. WMI waits for the driver of the display, so nothing
+/// runs until the brightness changes.
+struct BrightnessWatch {
+    wmi: IWbemServices,
+    sink: IWbemObjectSink,
+}
+
+impl BrightnessWatch {
+    fn start(display: &Display, outbox: Outbox<Message>) -> Result<Self> {
+        let sink: IWbemObjectSink = BrightnessSink(outbox).into();
+        let (language, query) = ("WQL", "SELECT * FROM WmiMonitorBrightnessEvent");
+        let (language, query) = (BSTR::from(language), BSTR::from(query));
+        let flags = Default::default();
+        // SAFETY: a COM call. The listener is cancelled in `drop`.
+        unsafe {
+            let wmi = display.wmi.clone();
+            wmi.ExecNotificationQueryAsync(&language, &query, flags, None, &sink)?;
+            Ok(Self { wmi, sink })
+        }
+    }
+}
+
+impl Drop for BrightnessWatch {
+    fn drop(&mut self) {
+        // SAFETY: started in `start`.
+        unsafe {
+            let _ = self.wmi.CancelAsyncCall(&self.sink);
+        }
+    }
+}
+
 /// # Safety
 /// COM is initialized on this thread.
 unsafe fn first_row(wmi: &IWbemServices, query: &str) -> Result<IWbemClassObject> {
@@ -428,10 +591,13 @@ fn serve_brightness(requests: &Requests<Message>, board: &Board<Report>) {
         level.map_or(Brightness::Unsupported, Brightness::Level)
     };
     let mut display: Option<Display> = None;
+    let mut watch: Option<BrightnessWatch> = None;
+    let mut own = OwnChange::default();
     let mut handled = 0;
     while let Some(batch) = requests.next_batch(BRIGHTNESS_SETTLE) {
         // The last known level stays on the board while nobody is looking.
         let mut news = None;
+        let mut is_changed = false;
         let is_level = |message: &_| matches!(message, Message::Change(..));
         for message in latest_only(batch, is_level) {
             match message {
@@ -447,22 +613,42 @@ fn serve_brightness(requests: &Requests<Message>, board: &Board<Report>) {
                         }
                         None => Brightness::Unsupported,
                     });
+                    own.mark();
                     handled = number;
                 }
-                Message::Refresh => {
+                // The slider is ahead of the display.
+                Message::BrightnessChanged(_) if own.echoes(BRIGHTNESS_ECHO) => {}
+                Message::BrightnessChanged(level) => {
+                    news = Some(Brightness::Level(level));
+                    is_changed = true;
+                }
+                Message::Refresh | Message::Listen(true) => {
                     if display.is_none() {
                         display = Display::connect()
                             .map_err(|error| tracing::debug!(%error, "no brightness control"))
                             .ok();
                     }
+                    if message == Message::Listen(true) {
+                        let start = |display| BrightnessWatch::start(display, requests.outbox());
+                        watch = display.as_ref().map(start).and_then(|watch| {
+                            watch
+                                .map_err(|error| tracing::warn!(%error, "no brightness events"))
+                                .ok()
+                        });
+                    }
                     news = Some(read(&display));
                 }
-                Message::Rest => display = None,
+                Message::Listen(false) => (watch, display) = (None, None),
+                Message::Rest if watch.is_none() => display = None,
                 _ => {}
             }
         }
-        board.report(Subsystem::Brightness, handled, |status| {
-            status.brightness = news.unwrap_or(status.brightness);
+        board.report(Subsystem::Brightness, handled, |report| {
+            let brightness = &mut report.status.brightness;
+            *brightness = news.unwrap_or(*brightness);
+            if is_changed {
+                report.changes.count(Source::Brightness);
+            }
         });
     }
 }
@@ -475,6 +661,12 @@ fn radio_from(state: RadioState) -> Radio {
     } else {
         Radio::Off
     }
+}
+
+/// Whether somebody has pressed the switch of a radio. One that was plugged in or out
+/// is something else.
+fn is_switched(before: Radio, now: Radio) -> bool {
+    before != now && before != Radio::Missing && now != Radio::Missing
 }
 
 struct WatchedRadio {
@@ -591,20 +783,33 @@ fn serve_radios(requests: &Requests<Message>, board: &Board<Report>) {
     };
 
     let mut radios = find();
+    let mut before = (Radio::Missing, Radio::Missing);
+    let mut own = OwnChange::default();
     let mut handled = 0;
     loop {
         let read = |radio: &Option<WatchedRadio>| {
             radio.as_ref().map_or(Radio::Missing, WatchedRadio::read)
         };
         let (mut wifi, bluetooth) = (read(&radios.wifi), read(&radios.bluetooth));
+        let is_own = own.echoes(RADIO_ECHO);
+        let is_news = |before, now| !is_own && is_switched(before, now);
+        let news = [
+            (Source::Wifi, is_news(before.0, wifi)),
+            (Source::Bluetooth, is_news(before.1, bluetooth)),
+        ];
+        before = (wifi, bluetooth);
         let network = connected_network().filter(|_| wifi != Radio::Off);
         if network.is_some() {
             wifi = Radio::On; // Also if Windows does not let us switch it.
         }
-        board.report(Subsystem::Radios, handled, |status| {
+        board.report(Subsystem::Radios, handled, |report| {
+            let status = &mut report.status;
             status.wifi = wifi;
             status.bluetooth = bluetooth;
             status.network = network;
+            for (source, _) in news.into_iter().filter(|(_, is_new)| *is_new) {
+                report.changes.count(source);
+            }
         });
         let Some(batch) = requests.next_batch(NETWORK_SETTLE) else {
             break;
@@ -623,6 +828,7 @@ fn serve_radios(requests: &Requests<Message>, board: &Board<Report>) {
             if let Some(radio) = radio {
                 log_failure("cannot switch a radio", radio.switch(on, &requests.signal));
             }
+            own.mark();
             handled = number;
         }
     }
@@ -971,6 +1177,7 @@ mod tests {
     use super::*;
     use crate::core::control_state::ControlState;
     use crate::platform::live_test_lock;
+    use windows::core::GUID;
     use windows::Win32::System::Power::ES_SYSTEM_REQUIRED;
     use windows::Win32::System::Shutdown::{EWX_FORCE, EWX_FORCEIFHUNG};
 
@@ -1082,16 +1289,132 @@ mod tests {
 
     #[test]
     fn a_finished_change_is_news_even_if_all_looks_the_same() {
-        let board = Board::new(Report::default(), None);
-        board.report(Subsystem::Radios, 4, |status| status.wifi = Radio::On);
+        let board: Board<Report> = Board::new(Report::default(), None);
+        board.report(Subsystem::Radios, 4, |report| {
+            report.status.wifi = Radio::On
+        });
         board.report(Subsystem::Audio, 7, |_| ());
-        let (status, handled) = board.read();
+        let Report {
+            status, handled, ..
+        } = board.read();
         assert_eq!(status.wifi, Radio::On);
         let expected = Handled::default()
             .with(Subsystem::Radios, 4)
             .with(Subsystem::Audio, 7);
         assert_eq!(handled, expected);
-        assert!(board.write(|(_, handled)| *handled = handled.with(Subsystem::Audio, 8)));
+        let number = |report: &mut Report| report.handled = handled.with(Subsystem::Audio, 8);
+        assert!(board.write(number));
+        // The same is true for a key that has no effect any more.
+        board.read();
+        assert!(board.write(|report| report.changes.count(Source::Volume)));
+    }
+
+    /// Starts a worker for everything that the callbacks of Windows would send to one.
+    fn messages(send: impl FnOnce(Outbox<Message>) + Send + 'static) -> Vec<Message> {
+        let (sender, results) = std::sync::mpsc::channel();
+        let _worker = Worker::start("test", move |requests: Requests<Message>| {
+            send(requests.outbox());
+            requests.outbox().send(Message::Rest); // The last one.
+            while let Some(message) = requests.next() {
+                sender.send(message).unwrap();
+            }
+        });
+        let is_other = |message: &Message| *message != Message::Rest;
+        results.iter().take_while(is_other).collect()
+    }
+
+    #[test]
+    fn changes_of_this_dock_are_no_news() {
+        let heard = messages(|outbox| {
+            for flow in [Flow::Speaker, Flow::Microphone] {
+                let watch: IAudioEndpointVolumeCallback = VolumeWatch(outbox.clone(), flow).into();
+                for context in [GUID::zeroed(), GUID::from_u128(7), OWN_CHANGE] {
+                    let mut data = AUDIO_VOLUME_NOTIFICATION_DATA {
+                        guidEventContext: context,
+                        ..Default::default()
+                    };
+                    // SAFETY: a call into our own object with valid data.
+                    unsafe { watch.OnNotify(&mut data) }.unwrap();
+                }
+            }
+        });
+        let expected = [Flow::Speaker, Flow::Microphone].map(|flow| {
+            let news = Message::VolumeChanged(flow);
+            [news, news, Message::Refresh]
+        });
+        assert_eq!(heard, expected.concat());
+    }
+
+    #[test]
+    fn only_the_default_devices_are_followed() {
+        use windows::Win32::Media::Audio::{eCommunications, eMultimedia};
+        let heard = messages(|outbox| {
+            let watch: IMMNotificationClient = DeviceWatch(outbox).into();
+            for flow in [eRender, eCapture] {
+                for role in [eMultimedia, eConsole, eCommunications] {
+                    // SAFETY: a call into our own object, which ignores the string.
+                    unsafe { watch.OnDefaultDeviceChanged(flow, role, PCWSTR::null()) }.unwrap();
+                }
+            }
+        });
+        let expected = [Flow::Speaker, Flow::Microphone].map(Message::DeviceChanged);
+        assert_eq!(heard, expected);
+    }
+
+    #[test]
+    fn what_comes_right_after_an_own_change_is_its_echo() {
+        let mut own = OwnChange::default();
+        assert!(!own.echoes(Duration::MAX), "there was none");
+        own.mark();
+        assert!(own.echoes(RADIO_ECHO));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!own.echoes(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn only_a_switch_turns_a_radio_on_or_off() {
+        let states = [Radio::Missing, Radio::Off, Radio::On];
+        for before in states {
+            for now in states {
+                let expected = [(Radio::Off, Radio::On), (Radio::On, Radio::Off)];
+                let expected = expected.contains(&(before, now));
+                assert_eq!(is_switched(before, now), expected, "{before:?} to {now:?}");
+            }
+        }
+    }
+
+    /// The events are real ones of WMI, but nobody has touched the display.
+    #[test]
+    fn an_event_of_the_display_tells_its_brightness() {
+        let _live = live_test_lock();
+        let heard = messages(|outbox| {
+            let sink: IWbemObjectSink = BrightnessSink(outbox.clone()).into();
+            let send = || -> Result<()> {
+                let display = Display::connect()?;
+                let (name, mut class) = (BSTR::from("WmiMonitorBrightnessEvent"), None);
+                let flags = WBEM_FLAG_RETURN_WBEM_COMPLETE;
+                // SAFETY: as in `Display::connect`. The events live for the calls.
+                unsafe {
+                    display
+                        .wmi
+                        .GetObject(&name, flags, None, Some(&mut class), None)?;
+                    let class: IWbemClassObject = class.ok_or(E_FAIL)?;
+                    let event = |percent: u8| -> Result<Option<IWbemClassObject>> {
+                        let event = class.SpawnInstance(0)?;
+                        event.Put(w!("Brightness"), 0, &VARIANT::from(percent), 0)?;
+                        Ok(Some(event))
+                    };
+                    sink.Indicate(&[event(44)?, None, event(100)?])?;
+                    sink.Indicate(&[])
+                }
+            };
+            if send().is_err() {
+                outbox.send(Message::Refresh);
+            }
+        });
+        let has_display = heard != [Message::Refresh];
+        let expected = [0.44, 1.0].map(Message::BrightnessChanged);
+        assert!(!has_display || heard == expected, "{heard:?}");
     }
 
     #[test]
@@ -1137,13 +1460,14 @@ mod tests {
     fn the_workers_answer_and_end_promptly() {
         let _live = live_test_lock();
         let mut controls = SystemControls::start(None);
+        controls.listen(true);
         controls.refresh();
         let mut state = ControlState::default();
         let mut wait_for = |done: &dyn Fn(&ControlState) -> bool, controls: &SystemControls| {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(10) {
-                let (status, handled) = controls.read();
-                state.update(status, handled);
+                let report = controls.read();
+                state.update(report.status, report.handled);
                 if done(&state) {
                     return state.status().clone();
                 }
@@ -1164,12 +1488,14 @@ mod tests {
             assert!((0.0..=1.0).contains(&volume.level));
             let number = controls.change(Change::Muted(volume.muted));
             let start = Instant::now();
-            while controls.read().1 != Handled::default().with(Subsystem::Audio, number) {
+            while controls.read().handled != Handled::default().with(Subsystem::Audio, number) {
                 assert!(start.elapsed() < Duration::from_secs(5), "no answer");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(controls.read().0.volume, Some(volume));
+            assert_eq!(controls.read().status.volume, Some(volume));
         }
+        let changes = controls.read().changes;
+        assert_eq!(changes, Changes::default(), "this dock did it");
         if let Some(network) = status.network {
             assert!(!network.name.is_empty() && (1..=3).contains(&network.signal));
             assert_eq!(status.wifi, Radio::On);

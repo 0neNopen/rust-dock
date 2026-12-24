@@ -97,10 +97,14 @@ pub enum Switch {
     Clock24h,
     Media,
     Launcher,
+    /// The wave that music makes on the dock.
+    AudioWave,
+    /// The pill that shows what the Fn keys change.
+    HardwareOsd,
 }
 
 impl Switch {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Autostart,
         Self::HideTaskbar,
         Self::DebugLog,
@@ -111,6 +115,8 @@ impl Switch {
         Self::Clock24h,
         Self::Media,
         Self::Launcher,
+        Self::AudioWave,
+        Self::HardwareOsd,
     ];
 
     fn field(self, config: &mut Config) -> Option<&mut bool> {
@@ -125,6 +131,8 @@ impl Switch {
             Self::Clock24h => &mut config.clock_24h,
             Self::Media => &mut config.control_center_media,
             Self::Launcher => &mut config.enable_launcher,
+            Self::AudioWave => &mut config.dock_audio_wave,
+            Self::HardwareOsd => &mut config.show_hardware_osd,
         })
     }
 
@@ -151,6 +159,8 @@ impl Switch {
             Self::Clock24h => "24-hour clock",
             Self::Media => "Media card",
             Self::Launcher => "Launcher button on the dock",
+            Self::AudioWave => "Liquid music wave",
+            Self::HardwareOsd => "Show what the Fn keys change",
         }
     }
 
@@ -164,6 +174,10 @@ impl Switch {
             }
             Self::Tray => Some("Shows the tray icons that Windows hides."),
             Self::Media => Some("Off by default, because Nusa has media controls."),
+            Self::AudioWave => Some("Rests in silence and while the battery is saved."),
+            Self::HardwareOsd => {
+                Some("Volume, microphone, brightness and radios, instead of the Windows pop-up.")
+            }
             _ => None,
         }
     }
@@ -317,7 +331,7 @@ impl Pick {
     pub fn labels(self) -> &'static [&'static str] {
         match self {
             Self::Visibility => &["Dodge", "Auto-Hide", "Always"],
-            Self::Island => &["Detached", "Attached"],
+            Self::Island => &["Attached", "Detached"],
             Self::Ink => &["Auto", "Dark", "Light"],
             Self::WebSearch => &["Google", "Bing", "DuckDuckGo", "Off"],
         }
@@ -568,6 +582,7 @@ impl Tab {
                     Row::Switch(Switch::Magnification),
                     Row::Slider(Slider::Peak),
                 ],
+                &[Row::Switch(Switch::AudioWave)],
             ],
             Self::Appearance => &[
                 &[Row::Presets],
@@ -579,7 +594,7 @@ impl Tab {
                     Row::Switch(Switch::ControlCenter),
                     Row::Switch(Switch::Media),
                 ],
-                &[Row::Switch(Switch::Tray)],
+                &[Row::Switch(Switch::Tray), Row::Switch(Switch::HardwareOsd)],
                 &[Row::Switch(Switch::Clock), Row::Switch(Switch::Clock24h)],
             ],
             Self::Launcher => &[
@@ -775,7 +790,7 @@ mod tests {
         }
         assert_eq!(Pick::Visibility.labels(), ["Dodge", "Auto-Hide", "Always"]);
         assert_eq!(Pick::Ink.labels(), ["Auto", "Dark", "Light"]);
-        assert_eq!(Pick::Island.labels(), ["Detached", "Attached"]);
+        assert_eq!(Pick::Island.labels(), ["Attached", "Detached"]);
     }
 
     /// A setting that has no control can only be found by reading the file.

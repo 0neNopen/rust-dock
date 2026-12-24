@@ -4,10 +4,10 @@
 //! after a while, and the exit of the dock waits for none of them.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{Result, RuntimeType};
 use windows::Win32::Foundation::{ERROR_TIMEOUT, LPARAM, WPARAM};
@@ -104,6 +104,16 @@ impl<R> Outbox<R> {
     }
 }
 
+/// Why a worker goes on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wake<R> {
+    Request(R),
+    /// Nothing has come in time.
+    Overdue,
+    /// The thread has to end.
+    End,
+}
+
 /// The worker's end of the queue. `None` in it stands for the end.
 pub struct Requests<R> {
     queue: Receiver<Option<R>>,
@@ -116,6 +126,20 @@ impl<R> Requests<R> {
     pub fn next(&self) -> Option<R> {
         let request = self.queue.recv().ok().flatten();
         request.filter(|_| !self.signal.is_stopped())
+    }
+
+    /// Waits for the next request, but not longer than until `deadline`.
+    pub fn next_until(&self, deadline: Option<Instant>) -> Wake<R> {
+        let Some(deadline) = deadline else {
+            return self.next().map_or(Wake::End, Wake::Request);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.queue.recv_timeout(left) {
+            _ if self.signal.is_stopped() => Wake::End,
+            Ok(Some(request)) => Wake::Request(request),
+            Err(RecvTimeoutError::Timeout) => Wake::Overdue,
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => Wake::End,
+        }
     }
 
     /// Waits for a request, and for more of them until `settle` has passed.
@@ -148,6 +172,7 @@ pub struct Board<T> {
     value: Mutex<T>,
     announced: AtomicBool,
     window: Option<WindowId>,
+    message: u32,
 }
 
 impl<T: Clone + PartialEq> Board<T> {
@@ -156,7 +181,14 @@ impl<T: Clone + PartialEq> Board<T> {
             value: Mutex::new(value),
             announced: AtomicBool::new(false),
             window,
+            message: WM_SYSTEM_CHANGED,
         }
+    }
+
+    /// Tells the window with another message.
+    pub fn with_message(mut self, message: u32) -> Self {
+        self.message = message;
+        self
     }
 
     /// Returns whether the window had to be told.
@@ -172,7 +204,7 @@ impl<T: Clone + PartialEq> Board<T> {
             // SAFETY: posting to a window that is gone fails harmlessly.
             unsafe {
                 let target = Some(hwnd(window));
-                let _ = PostMessageW(target, WM_SYSTEM_CHANGED, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(target, self.message, WPARAM(0), LPARAM(0));
             }
         }
         is_first
@@ -275,7 +307,6 @@ impl<R> Drop for Worker<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use windows::core::{implement, Ref, HRESULT};
     use windows::Win32::Foundation::E_NOTIMPL;
     use windows_future::{AsyncStatus, IAsyncInfo, IAsyncInfo_Impl, IAsyncOperation_Impl};
@@ -417,6 +448,28 @@ mod tests {
         drop(worker);
         assert!(start.elapsed() < SOON);
         drop(release);
+    }
+
+    #[test]
+    fn a_worker_can_wait_for_a_moment_only() {
+        let (answers, results) = channel();
+        let worker = Worker::start("test", move |requests: Requests<u32>| {
+            let soon = || Some(Instant::now() + Duration::from_millis(40));
+            answers.send(requests.next_until(soon())).unwrap();
+            answers.send(requests.next_until(None)).unwrap();
+            let past = Instant::now() - Duration::from_millis(40);
+            answers.send(requests.next_until(Some(past))).unwrap();
+            let late = Instant::now() + LONG;
+            answers.send(requests.next_until(Some(late))).unwrap();
+        });
+        assert_eq!(results.recv().unwrap(), Wake::Overdue);
+        worker.send(3);
+        assert_eq!(results.recv().unwrap(), Wake::Request(3));
+        assert_eq!(results.recv().unwrap(), Wake::Overdue);
+        let start = Instant::now();
+        drop(worker);
+        assert!(start.elapsed() < SOON);
+        assert_eq!(results.recv().unwrap(), Wake::End);
     }
 
     #[test]

@@ -54,6 +54,8 @@
 | `SHADOW` / `SHADOW_TILE` | `#000000` @ `0.30` (`18 DIP` blur, `y=6`) / `#000000` @ `0.20` (`8 DIP` blur, `y=2`) | Ambient shadow for large panes vs tight per-card shadow for modular Control Center pills |
 | `GLASS_SEPARATOR` | `#000000` @ `0.16` + `#FFFFFF` @ `0.16` | Engraved divider (`height = 30 DIP`) |
 | `CARD_HIGHLIGHT` / `CARD_EDGE` | `#F5F5F7` @ `0.10` / `#000000` @ `0.16` | Hovered preview/launcher/control card |
+| `WAVE_BODY` | `#FFFFFF` @ `0.30` / `0.14` / `0.04` | Liquid music wave, from its surface to the bottom rim |
+| `WAVE_CREST` / `WAVE_SHADE` | `#FFFFFF` @ `0.0` / `0.72` / `0.0` and `#000000` @ `0.0` / `0.20` / `0.0` | Light on the surface of the wave from left to right, and the shade below it that keeps it visible on white |
 | `TEXT_PRIMARY` | `#F5F5F7` @ `1.00` | Primary light text on glass |
 | `TEXT_PRIMARY_DARK` | `#141418` @ `0.95` | Primary dark ink when `text_color_mode = "dark"` (or `auto` on bright glass) |
 | `TEXT_SECONDARY` | `#A1A1A6` @ `1.00` | Subtitles, secondary Control Center labels (SSID, "Off") |
@@ -101,12 +103,19 @@
 | `ICON_BASE_SIZE` / `MAX` | `44.0` / `58.0` (`1.32×` default, `1.0..=1.6`) | Compact resting `8 DIP` gaps — never stretch resting dock with excessive pre-allocated wave voids |
 | `LAUNCHER_ICON_SIZE` | `36.0` (inside `44.0` slot) | Monochrome vector grid icon on far-left; left-click = Glass Launcher, right-click = Glass Power Menu (`Win+X`) |
 | `CONTROL_CENTER_WIDTH` | `348.0` | Compact modular two-column pill grid centered `10 DIP` above Dock pill (`gap = 8 DIP`, `y >= 240 DIP`) |
+| Control Center page | `348.0` × height of the cards | Header pill (`←`, name in `FONT_SIZE_PAGE = 14.0`, buttons), scrollable list, footer pill. Same footprint as the cards, never a second panel |
+| `OSD_WIDTH × OSD_HEIGHT` | `250.0 × 44.0` | One full pill, `10 DIP` above the dock or above an open popover. Its level bar is white: the pill tells, and nothing on it can be used |
+| `WAVE_HEIGHT` | `15.0` *(at `scale = 1.0`)* | The highest that the liquid music wave ever rises from the bottom rim |
 | `CALENDAR_WIDTH` | `312.0` | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`) |
 | `GLASS_MENU_WIDTH` | `236.0` | Clear Liquid-Glass Power Menu (`Win+X` style, 2-click `Restart`/`Shut down` confirm) & App Context Menu |
 | `PROJECT_POPOVER_WIDTH` | `276.0` | Clear Liquid-Glass Display Projection popover (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`, `More Display settings`) |
 | `CONTROL_PILL_RADIUS` | `18.0` (sliders: full pill `h/2`) | Crisp Liquid Glass capsules matching Simple Island aesthetic |
 | `LAUNCHER_WIDTH × MAX_H` | `580.0 × 440.0` | Centered Liquid Glass search + app grid (`y >= 240 DIP`, clamped cleanly above Dock) |
 | `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Smoked Liquid Glass Control Panel window (floating inset sidebar that ends at `190 DIP` + page title with a one-line subtitle + scrollable cards + 1-click theme presets + live preview) |
+
+### Symbols for What Is Off
+- A radio or microphone that is off keeps its full lines, with a gap around the slash (`WifiOff`, `BluetoothOff`, `MicrophoneMuted`). A dim symbol below the slash would be lost on white.
+- The track of a muted slider keeps its dark edge around the filled part for the same reason.
 
 ### Typography
 - **Font Family:** `Segoe UI Variable Text` (`Segoe UI` fallback).
@@ -122,3 +131,4 @@ Every UI milestone MUST capture cropped desktop screenshots over **white**, **da
 1. Clear frosted glass with recognizable blurred silhouettes, crisp `1px` specular rims, zero gray mud, zero grain, zero AI-slop.
 2. Grounded bottom spacing (`bottom_margin_dip = 6.0` with taskbar hidden) + zero wobble on Detached Mini Control Island during dock wave hover.
 3. Modular Control Center pills, Glass Calendar, Glass Power Menu (including armed red 2-click state), Glass Display Projection (`Alt+P`), App Launcher grid/search (with unplated UWP icons), and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.
+4. `← Wi-Fi` and `← Sound` stay in the footprint of the Control Center, the OSD pill never covers an open popover while there is room above it, and the music wave stays neutral, below the icons and off the text.

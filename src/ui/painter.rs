@@ -7,6 +7,10 @@ use crate::ui::theme::{self, ColorRgba, Ink};
 
 pub const WHITE: ColorRgba = ColorRgba::hex(0xFFFFFF, 1.0);
 
+pub fn faded(color: ColorRgba, share: f32) -> ColorRgba {
+    color.with_alpha(color.a * share)
+}
+
 /// Around the symbol and the label of a button.
 const BUTTON_PAD: f32 = 10.0;
 const BUTTON_ICON: f32 = 20.0;
@@ -76,6 +80,30 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.canvas.fill(disc, disc.w / 2.0, color);
         let square = self.square(disc.center_x(), disc.center_y(), side);
         self.canvas.plain_symbol(symbol, &square, WHITE);
+    }
+
+    /// A switch, with its knob from 0 for off to 1 for on. One that has no effect has a
+    /// smaller `share` of its colors.
+    pub fn toggle(&mut self, area: &RectF, knob: f32, share: f32, is_hovered: bool) {
+        const KNOB: f32 = 16.0;
+        let radius = area.h / 2.0;
+        self.canvas.recess(area, radius);
+        let accent = faded(theme::ACCENT_BLUE, knob * share);
+        self.canvas.fill(area, radius, accent);
+        if is_hovered {
+            self.canvas.fill(area, radius, theme::CARD_HIGHLIGHT);
+        }
+        let x = area.x + radius + (area.w - area.h) * knob;
+        self.knob(x, area.center_y(), KNOB, share);
+    }
+
+    pub fn knob(&mut self, x: f32, y: f32, diameter: f32, share: f32) {
+        if share == 1.0 {
+            return self.canvas.knob(x, y, diameter * self.s);
+        }
+        let circle = self.square(x, y, diameter);
+        self.canvas
+            .fill(&circle, circle.w / 2.0, faded(WHITE, share));
     }
 
     /// How wide the label of a button can be on this card.

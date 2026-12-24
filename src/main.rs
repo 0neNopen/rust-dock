@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use rust_dock::config::{self, Config, WebSearch};
 use rust_dock::core::calendar::Date;
-use rust_dock::core::control_state::{Change, ControlState};
+use rust_dock::core::control_state::{Battery, Change, ControlState};
 use rust_dock::core::dock_state::{
     DockItem, DockPhase, DockState, DockTarget, Popover, RunningWindow, ICON_REST,
 };
@@ -29,22 +29,30 @@ use rust_dock::core::events::{
     AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WindowId,
 };
 use rust_dock::core::geometry::{RectF, RectPx};
+use rust_dock::core::mixer_state::{MixerChange, MixerState};
+use rust_dock::core::osd::{Notice, Notices, SHOWN_FOR};
 use rust_dock::core::settings_state::Tab;
+use rust_dock::core::spectrum::{Ripple, Stage};
 use rust_dock::dock_store::{app_key, DockStore, PinnedApp};
+use rust_dock::platform::audio_mixer::AudioMixer;
+use rust_dock::platform::audio_wave::AudioWave;
 use rust_dock::platform::clipboard;
 use rust_dock::platform::clock;
 use rust_dock::platform::display_project::DisplaySwitch;
 use rust_dock::platform::drag_drop::{resolve_pin, DropRegistration};
+use rust_dock::platform::flyout;
 use rust_dock::platform::fullscreen::{foreground_kind, probe_foreground, ForegroundKind};
 use rust_dock::platform::hotkeys::{KeyWatch, Shortcuts, Watched};
 use rust_dock::platform::icons::{IconRequest, IconWorker};
 use rust_dock::platform::launcher_index::{AppList, LauncherIndex};
 use rust_dock::platform::media::{Media, MediaCommand, MediaWatch};
+use rust_dock::platform::power::{self, PowerWatch};
 use rust_dock::platform::system_controls::{
     self, KeepAwake, SessionEnd, SystemControls, TrayAnchor,
 };
 use rust_dock::platform::taskbar::{self, TaskbarGuard};
 use rust_dock::platform::tray::{self, TrayIcon, TrayMenuState};
+use rust_dock::platform::wifi_scan::{self, Nearby, Networks, Ssid, WifiScan};
 use rust_dock::platform::win_tracker::{self, WinEventHooks, WindowTracker};
 use rust_dock::platform::window::{
     cursor_position, dock_canvas_rect, primary_monitor, EventQueue, MonitorInfo, OutsideClickWatch,
@@ -55,12 +63,15 @@ use rust_dock::platform::{
 };
 use rust_dock::ui::calendar_popover::{Button, CalendarPopover};
 use rust_dock::ui::compositor::{is_device_lost, GlassSurface, IslandContent, Renderer, TextStyle};
-use rust_dock::ui::control_center::{island_symbols, Command, Content, Control, ControlCenter};
+use rust_dock::ui::control_center::{
+    island_symbols, Command, Content, Control, ControlCenter, ControlView, ARTWORK_KEY,
+};
 use rust_dock::ui::dock_layout::{
     compute_dock_layout, popover_bottom, rest_centers, resting_bounds, wave, DockFrame,
     DockLayoutSnapshot,
 };
 use rust_dock::ui::glass_menu::{self, app_menu, power_menu, GlassMenu};
+use rust_dock::ui::hud_osd::HudOsd;
 use rust_dock::ui::launcher_popover::{self, LauncherPopover, Reaction};
 use rust_dock::ui::popover::{readable_scale, Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
 use rust_dock::ui::preview_popover::{PopoverHit, PreviewPopover};
@@ -157,6 +168,14 @@ struct App {
     media: Option<MediaWatch>,
     /// Only while its popover is open.
     displays: Option<DisplaySwitch>,
+    /// Only while its page of the Control Center is open.
+    wifi: Option<WifiScan>,
+    /// The same for the page with the outputs and the apps.
+    mixer: Option<AudioMixer>,
+    /// Only while its wave can be seen on the dock. See `Stage`.
+    wave: Option<AudioWave>,
+    /// Only while the settings want the wave, or to see what the keys change.
+    power_watch: Option<PowerWatch>,
     launcher_index: LauncherIndex,
     icon_worker: IconWorker,
     hooks: WinEventHooks,
@@ -178,6 +197,7 @@ struct App {
     menu: GlassMenu,
     project: ProjectPopover,
     launcher: LauncherPopover,
+    osd: HudOsd,
     window: OverlayWindow,
     taskbar_guard: Option<TaskbarGuard>,
     /// The taskbar came back while the user was using it.
@@ -196,7 +216,18 @@ struct App {
     behind_popover: Option<WindowId>,
     state: DockState,
     controls: ControlState,
+    /// What was changed elsewhere, and is worth showing.
+    notices: Notices,
     playing: Media,
+    /// What `wifi` has found.
+    networks: wifi_scan::Report,
+    /// What `mixer` has found, and what the user has changed since.
+    sounds: MixerState,
+    /// The shape of the wave, and whether it has to be drawn.
+    ripple: Ripple,
+    wave_dirty: bool,
+    saves_power: bool,
+    display_is_on: bool,
     /// What the launcher index has found.
     installed: AppList,
     island: IslandContent,
@@ -244,6 +275,7 @@ impl App {
         let menu = GlassMenu::new(queue.clone())?;
         let project = ProjectPopover::new(queue.clone())?;
         let launcher = LauncherPopover::new(queue.clone())?;
+        let osd = HudOsd::new(queue.clone())?;
         let mut surface = renderer.create_surface(window.hwnd())?;
         renderer.resize_surface(
             &mut surface,
@@ -268,6 +300,10 @@ impl App {
             system: None,
             media: None,
             displays: None,
+            wifi: None,
+            mixer: None,
+            wave: None,
+            power_watch: None,
             launcher_index,
             icon_worker,
             hooks,
@@ -287,6 +323,7 @@ impl App {
             menu,
             project,
             launcher,
+            osd,
             window,
             taskbar_guard,
             taskbar_in_use: false,
@@ -298,7 +335,14 @@ impl App {
                 date: String::new(),
             },
             controls,
+            notices: Notices::default(),
             playing: Media::default(),
+            networks: wifi_scan::Report::default(),
+            sounds: MixerState::default(),
+            ripple: Ripple::default(),
+            wave_dirty: false,
+            saves_power: power::saves_power(),
+            display_is_on: true,
             installed: AppList::default(),
             saved: config.clone(),
             config,
@@ -387,7 +431,9 @@ impl App {
 
     fn popover_is_moving(&self) -> bool {
         let mut popovers = self.popovers().into_iter();
-        popovers.any(PopoverWindow::needs_animation_tick) || self.launcher.needs_animation_tick()
+        popovers.any(PopoverWindow::needs_animation_tick)
+            || self.control_center.needs_animation_tick()
+            || self.launcher.needs_animation_tick()
     }
 
     fn settings_are_moving(&self) -> bool {
@@ -396,7 +442,10 @@ impl App {
     }
 
     fn is_animating(&self) -> bool {
-        self.state.needs_animation_tick() || self.popover_is_moving() || self.settings_are_moving()
+        self.state.needs_animation_tick()
+            || self.popover_is_moving()
+            || self.settings_are_moving()
+            || self.osd.needs_animation_tick()
     }
 
     /// Brings windows, raw input and pixels in line with the state.
@@ -409,10 +458,15 @@ impl App {
         let keys = match self.state.popover() {
             None | Some(Popover::Preview(_)) => Watched::Nothing,
             Some(Popover::Launcher) if !is_unfocused => Watched::Nothing,
+            Some(Popover::ControlCenter) if self.control_center.view() != ControlView::Main => {
+                Watched::Page
+            }
             Some(Popover::ControlCenter | Popover::Calendar | Popover::Launcher) => Watched::Escape,
             Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => Watched::Menu,
         };
         self.keys.sync(window, keys);
+        self.sync_wave();
+        self.present_wave();
         if self.is_animating() {
             return; // The next animation frame presents.
         }
@@ -445,8 +499,17 @@ impl App {
         self.dirty |= self.state.needs_animation_tick();
         self.state.tick(dt);
         // Whatever is drawn last for this frame waits for the display.
-        self.renderer
-            .set_waiting(!self.dirty && !self.settings_are_moving());
+        let is_last = !self.dirty && !self.settings_are_moving();
+        if self.osd.needs_animation_tick() {
+            self.renderer
+                .set_waiting(is_last && !self.popover_is_moving());
+            if self.osd.tick(dt) {
+                self.trim_soon();
+            } else {
+                self.render_osd();
+            }
+        }
+        self.renderer.set_waiting(is_last);
         if self.popover_is_moving() {
             self.preview.tick(dt);
             self.control_center.tick(dt);
@@ -549,8 +612,8 @@ impl App {
         shadow.show_or_hide(&shade);
     }
 
-    /// Puts everything above other topmost windows. From top to bottom: the open
-    /// popover, the dock, and the shadows of both.
+    /// Puts everything above other topmost windows. From top to bottom: the pill of a
+    /// key, the open popover, the dock, and the shadows of all.
     fn raise(&self) {
         self.window.raise();
         if let Some(shadow) = &self.shadow {
@@ -560,6 +623,9 @@ impl App {
             if popover.is_open() {
                 popover.raise(self.window.hwnd());
             }
+        }
+        if self.osd.window().is_open() {
+            self.osd.window().raise(self.window.hwnd());
         }
     }
 
@@ -574,6 +640,8 @@ impl App {
                     &self.controls,
                     &self.playing,
                     &self.keep_awake,
+                    &self.networks,
+                    &self.sounds,
                 );
                 self.control_center.render(&mut self.renderer, &content)
             }
@@ -595,6 +663,7 @@ impl App {
         }
         self.close_popover();
         self.close_settings();
+        self.osd.hide();
         self.surface.invalidate();
         let recovered = self.renderer.recover().and_then(|()| self.resize_surface());
         match recovered {
@@ -682,14 +751,31 @@ impl App {
             aumid: item.aumid.clone(),
             size: self.icon_pixels,
         });
-        // The last one is served first: the dock, and then the launcher from the
-        // top. An app that is on both gets the larger icon.
-        let requests: Vec<_> = on_dock.chain(listed).collect();
+        let playing = self.sounds.sounds().apps.iter();
+        let playing = playing.filter_map(|app| app.icon.as_ref());
+        let playing = playing.filter(|icon| !self.renderer.has_icon(&icon.key));
+        let playing = playing.map(|icon| IconRequest {
+            key: icon.key.clone(),
+            path: icon.path.clone(),
+            aumid: icon.aumid.clone(),
+            size: self.icon_pixels,
+        });
+        // The last one is served first: the dock, and then what is open above it from
+        // the top. An app that is on both gets the larger icon.
+        let requests: Vec<_> = on_dock.chain(playing).chain(listed).collect();
         let is_new = |request: &IconRequest| self.requested_icons.insert(request.key.clone());
         let requests: Vec<_> = requests.into_iter().filter(is_new).collect();
         for request in requests.into_iter().rev() {
             self.icon_worker.request(request);
         }
+    }
+
+    /// Keeps only the icons that the dock itself shows.
+    fn release_icons(&mut self) {
+        self.renderer
+            .retain_icons(|key| key == ARTWORK_KEY || self.state.index_of(key).is_some());
+        self.forget_icons();
+        self.request_icons();
     }
 
     /// Everything that was asked for has another size now, or is not wanted.
@@ -740,6 +826,7 @@ impl App {
         // A remote session starts and ends with a display change.
         self.renderer.refresh_settings();
         self.monitor = primary_monitor();
+        self.hide_osd();
         self.place_dock();
         self.tray.refresh(self.monitor.dpi);
     }
@@ -790,15 +877,107 @@ impl App {
 
     /// Starts and stops the threads that the settings ask for.
     fn sync_workers(&mut self) {
-        let is_wanted = self.config.enable_control_center;
+        let (has_center, shows_keys) = (
+            self.config.enable_control_center,
+            self.config.show_hardware_osd,
+        );
+        // The wave needs to know whether the sound is muted.
+        let is_wanted = has_center || shows_keys || self.config.dock_audio_wave;
         if is_wanted != self.system.is_some() {
             let window = window_id(self.window.hwnd());
             self.system = is_wanted.then(|| SystemControls::start(Some(window)));
             self.controls = ControlState::default();
+            self.notices = Notices::default();
         }
-        if !(is_wanted && self.config.control_center_media) {
+        if let Some(system) = &mut self.system {
+            system.listen(shows_keys);
+        }
+        if !shows_keys {
+            self.hide_osd();
+        }
+        if !(has_center && self.config.control_center_media) {
             self.media = None;
             self.playing = Media::Unknown;
+        }
+    }
+
+    /// Listens to the music only while somebody can see the wave.
+    fn sync_wave(&mut self) {
+        let window = self.window.hwnd();
+        let is_enabled = self.config.dock_audio_wave;
+        let needs_power = is_enabled || self.config.show_hardware_osd;
+        if needs_power != self.power_watch.is_some() {
+            self.power_watch = needs_power.then(|| PowerWatch::start(window));
+            self.display_is_on = true; // The watch tells if it is not.
+        }
+        let volume = self.controls.status().volume;
+        let stage = Stage {
+            is_enabled,
+            is_visible: self.display_is_on && !self.state.is_fully_hidden(),
+            is_muted: volume.is_some_and(|volume| volume.muted),
+            saves_power: self.saves_power,
+        };
+        if stage.is_open() != self.wave.is_some() {
+            let start = || AudioWave::start(Some(window_id(window)));
+            self.wave = stage.is_open().then(start);
+            self.ripple = Ripple::default();
+            self.wave_dirty = true;
+        }
+    }
+
+    /// Draws the wave, and nothing else of the dock.
+    fn present_wave(&mut self) {
+        if !std::mem::take(&mut self.wave_dirty) {
+            return;
+        }
+        let (surface, scale) = (&mut self.surface, self.layout.scale);
+        if let Err(error) = self.renderer.render_wave(surface, &self.ripple, scale) {
+            return self.recover_from(&error);
+        }
+        if self.ripple.is_still() {
+            self.trim_soon(); // The music is over.
+        }
+    }
+
+    /// Shows for a moment what was changed with a key.
+    fn show_notice(&mut self, notice: Notice) {
+        if !self.config.show_hardware_osd {
+            return;
+        }
+        let (dpi, screen) = (self.monitor.dpi_scale(), self.monitor.bounds);
+        let place = self.popover_place(&Popover::ControlCenter, self.viewport().0 / 2.0);
+        let popovers = self.popovers();
+        let open = popovers.iter().find(|popover| popover.is_open());
+        let open = open.map(|popover| {
+            let bounds = popover.bounds().offset(-screen.left, -screen.top);
+            RectF::new(
+                bounds.left as f32 / dpi,
+                bounds.top as f32 / dpi,
+                bounds.width() as f32 / dpi,
+                bounds.height() as f32 / dpi,
+            )
+        });
+        if let Err(error) = self.osd.show(&self.renderer, &place, open, notice) {
+            self.osd.hide();
+            return self.recover_from(&error);
+        }
+        self.window
+            .start_timer(TimerId::HideOsd, SHOWN_FOR.as_millis() as u32);
+        flyout::hide();
+        self.render_osd();
+    }
+
+    fn render_osd(&mut self) {
+        self.last_draw = Instant::now();
+        if let Err(error) = self.osd.render(&mut self.renderer) {
+            self.recover_from(&error);
+        }
+    }
+
+    fn hide_osd(&mut self) {
+        if self.osd.window().is_open() {
+            self.osd.hide();
+            self.trim_soon();
         }
     }
 
@@ -863,8 +1042,8 @@ impl App {
             .start_timer(TimerId::IdleTrim, delay.as_millis() as u32);
     }
 
-    /// What a large popover or a list of apps leaves behind goes soon, also if the
-    /// last trim was only a moment ago.
+    /// What a large popover, a list of apps or the wave leaves behind goes soon, also if
+    /// the last trim was only a moment ago.
     fn trim_soon(&mut self) {
         self.popover_closed = true;
         self.trim_pending = false; // Restarts the timer.
@@ -1105,6 +1284,14 @@ impl App {
             }
             AppEvent::ForegroundMoved => self.check_geometry_soon(),
             AppEvent::TaskbarShown => self.taskbar_shown(),
+            AppEvent::FlyoutShown => {
+                let status = self.controls.status();
+                match self.notices.repeat(status, Instant::now()) {
+                    Some(notice) => self.show_notice(notice),
+                    None if self.osd.window().is_open() => flyout::hide(),
+                    None => {}
+                }
+            }
             AppEvent::DisplayChanged => self.display_changed(),
             AppEvent::SettingsChanged => {
                 self.renderer.refresh_settings();
@@ -1127,8 +1314,24 @@ impl App {
             }
             AppEvent::IconsReady => self.receive_icons(),
             AppEvent::SystemChanged => self.receive_reports(),
+            AppEvent::WaveMoved => {
+                if let Some(wave) = &self.wave {
+                    self.ripple = wave.read();
+                    self.wave_dirty = true;
+                }
+            }
+            AppEvent::DisplayPower(is_on) => {
+                self.display_is_on = is_on;
+                self.notices.stir(Instant::now());
+            }
             AppEvent::PowerChanged => {
-                if self.controls.set_battery(system_controls::battery()) {
+                self.saves_power = power::saves_power();
+                let battery = system_controls::battery();
+                let is_plugged = |battery: Option<Battery>| battery.map(|b| b.plugged_in);
+                if is_plugged(battery) != is_plugged(self.controls.battery()) {
+                    self.notices.stir(Instant::now());
+                }
+                if self.controls.set_battery(battery) {
                     self.render_popover();
                 }
                 // The PC may have slept through a few minutes.
@@ -1136,6 +1339,7 @@ impl App {
             }
             AppEvent::TimeChanged => self.sync_clock(),
             AppEvent::Key(Key::Escape) => self.close_popover(),
+            AppEvent::Key(Key::Backspace) => self.turn_to(ControlView::Main),
             AppEvent::Key(key) if self.project.window().is_open() => {
                 let chosen = self.project.key(key);
                 self.project_used(chosen);
@@ -1191,10 +1395,15 @@ impl App {
                 let reaction = self.launcher.key(press);
                 self.launcher_used(reaction);
             }
-            AppEvent::Wheel(_, notches) => {
+            AppEvent::Wheel(Surface::Launcher, notches) => {
                 let is_new = self.launcher.wheel(notches);
                 self.launcher_used(Reaction::of(is_new));
             }
+            AppEvent::Wheel(Surface::ControlCenter, notches) => {
+                let is_new = self.control_center.wheel(notches);
+                self.control_center_used(is_new, None);
+            }
+            AppEvent::Wheel(..) => {}
             AppEvent::Deactivated(_) => {
                 if self.state.popover() == Some(&Popover::Launcher) {
                     self.close_popover();
@@ -1227,6 +1436,7 @@ impl App {
             TimerId::IdleTrim => self.trim_working_set(),
             TimerId::Clock => self.sync_clock(),
             TimerId::SaveConfig => self.save_config(),
+            TimerId::HideOsd => self.osd.fade_out(),
         }
     }
 
@@ -1432,6 +1642,8 @@ impl App {
                     &self.controls,
                     &self.playing,
                     &self.keep_awake,
+                    &self.networks,
+                    &self.sounds,
                 );
                 self.control_center.show(&self.renderer, &place, &content)
             }
@@ -1528,7 +1740,46 @@ impl App {
         }
     }
 
+    /// Shows a page in the place of the cards, or the cards again. What a page needs
+    /// from Windows exists as long as the page is open.
+    fn turn_to(&mut self, view: ControlView) {
+        if !self.control_center.window().is_open() || view == self.control_center.view() {
+            return;
+        }
+        self.close_pages();
+        let window = Some(window_id(self.window.hwnd()));
+        match view {
+            ControlView::Main => {}
+            ControlView::WiFi => self.wifi = Some(WifiScan::start(window)),
+            ControlView::Sound => self.mixer = Some(AudioMixer::start(window)),
+        }
+        let content = content(
+            &self.config,
+            &self.controls,
+            &self.playing,
+            &self.keep_awake,
+            &self.networks,
+            &self.sounds,
+        );
+        let turned = self.control_center.turn_to(view, &self.renderer, &content);
+        self.popover_shown(turned);
+    }
+
+    /// Ends what the pages of the Control Center have started.
+    fn close_pages(&mut self) {
+        if self.wifi.take().is_some() {
+            self.networks = wifi_scan::Report::default();
+            self.trim_soon();
+        }
+        if self.mixer.take().is_some() {
+            self.sounds = MixerState::default();
+            self.release_icons();
+            self.trim_soon();
+        }
+    }
+
     fn hide_control_center(&mut self) {
+        self.close_pages();
         self.control_center.hide(&mut self.renderer);
         if let Some(system) = &self.system {
             system.rest();
@@ -1551,8 +1802,13 @@ impl App {
     fn receive_reports(&mut self) {
         let mut is_new = false;
         if let Some(system) = &self.system {
-            let (status, handled) = system.read();
-            is_new |= self.controls.update(status, handled);
+            let report = system.read();
+            let now = Instant::now();
+            let notice = self.notices.take(report.changes, &report.status, now);
+            is_new |= self.controls.update(report.status, report.handled);
+            if let Some(notice) = notice {
+                self.show_notice(notice);
+            }
         }
         if let Some(media) = &self.media {
             let playing = media.read();
@@ -1561,6 +1817,20 @@ impl App {
         }
         if is_new {
             self.sync_island();
+        }
+        if let Some(wifi) = &self.wifi {
+            let networks = wifi.read();
+            is_new |= networks != self.networks;
+            self.networks = networks;
+        }
+        if let Some(mixer) = &self.mixer {
+            is_new |= self.sounds.update(mixer.read());
+            if self.sounds.take_refusal() {
+                return self.control_clicked(Control::SoundSettings);
+            }
+            self.request_icons();
+        }
+        if is_new {
             self.render_popover();
         }
         if let Some(displays) = &self.displays {
@@ -1592,6 +1862,7 @@ impl App {
     fn control_center_used(&mut self, mut is_new: bool, command: Option<Command>) {
         match command {
             Some(Command::Change(change)) => is_new |= self.change_system(change),
+            Some(Command::Mix(change)) => is_new |= self.change_sound(change),
             Some(Command::Click(control)) => self.control_clicked(control),
             None => {}
         }
@@ -1609,6 +1880,15 @@ impl App {
         let is_new = self.controls.request(number, change);
         self.sync_island();
         is_new
+    }
+
+    /// The same for an app or an output.
+    fn change_sound(&mut self, change: MixerChange) -> bool {
+        let Some(mixer) = &self.mixer else {
+            return false;
+        };
+        mixer.change(self.sounds.request(change), change);
+        true
     }
 
     fn control_clicked(&mut self, control: Control) {
@@ -1629,7 +1909,7 @@ impl App {
             return;
         }
         match control {
-            Control::Mute | Control::Volume | Control::Brightness => return,
+            Control::Mute | Control::Volume | Control::Brightness | Control::AppVolume(_) => return,
             Control::KeepAwake => {
                 self.keep_awake = match self.keep_awake.take() {
                     Some(_) => None,
@@ -1638,6 +1918,35 @@ impl App {
                 return self.render_popover();
             }
             Control::Project => return self.toggle(Popover::Project),
+            // Without a radio, the page says what is wrong.
+            Control::Wifi | Control::Networks => return self.turn_to(ControlView::WiFi),
+            Control::Sounds => return self.turn_to(ControlView::Sound),
+            Control::Back => return self.turn_to(ControlView::Main),
+            Control::Output(id) => {
+                self.change_sound(MixerChange::Output(id));
+                return self.render_popover();
+            }
+            Control::AppMute(id) => {
+                if let Some(app) = self.sounds.app(id) {
+                    self.change_sound(MixerChange::Muted(id, !app.is_muted));
+                }
+                return self.render_popover();
+            }
+            Control::Rescan | Control::Disconnect => {
+                if let Some(wifi) = &self.wifi {
+                    match control {
+                        Control::Rescan => wifi.scan(),
+                        _ => wifi.disconnect(),
+                    }
+                }
+                return;
+            }
+            Control::Network(ssid) if !self.needs_password(ssid) => {
+                if let Some(wifi) = &self.wifi {
+                    wifi.connect(ssid);
+                }
+                return;
+            }
             _ => {}
         }
         // Everything else happens outside of the Control Center.
@@ -1645,14 +1954,25 @@ impl App {
         let open = |target| win_tracker::launch_app(target, None);
         match control {
             Control::Screenshot => open("ms-screenclip:"),
-            // Without a radio, Windows explains what is wrong.
-            Control::Wifi | Control::Networks => open("ms-availablenetworks:"),
+            // Windows asks for the password there.
+            Control::Network(_) | Control::WifiSettings => open("ms-settings:network-wifi"),
+            Control::LocationSettings => open("ms-settings:privacy-location"),
+            Control::SoundSettings => open("ms-settings:sound"),
             Control::Bluetooth | Control::BluetoothDevices => open("ms-settings:bluetooth"),
             Control::Lock => system_controls::lock_screen(),
             Control::Sleep => self.sleep(),
             Control::Settings => self.open_settings(Tab::General),
             _ => {}
         }
+    }
+
+    /// Whether only the user can connect to this network.
+    fn needs_password(&self, ssid: Ssid) -> bool {
+        let Networks::Found(networks) = &self.networks.networks else {
+            return true;
+        };
+        let network = networks.iter().find(|network| network.ssid == ssid);
+        network.is_none_or(Nearby::needs_password)
     }
 
     // ----- settings -------------------------------------------------------
@@ -1821,11 +2141,7 @@ impl App {
 
     fn hide_launcher(&mut self) {
         self.launcher.hide();
-        // Only what is on the dock is needed now.
-        self.renderer
-            .retain_icons(|key| self.state.index_of(key).is_some());
-        self.forget_icons();
-        self.request_icons();
+        self.release_icons();
         self.popover_was_closed();
     }
 
@@ -2182,12 +2498,16 @@ fn content<'a>(
     controls: &'a ControlState,
     playing: &'a Media,
     keep_awake: &Option<KeepAwake>,
+    networks: &'a wifi_scan::Report,
+    sounds: &'a MixerState,
 ) -> Content<'a> {
     Content {
         status: controls.status(),
         battery: controls.battery(),
         media: config.control_center_media.then_some(playing),
         keep_awake: keep_awake.is_some(),
+        networks,
+        sounds: sounds.sounds(),
     }
 }
 

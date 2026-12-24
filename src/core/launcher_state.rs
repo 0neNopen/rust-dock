@@ -491,11 +491,11 @@ impl LauncherState {
         }
         let last = self.entries.len() - 1;
         let Some(index) = self.selected else {
-            let is_arrow = !matches!(key, Key::Enter | Key::Escape);
+            let is_arrow = !matches!(key, Key::Enter | Key::Escape | Key::Backspace);
             return is_arrow && self.select(Some(0));
         };
         let next = match key {
-            Key::Enter | Key::Escape => return false,
+            Key::Enter | Key::Escape | Key::Backspace => return false,
             Key::Up | Key::Down if self.is_grid() => self.beside(index, key == Key::Down),
             Key::Up => index.saturating_sub(1),
             Key::Down => (index + 1).min(last),

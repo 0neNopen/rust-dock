@@ -36,11 +36,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::window::{
-    WIN_EVENT_FOREGROUND, WIN_EVENT_MOVED, WIN_EVENT_TASKBAR, WIN_EVENT_WINDOWS, WM_WIN_EVENTS,
+    WIN_EVENT_FLYOUT, WIN_EVENT_FOREGROUND, WIN_EVENT_MOVED, WIN_EVENT_TASKBAR, WIN_EVENT_WINDOWS,
+    WM_WIN_EVENTS,
 };
 use super::{
-    file_name_lower, hwnd, open_process_for_query, process_image_path, window_class, window_id,
-    window_process_id, NUSA_EXE,
+    file_name_lower, flyout, hwnd, open_process_for_query, process_image_path, window_class,
+    window_id, window_process_id, NUSA_EXE,
 };
 use crate::core::dock_state::RunningWindow;
 use crate::core::events::WindowId;
@@ -207,6 +208,16 @@ fn identify(window: HWND, class: &str) -> Option<AppIdentity> {
             aumid: Some(window_aumid(window)?),
         });
     }
+    let (exe_path, aumid) = app_of_process(pid)?;
+    Some(AppIdentity {
+        pid,
+        exe_path,
+        aumid,
+    })
+}
+
+/// The executable of a process, and the AUMID if it belongs to a packaged app.
+pub(crate) fn app_of_process(pid: u32) -> Option<(String, Option<String>)> {
     let process = open_process_for_query(pid)?;
     let mut buffer = [0u16; 256];
     let mut len = buffer.len() as u32;
@@ -215,11 +226,8 @@ fn identify(window: HWND, class: &str) -> Option<AppIdentity> {
     let packaged =
         unsafe { GetApplicationUserModelId(process.0, &mut len, Some(PWSTR(buffer.as_mut_ptr()))) }
             == ERROR_SUCCESS;
-    Some(AppIdentity {
-        pid,
-        exe_path: process_image_path(&process)?,
-        aumid: packaged.then(|| super::from_wide(&buffer)),
-    })
+    let aumid = packaged.then(|| super::from_wide(&buffer));
+    Some((process_image_path(&process)?, aumid))
 }
 
 /// Lists dock windows and caches what is slow to look up.
@@ -417,6 +425,8 @@ unsafe extern "system" fn on_win_event(
                 }
             } else if event == EVENT_OBJECT_SHOW && window_class(window) == "Shell_TrayWnd" {
                 WIN_EVENT_TASKBAR
+            } else if event == EVENT_OBJECT_SHOW && flyout::recognize(window) {
+                WIN_EVENT_FLYOUT
             } else if ex_style & WS_EX_TOOLWINDOW.0 != 0 && ex_style & WS_EX_APPWINDOW.0 == 0 {
                 0
             } else {

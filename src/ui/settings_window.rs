@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, VK_V,
 };
 
-use crate::config::{format_rgb, Config};
+use crate::config::{format_rgb, Config, ControlPillStyle};
 use crate::core::animation::Spring1D;
 use crate::core::dock_state::DockItem;
 use crate::core::events::{AppEvent, KeyPress, Shortcut, Surface};
@@ -29,7 +29,7 @@ use crate::ui::compositor::{
     TextStyle,
 };
 use crate::ui::icons_vec::Symbol;
-use crate::ui::painter::{Painter, WHITE};
+use crate::ui::painter::{faded, Painter, WHITE};
 use crate::ui::popover::{Buttons, NUSA_ZONE_HEIGHT};
 use crate::ui::theme::{self, ColorRgba, GlassStyle, Layer, Layers};
 
@@ -308,22 +308,34 @@ impl Layout {
     }
 }
 
-/// The two pills of the sample, in the middle of its picture.
-fn sample_panes(picture: &RectF, items: usize) -> [RectF; 2] {
+/// The sample dock in the middle of its picture: one unified pill when attached, or
+/// two pills separated by `CONTROL_ISLAND_GAP` when detached.
+struct SampleLayout {
+    dock: RectF,
+    island: RectF,
+    attached: bool,
+}
+
+fn sample_panes(picture: &RectF, items: usize, attached: bool) -> SampleLayout {
     let s = SAMPLE_SCALE;
     let items = items.min(SAMPLE_ITEMS) as f32;
     let icons = items * (theme::ICON_BASE_SIZE + theme::ICON_GAP);
     let dock = (2.0 * theme::DOCK_PAD_X + theme::LAUNCHER_ICON_SIZE + icons) * s;
     let controls = 3.0 * theme::CONTROL_ICON_SIZE + 2.0 * theme::CONTROL_ICON_GAP;
     let island = (controls + SAMPLE_CLOCK + 4.0 * theme::ZONE_PAD_X) * s;
-    let gap = theme::CONTROL_ISLAND_GAP * s;
+    let gap = if attached {
+        0.0
+    } else {
+        theme::CONTROL_ISLAND_GAP * s
+    };
     let height = theme::DOCK_PILL_HEIGHT * s;
     let x = picture.center_x() - (dock + gap + island) / 2.0;
     let y = picture.center_y() - height / 2.0;
-    [
-        RectF::new(x, y, dock, height),
-        RectF::new(x + dock + gap, y, island, height),
-    ]
+    SampleLayout {
+        dock: RectF::new(x, y, dock, height),
+        island: RectF::new(x + dock + gap, y, island, height),
+        attached,
+    }
 }
 
 /// Room for the clock on the sample, at its full size.
@@ -925,10 +937,6 @@ impl Page {
 /// Everything that has no effect at the moment.
 const INACTIVE: f32 = 0.4;
 
-fn faded(color: ColorRgba, share: f32) -> ColorRgba {
-    color.with_alpha(color.a * share)
-}
-
 /// What the pointer does with a control: whether it is there, and pressed.
 type Hover = Option<bool>;
 
@@ -1079,11 +1087,11 @@ impl Page {
             Control::Tab(tab) => draw_tab(painter, tab, area, is_chosen, hover),
             Control::Switch(switch) => {
                 let is_on = switch.get(&self.config).unwrap_or(self.status.autostart);
-                draw_toggle(painter, area, self.knob(control, is_on), share, hover);
+                painter.toggle(area, self.knob(control, is_on), share, hover.is_some());
             }
             Control::HotkeySwitch(shortcut) => {
                 let is_on = self.has_hotkey(shortcut);
-                draw_toggle(painter, area, self.knob(control, is_on), share, hover);
+                painter.toggle(area, self.knob(control, is_on), share, hover.is_some());
             }
             Control::Slider(slider) => {
                 let value = match self.held {
@@ -1259,28 +1267,6 @@ fn draw_tab(painter: &mut Painter, tab: Tab, area: &RectF, is_chosen: bool, hove
     painter.label(tab.title(), &line, TextAlign::Leading, color);
 }
 
-fn draw_toggle(painter: &mut Painter, area: &RectF, knob: f32, share: f32, hover: Hover) {
-    const KNOB: f32 = 16.0;
-    let radius = area.h / 2.0;
-    painter.canvas.recess(area, radius);
-    let accent = faded(theme::ACCENT_BLUE, knob * share);
-    painter.canvas.fill(area, radius, accent);
-    if hover.is_some() {
-        painter.canvas.fill(area, radius, theme::CARD_HIGHLIGHT);
-    }
-    let x = area.x + radius + (area.w - area.h) * knob;
-    draw_knob(painter, x, area.center_y(), KNOB, share);
-}
-
-fn draw_knob(painter: &mut Painter, x: f32, y: f32, diameter: f32, share: f32) {
-    if share == 1.0 {
-        return painter.canvas.knob(x, y, diameter);
-    }
-    let circle = painter.square(x, y, diameter);
-    let color = faded(WHITE, share);
-    painter.canvas.fill(&circle, circle.w / 2.0, color);
-}
-
 fn draw_slider(painter: &mut Painter, track: &RectF, value: f32, share: f32, is_held: bool) {
     let radius = track.h / 2.0;
     painter.canvas.recess(track, radius);
@@ -1291,7 +1277,7 @@ fn draw_slider(painter: &mut Painter, track: &RectF, value: f32, share: f32, is_
         painter.canvas.fill(&fill, radius.min(filled / 2.0), accent);
     }
     let size = if is_held { KNOB + 2.0 } else { KNOB };
-    draw_knob(painter, track.x + filled, track.center_y(), size, share);
+    painter.knob(track.x + filled, track.center_y(), size, share);
 }
 
 /// A well with text in it.
@@ -1447,17 +1433,18 @@ fn paint_desktop(canvas: &mut Canvas, (width, height): (f32, f32)) {
 }
 
 /// A small dock on the sample, with the glass and the ink of the real one.
-fn draw_sample(canvas: &mut Canvas, [dock, island]: [&Glass; 2], sample: &Sample) {
+fn draw_sample(canvas: &mut Canvas, panes: &[Glass], layout: &SampleLayout, sample: &Sample) {
     let s = canvas.scale();
-    canvas.glass(dock);
-    canvas.glass(island);
+    for pane in panes {
+        canvas.glass(pane);
+    }
     let ink = canvas.ink();
     let square = |canvas: &Canvas, x: f32, y: f32, side: f32| {
         let half = side * s / 2.0;
         canvas.on_pixels(&RectF::new(x - half, y - half, 2.0 * half, 2.0 * half))
     };
-    let y = dock.rect.center_y();
-    let mut x = dock.rect.x + theme::DOCK_PAD_X * s;
+    let y = layout.dock.center_y();
+    let mut x = layout.dock.x + theme::DOCK_PAD_X * s;
     let launcher = theme::LAUNCHER_ICON_SIZE;
     let symbol = square(canvas, x + launcher * s / 2.0, y, launcher);
     canvas.symbol(Symbol::Launcher, &symbol, ink.primary);
@@ -1472,7 +1459,12 @@ fn draw_sample(canvas: &mut Canvas, [dock, island]: [&Glass; 2], sample: &Sample
         canvas.icon(&item.key, &item.name, &icon, 1.0);
         x += (theme::ICON_BASE_SIZE + theme::ICON_GAP) * s;
     }
-    let mut x = island.rect.x + theme::ZONE_PAD_X * s;
+    let (top, height) = (layout.island.y, layout.island.h);
+    if layout.attached {
+        let divider = RectF::new(layout.island.x, top + 15.0 * s, 1.0, height - 30.0 * s);
+        canvas.separator(&divider);
+    }
+    let mut x = layout.island.x + theme::ZONE_PAD_X * s;
     for control in sample.island.controls {
         let size = theme::CONTROL_ICON_SIZE;
         let symbol = square(canvas, x + size * s / 2.0, y, size);
@@ -1480,7 +1472,6 @@ fn draw_sample(canvas: &mut Canvas, [dock, island]: [&Glass; 2], sample: &Sample
         x += (size + theme::CONTROL_ICON_GAP) * s;
     }
     x += (theme::ZONE_PAD_X - theme::CONTROL_ICON_GAP) * s;
-    let (top, height) = (island.rect.y, island.rect.h);
     let line = RectF::new(x, top + 15.0 * s, 1.0, height - 30.0 * s);
     canvas.separator(&line);
     let clock = RectF::new(
@@ -1689,14 +1680,23 @@ impl SettingsWindow {
             radius: CARD_RADIUS,
             paint: paint_desktop,
         });
-        if let Some(picture) = &picture {
-            let panes = sample_panes(&picture.rect, sample.items.len());
-            glass.extend(panes.map(|rect| Glass {
+        let attached = page.config.control_pill_style == ControlPillStyle::Attached;
+        let sample_layout = picture
+            .as_ref()
+            .map(|picture| sample_panes(&picture.rect, sample.items.len(), attached));
+        if let Some(sample_layout) = &sample_layout {
+            let pane = |rect| Glass {
                 rect,
                 radius: theme::DOCK_CORNER_RADIUS * SAMPLE_SCALE,
                 tint: style.tint,
                 rim: Rim::Dock,
-            }));
+            };
+            if sample_layout.attached {
+                glass.push(pane(sample_layout.dock.union(sample_layout.island)));
+            } else {
+                glass.push(pane(sample_layout.dock));
+                glass.push(pane(sample_layout.island));
+            }
         }
         let dialog = Dialog {
             glass: &glass,
@@ -1706,9 +1706,9 @@ impl SettingsWindow {
         let on_glass = renderer.ink();
         renderer.render_dialog(&mut self.surface, &dialog, |canvas| {
             page.draw(canvas, &glass[0]);
-            if let [_, dock, island] = &glass[..] {
+            if let Some(sample_layout) = &sample_layout {
                 canvas.with(on_glass, SAMPLE_SCALE, |canvas| {
-                    draw_sample(canvas, [dock, island], sample);
+                    draw_sample(canvas, &glass[1..], sample_layout, sample);
                 });
             }
         })?;
@@ -1811,9 +1811,12 @@ mod tests {
                 if let Some(preview) = &layout.preview {
                     assert!(contains(&column, preview));
                     assert!(preview.bottom() <= layout.view.y);
-                    let [dock, island] = sample_panes(preview, 5);
-                    assert!(contains(preview, &dock) && contains(preview, &island));
-                    assert!(!overlap(&dock, &island));
+                    for attached in [true, false] {
+                        let sample = sample_panes(preview, 5, attached);
+                        assert!(contains(preview, &sample.dock));
+                        assert!(contains(preview, &sample.island));
+                        assert!(!overlap(&sample.dock, &sample.island));
+                    }
                 }
             }
         }

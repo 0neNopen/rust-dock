@@ -7,7 +7,8 @@
 //! The pill never changes its width. The magnification wave takes its room from the
 //! narrow gaps between the icons, which close up while it passes. So the launcher
 //! and the island stay exactly where they are, and the whole row stays centered on
-//! the screen.
+//! the screen. To keep them there to the last pixel, only the apps are laid out with
+//! their current sizes, and all else as if the pointer was somewhere else.
 
 use taffy::prelude::*;
 
@@ -164,6 +165,8 @@ enum Part {
     /// Belongs to this zone of the island.
     Zone(DockTarget),
     Divider,
+    /// Between pinned and running apps. It moves with them.
+    AppDivider,
 }
 
 /// How the apps share their part of the row.
@@ -172,6 +175,8 @@ struct Spread {
     slots: f32,
     /// The width of each gap while the icons rest.
     gap: f32,
+    /// How much larger all icons can be together.
+    room: f32,
     /// Size of the icon under the pointer.
     peak: f32,
 }
@@ -196,6 +201,7 @@ impl Spread {
         Self {
             slots,
             gap,
+            room,
             peak: ICON_REST + growth * share,
         }
     }
@@ -230,9 +236,9 @@ impl Strip {
         self.parts.push((part, gap, size, size));
     }
 
-    fn push_divider(&mut self, gap: f32) {
+    fn push_divider(&mut self, part: Part, gap: f32) {
         let height = theme::SEPARATOR_HEIGHT;
-        self.parts.push((Part::Divider, gap, 1.0, height));
+        self.parts.push((part, gap, 1.0, height));
     }
 
     /// Adds the zones of the island, with dividers between them.
@@ -254,7 +260,7 @@ impl Strip {
         }
         for (index, (target, content)) in zones.into_iter().enumerate() {
             if index > 0 {
-                self.push_divider(PAD);
+                self.push_divider(Part::Divider, PAD);
             }
             let parts = content.into_iter();
             let parts = parts.map(|(gap, w, h)| (Part::Zone(target), gap, w, h));
@@ -269,22 +275,28 @@ impl Strip {
         let spread = Spread::new(sizes.len(), pinned, magnification);
         let growth: f32 = sizes.iter().map(|size| size - ICON_REST).sum();
         // Icons can be larger than any wave, if the magnification was just turned
-        // down.
-        let gap = (spread.gap - growth / spread.slots).max(theme::WAVE_GAP_MIN);
+        // down, or if springs go too far.
+        let share = if growth > spread.room {
+            spread.room / growth
+        } else {
+            1.0
+        };
+        let gap = spread.gap - growth * share / spread.slots;
         self.icon_gap = gap;
 
         // The ends of the pill have a gap as well, on top of their padding.
         const PADDING: f32 = theme::DOCK_PAD_X - theme::ICON_GAP;
         let mut before = PADDING + gap;
         if !self.parts.is_empty() {
-            self.push_divider(theme::ICON_GAP);
+            self.push_divider(Part::Divider, theme::ICON_GAP);
             before = gap;
         }
         for (index, size) in sizes.iter().enumerate() {
             if index == pinned && index > 0 {
-                self.push_divider(gap);
+                self.push_divider(Part::AppDivider, gap);
             }
-            self.push(Part::App, before, *size);
+            let size = ICON_REST + (size - ICON_REST) * share;
+            self.push(Part::App, before, size);
             before = gap;
         }
         self.end = PADDING + gap;
@@ -313,7 +325,8 @@ fn dock_strip(sizes: &[f32], pinned: usize, frame: &DockFrame) -> Strip {
     if let Some(island) = frame.island.filter(|island| !is_detached(island)) {
         if !strip.parts.is_empty() {
             // The end of the pill has moved away.
-            strip.push_divider(strip.end - theme::DOCK_PAD_X + theme::ICON_GAP);
+            let gap = strip.end - theme::DOCK_PAD_X + theme::ICON_GAP;
+            strip.push_divider(Part::Divider, gap);
         }
         strip.push_island(&island);
     }
@@ -334,6 +347,7 @@ struct Row {
     /// Between two neighboring icons, right now.
     icon_gap: f32,
     dividers: Vec<RectF>,
+    app_divider: Option<RectF>,
     island: Option<IslandLayout>,
 }
 
@@ -448,6 +462,7 @@ fn layout_row(
             match *part {
                 Part::Launcher => row.launcher = Some(rect),
                 Part::App => row.icons.push(rect),
+                Part::AppDivider => row.app_divider = Some(rect),
                 Part::Divider => {
                     row.dividers.push(rect);
                     if let Some(zone) = zones.last_mut() {
@@ -480,15 +495,15 @@ fn layout_row(
     row
 }
 
-fn resting_row(state: &DockState, frame: &DockFrame, viewport: (f32, f32)) -> Row {
+fn resting_row(state: &DockState, frame: &DockFrame, viewport: (f32, f32), slide: f32) -> Row {
     let sizes = vec![ICON_REST; state.items().len()];
-    layout_row(&sizes, state.pinned_count(), frame, viewport, 0.0)
+    layout_row(&sizes, state.pinned_count(), frame, viewport, slide)
 }
 
 /// Icon centers with no magnification. These are the stable anchors for the
 /// magnification wave and for drag targets.
 pub fn rest_centers(state: &DockState, frame: &DockFrame, viewport_w: f32) -> Vec<f32> {
-    let row = resting_row(state, frame, (viewport_w, 0.0));
+    let row = resting_row(state, frame, (viewport_w, 0.0), 0.0);
     row.icons.iter().map(RectF::center_x).collect()
 }
 
@@ -505,7 +520,7 @@ pub fn wave(
     viewport_w: f32,
     pointer_x: Option<f32>,
 ) -> Vec<f32> {
-    let row = resting_row(state, frame, (viewport_w, 0.0));
+    let row = resting_row(state, frame, (viewport_w, 0.0), 0.0);
     let centers: Vec<f32> = row.icons.iter().map(RectF::center_x).collect();
     let s = row.scale;
     let mut peak = peak_size(state, frame);
@@ -520,7 +535,7 @@ pub fn wave(
 
 /// The row as it rests on screen, whatever the dock is doing right now.
 pub fn resting_bounds(state: &DockState, frame: &DockFrame, viewport: (f32, f32)) -> RectF {
-    let row = resting_row(state, frame, viewport);
+    let row = resting_row(state, frame, viewport, 0.0);
     let island = row.island.map_or(row.pill, |island| island.area);
     row.pill.union(island)
 }
@@ -533,7 +548,7 @@ pub fn popover_bottom(
     viewport: (f32, f32),
     popover: &Popover,
 ) -> f32 {
-    let row = resting_row(state, frame, viewport);
+    let row = resting_row(state, frame, viewport, 0.0);
     if popover.is_preview() {
         let raised = theme::ICON_BOTTOM_INSET + peak_size(state, frame) + theme::PREVIEW_GAP;
         row.pill.bottom() - raised * row.scale
@@ -548,16 +563,24 @@ pub fn compute_dock_layout(
     viewport: (f32, f32),
 ) -> DockLayoutSnapshot {
     let (viewport_w, viewport_h) = viewport;
-    let pinned = state.pinned_count();
+    let (sizes, pinned, slide) = (state.icon_sizes(), state.pinned_count(), state.slide());
+    // The sizes never have exactly the same sum, and a hair more than before can be
+    // the next pixel. So nothing but the apps depends on them.
     let Row {
         scale: s,
         pill,
         launcher,
+        mut dividers,
+        island,
+        ..
+    } = resting_row(state, frame, viewport, slide);
+    let Row {
         icons,
         icon_gap,
-        dividers,
-        island,
-    } = layout_row(&state.icon_sizes(), pinned, frame, viewport, state.slide());
+        app_divider,
+        ..
+    } = layout_row(&sizes, pinned, frame, viewport, slide);
+    dividers.extend(app_divider);
 
     let dots = state
         .items()
@@ -978,30 +1001,46 @@ mod tests {
         assert_eq!((launcher.w, launcher.h), (44.0, 44.0));
         assert!(near(launcher.y, layout.icons[0].y), "in line with the apps");
 
-        // After the launcher, and between pinned and running apps.
+        // After the launcher, between pinned and running apps, and inside the
+        // attached island (apps | tray | controls | clock).
         let mut dividers = layout.dividers.clone();
-        dividers.retain(|divider| divider.x < layout.pill.right());
         dividers.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let [first, second] = dividers[..] else {
+        let [first, second, third, fourth, fifth] = dividers[..] else {
             panic!("{dividers:?}");
         };
         assert!(near(first.x, launcher.right() + 8.0));
         assert!(first.right() < layout.icons[0].x);
         assert!(second.x > layout.icons[7].right() && second.right() < layout.icons[8].x);
+        assert!(third.x > layout.icons[11].right());
+        assert!(fourth.x > third.right() && fifth.x > fourth.right());
         for divider in dividers {
             assert_eq!((divider.w, divider.h), (1.0, 30.0));
             assert!(near(divider.y - layout.icons[0].y, 7.0), "centered");
         }
 
-        let island = layout.island.as_ref().unwrap();
-        assert!(island.detached);
-        assert!(near(island.area.x, layout.pill.right() + 10.0));
-        assert_eq!(island.area.h, 62.0);
-        assert!(near(island.area.y, layout.pill.y));
-        for rect in island.zones.iter().flat_map(|zone| &zone.content) {
+        let island_layout = layout.island.as_ref().unwrap();
+        assert!(!island_layout.detached);
+        assert!(layout.island_pill().is_none());
+        assert_eq!(island_layout.area.h, 62.0);
+        assert!(near(island_layout.area.y, layout.pill.y));
+        assert!(near(island_layout.area.right(), layout.pill.right()));
+        for rect in island_layout.zones.iter().flat_map(|zone| &zone.content) {
             let line = layout.icons[0].center_y();
             assert!(near(rect.center_y(), line), "in line with the apps");
         }
+
+        // Detached remains available and sits 10 DIP right of the main pill.
+        let detached_frame = DockFrame {
+            island: island(Detached, 7),
+            ..frame
+        };
+        let detached_layout = self::layout(&state, &detached_frame);
+        let detached_island = detached_layout.island.as_ref().unwrap();
+        assert!(detached_island.detached);
+        assert!(near(
+            detached_island.area.x,
+            detached_layout.pill.right() + 10.0
+        ));
     }
 
     /// 0.88 is the default scale.
@@ -1058,6 +1097,7 @@ mod tests {
         // Without magnification there is nothing to make room for.
         let still = DockFrame {
             magnification: 1.0,
+            island: island(Detached, 7),
             ..frame()
         };
         for count in 1..=25 {
@@ -1213,6 +1253,68 @@ mod tests {
     }
 
     /// The user turns the magnification down while an icon is still large.
+    /// The pixels that everything but the apps covers, as they are drawn.
+    fn fixed_pixels(layout: &DockLayoutSnapshot, dpi_scale: f32) -> Vec<RectPx> {
+        let zones = layout.island.iter().flat_map(|island| &island.zones);
+        let symbols = zones.flat_map(|zone| zone.content.iter().chain([&zone.area]));
+        let panes = std::iter::once(layout.pill).chain(layout.island_pill());
+        let dividers = layout.dividers.iter().filter(|divider| {
+            // The one between pinned and running apps belongs to the icons.
+            let icons = (layout.icons.first(), layout.icons.last());
+            !matches!(icons, (Some(a), Some(b)) if divider.x > a.x && divider.x < b.x)
+        });
+        let on_pixels = |rect: &RectF| rect.rounded(dpi_scale).to_px(dpi_scale);
+        panes
+            .map(|pane| pane.to_px(dpi_scale))
+            .chain(layout.launcher.iter().map(on_pixels))
+            .chain(symbols.map(on_pixels))
+            .chain(dividers.map(on_pixels))
+            .collect()
+    }
+
+    /// The sum of the icon sizes is never exactly the same, and springs can go too far.
+    /// On the screen, both would make the clock tremble by a pixel.
+    #[test]
+    fn not_one_pixel_beside_the_apps_moves_with_the_wave() {
+        let mut trembling = Vec::new();
+        for style in [Attached, Detached] {
+            for scale in [0.88, 1.0, 1.13] {
+                for dpi_scale in [1.0, 1.25, 1.5] {
+                    for (pinned, running) in [(5, 0), (6, 3), (9, 4)] {
+                        let frame = DockFrame {
+                            scale,
+                            island: island(style, 7),
+                            ..frame()
+                        };
+                        let mut state = dock(pinned, running);
+                        let view = viewport(&frame, dpi_scale);
+                        let rest = compute_dock_layout(&state, &frame, view);
+                        let still = fixed_pixels(&rest, dpi_scale);
+                        let (left, right) = (rest.icons[0].x, rest.icons.last().unwrap().right());
+                        let mut moved = 0;
+                        for step in 0..240_usize {
+                            // From one end to the other, faster and faster, and then away.
+                            let share = (step as f32 * 0.02 * (1.0 + step as f32 * 0.02)).sin();
+                            let x = left + (right - left) * (share + 1.0) / 2.0;
+                            let pointer = (step % 80 < 70).then_some(x);
+                            let sizes = wave(&state, &frame, view.0, pointer);
+                            state.set_icon_targets(&sizes);
+                            state.tick(1.0 / 60.0);
+                            let now = compute_dock_layout(&state, &frame, view);
+                            moved += usize::from(fixed_pixels(&now, dpi_scale) != still);
+                        }
+                        if moved > 0 {
+                            trembling.push(format!(
+                                "{style:?}, scale {scale}, {dpi_scale}, {pinned}+{running}: {moved}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(trembling.is_empty(), "frames that differ: {trembling:#?}");
+    }
+
     #[test]
     fn icons_that_are_too_large_for_the_row_still_do_not_overlap() {
         let mut state = dock(4, 0);
@@ -1363,10 +1465,10 @@ mod tests {
             };
             DockFrame::of(&config, false, CLOCK).island
         };
-        assert_eq!(one(true, false, false), island(Detached, 1));
-        assert_eq!(one(false, true, false), island(Detached, 2));
-        assert_eq!(one(false, false, true), island(Detached, 4));
-        assert_eq!(one(true, true, true), island(Detached, 7));
+        assert_eq!(one(true, false, false), island(Attached, 1));
+        assert_eq!(one(false, true, false), island(Attached, 2));
+        assert_eq!(one(false, false, true), island(Attached, 4));
+        assert_eq!(one(true, true, true), island(Attached, 7));
     }
 
     #[test]
@@ -1535,7 +1637,10 @@ mod tests {
     #[test]
     fn the_gap_beside_the_island_belongs_to_the_window_below() {
         for dpi_scale in [1.0_f32, 1.25, 1.5] {
-            let frame = frame();
+            let frame = DockFrame {
+                island: island(Detached, 7),
+                ..frame()
+            };
             let (vw, vh) = viewport(&frame, dpi_scale);
             let mut state = dock(3, 1);
             // The last icon is as large as it gets, with its name above it.

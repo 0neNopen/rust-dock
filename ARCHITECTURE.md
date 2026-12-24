@@ -3,6 +3,7 @@
 **Target Stack:**
 - **Phase 1 & 2A (Shipped on `main` @ `b51c555`):** Rust (stable `x86_64-pc-windows-msvc`), `windows` (`0.62`), `windows-core` (`0.62`), `windows-future` (`0.3`), `windows-collections` (`0.3`), `windows-numerics` (`0.3`), `taffy` (`0.7`), `serde` + `serde_json` + `toml` (`0.8`), `tracing` + `tracing-subscriber`; `tempfile` for tests.
 - **Phase 2B Additions:** `Win32_Devices_Display` (`QueryDisplayConfig` / `SetDisplayConfig` for Glass Display Projection `Alt+P`) + WIC/AppX unplated icon resolution (already enabled via `Win32_Graphics_Imaging` & `Win32_Storage_Packaging_Appx`). **Zero WebView2, zero Electron, zero Windhawk.**
+- **Phase 3A Additions (no new crate, only features of `windows`):** `Win32_NetworkManagement_WiFi` + `_Ndis` (`Wlanapi`), `Win32_Devices_FunctionDiscovery` (names of audio devices), `Win32_Media_KernelStreaming` + `Win32_Media_Multimedia` (WASAPI loopback format), `Win32_System_Diagnostics_ToolHelp` (the app behind an embedded browser that plays its sound).
 
 ---
 
@@ -59,7 +60,11 @@ Clear glass needs a backdrop that still contains the text and colors behind it. 
    - Regular movable Win32 window (`WS_OVERLAPPEDWINDOW` or custom DWM-framed dark/light glass window) drawn with Direct2D/DirectWrite — **ZERO WebView2**.
    - Created lazily on user request (`Settings` button / tray menu) and **completely destroyed (`DestroyWindow` + all state dropped)** on `WM_CLOSE` → `+0.0 MB` RAM when closed, `+4..8 MB` temporary while open.
    - Emits live `AppEvent::ConfigPreviewChanged(Config)` on every slider/swatch drag (re-rendering Dock & Control Center live at 60fps) and schedules a debounced 300ms atomic write to `config.toml`.
-4. **Adaptive Text & Icon Contrast (`TextColorMode`):**
+4. **Control Center Pages, Music Wave & Hardware OSD (Phase 3A):**
+   - `ControlView::Main | WiFi | Sound` share ONE `PopoverWindow`. A page has three panes (header, list, footer) in the footprint of the cards, and its worker (`WifiScan` / `AudioMixer`) lives exactly as long as the page: `App::turn_to` starts it, `App::close_pages` drops it.
+   - The wave is a layer of its own (`WaveLayer`) in the first pane of the dock, below everything that is drawn on it. `ui/wave.rs` paints the low strip on the CPU, and the renderer only copies it (`CopyFromMemory` + `Present(0)`). The dock itself is not drawn again: that alone took `547 ms` CPU in 5 s, and the strip takes `219 ms`.
+   - The OSD is a `PopoverWindow::click_through` with a GPU surface only while it can be seen.
+5. **Adaptive Text & Icon Contrast (`TextColorMode`):**
    - `Light`: Light ink (`#F5F5F7`) with thin dark halo (`TEXT_SHADOW`) for guaranteed legibility over bright/clear glass.
    - `Dark`: Crisp dark ink (`#141418`) with subtle light rim/no dark outline for bright frosted/white tints.
    - `Auto`: Selects `Dark` ink automatically when `glass_tint` luminance is bright (`> 0.55`) and `glass_opacity >= 0.25`, otherwise `Light` ink.
@@ -86,6 +91,9 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Modern Standby Sleep Safety (`platform/system_controls.rs`):** Always check `GetPwrCapabilities` before calling `SetSuspendState(false, false, false)`. On Modern Standby (`AoAc == true`) or S3-less laptops where Hibernate is enabled, `SetSuspendState` silently performs S4 Hibernate (feeling like a shutdown). Use `WM_SYSCOMMAND(SC_MONITORPOWER, 2)` on those systems so Windows enters instant S0 sleep.
 - **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`, mouse only — NEVER global keyboard Raw Input!) strictly while a non-activating popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search), use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL` or `WH_KEYBOARD_LL`.**
 
+- **Windows' Own Volume & Brightness Pop-Up (`platform/flyout.rs`, build 26300):** It is a window of the class `XamlExplorerHostIslandWindow` in `explorer.exe`, `234 × 62` pixels in the place of our OSD pill. `EVENT_OBJECT_SHOW` finds it, `EnumWindows` does not. Alt+Tab and Task View have the same class, so check its size as well. `ShowWindowAsync(SW_HIDE)` is safe: Explorer hides it in the same way and shows it again with the next key. Hide it only while the pill is open.
+- **A Key at the End of Its Scale** changes nothing, so Windows reports nothing, but still shows its pop-up. That is the only sign of the key (`core::osd::Notices::repeat`).
+
 ### Rule 2: Bulletproof Primary-Monitor Fullscreen Detection (Chromium/Brave Safe)
 - Always compare `DWMWA_EXTENDED_FRAME_BOUNDS` against BOTH `rcMonitor` and `rcWork` BEFORE checking `IsZoomed && WS_CAPTION` (`platform/fullscreen.rs`).
 - Exclude desktop (`Progman`, `WorkerW`), own HWNDs, `nusa.exe`, and transient shell overlays (`SHELL_CLASSES`).
@@ -105,8 +113,13 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Bounded WinRT Async (`windows-future`):** NEVER block the UI message loop on WinRT `IAsyncOperation` (`Radio::GetRadiosAsync`, `Radio::SetStateAsync`, SMTC). Run on a dedicated lightweight worker thread with `AsyncOperationCompletedHandler` + `Condvar::wait_timeout` (e.g. 2–3s timeout) + `op.Cancel()` on shutdown.
 - **Core Audio (`IAudioEndpointVolume`):** Initialize COM audio endpoint on-demand or via lightweight notification callback (zero polling!); handle default audio device changes (`IMMNotificationClient`) cleanly without crashing when headphones plug/unplug.
 - **WMI Brightness (`WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`):** Execute on the system worker thread (never on the UI thread, as WMI COM calls take 10–40ms); debounce slider drags (`~30ms`) and gracefully hide/disable brightness slider if WMI returns unsupported (desktop/external monitors).
+- **WLAN (`platform/wifi_scan.rs`):** Since Windows 11 24H2, the list of networks needs the consent for the location (`ERROR_ACCESS_DENIED`). Unregister the notifications before the handle is closed: that call waits for a callback that is still running.
+- **Own Changes Are No News:** Pass the context `OWN_CHANGE` with every volume that this dock sets, and compare it in the callback. Brightness and radios have no context, so what they report shortly after an own change is taken for its echo (`OwnChange`).
+- **Per-App Volume (`platform/audio_mixer.rs`):** The undocumented `IPolicyConfig` is the only way to change the default output. Take its absence as an ordinary error. Leave out our own process, because the loopback of the wave is a session as well.
+- **WASAPI Loopback (`platform/audio_wave.rs`):** An output on which nobody plays delivers no packets at all, so silence is measured in time and not in samples. Listen in three steps: asleep without an active session, a look at the level meter every `500 ms` while an app plays silence, and the loopback only while something can be heard. A high-resolution waitable timer keeps the `30 FPS`; the usual timers stumble in steps of `16 ms`.
+- **WMI Events (`WmiMonitorBrightnessEvent`):** An `IWbemObjectSink` of our own is enough, without `IUnsecuredApartment`. `CancelAsyncCall` takes about `650 ms`, so the dock does not wait for that thread when it exits.
 - **App Indexer (`platform/launcher_index.rs`):** Scan `%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs`, `%APPDATA%\Microsoft\Windows\Start Menu\Programs`, and `shell:AppsFolder` UWP/MSIX entries asynchronously at `THREAD_PRIORITY_BELOW_NORMAL` into a compact in-memory list (`< 1 MB`), refreshing lazily on demand — zero startup freeze!
-- **Idle Working-Set Trim:** Keep throttled `SetProcessWorkingSetSize(-1, -1)` 3s after idle settle (min 30s cooldown), including right after closing Control Center, Launcher, or Settings GUI!
+- **Idle Working-Set Trim:** Keep throttled `SetProcessWorkingSetSize(-1, -1)` 3s after idle settle (min 30s cooldown), including right after closing Control Center, Launcher, or Settings GUI, and after the OSD pill or the music wave has gone!
 
 ---
 
@@ -136,6 +149,9 @@ D:\rust-dock\
     │   ├── dock_state.rs               # Pinned + running reconciliation, hover, auto-hide, popovers
     │   ├── calendar.rs                 # Pure-Rust monthly calendar grid math (zero date crates)
     │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Battery/Media)
+    │   ├── mixer_state.rs              # (Phase 3A) Outputs & app volumes, own changes ahead of Windows
+    │   ├── osd.rs                      # (Phase 3A) Which change is worth a pill, and what it says
+    │   ├── spectrum.rs                 # (Phase 3A) Radix-2 FFT -> 20 calm bands, silence, when to listen
     │   ├── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid/search state
     │   └── settings_state.rs           # (Phase 2B) Settings pages: presets, sliders, toggles, hotkey fields
     ├── ui/
@@ -150,12 +166,17 @@ D:\rust-dock\
     │   ├── shadow.rs                   # Click-through hollow PaneShadow (single & per-card tile)
     │   ├── preview_popover.rs          # DwmRegisterThumbnail live-preview popover
     │   ├── control_center.rs           # Modular Liquid-Glass Control Center popover
+    │   ├── control_center/
+    │   │   ├── page.rs                 # (Phase 3A) Header, scrollable list & footer of a page
+    │   │   ├── wifi.rs                 # (Phase 3A) ← Wi-Fi
+    │   │   └── sound.rs                # (Phase 3A) ← Sound
     │   ├── calendar_popover.rs         # Clear Liquid-Glass monthly Calendar + Notifications trigger
     │   ├── glass_menu.rs               # Clear Glass Power Menu (2-click Restart/Shut down) & App Menu
     │   ├── project_popover.rs          # (Phase 2B) Clear Glass Display Projection (Win+P / Alt+P)
     │   ├── launcher_popover.rs         # (Phase 2B) Centered Glass App Launcher / Spotlight popover
     │   ├── settings_window.rs          # (Phase 2B) On-demand pure-native Visual Settings GUI (0 MB closed)
-    │   └── hud_osd.rs                  # (Phase 3) Event-driven Clear Glass Volume/Mic/Brightness/Radio HUD
+    │   ├── hud_osd.rs                  # (Phase 3A) Clear Glass Volume/Mic/Brightness/Radio pill
+    │   └── wave.rs                     # (Phase 3A) Paints the liquid music wave
     └── platform/
         ├── mod.rs
         ├── clock.rs                    # Minute-aligned local clock & date formatter (0% idle CPU)
@@ -171,6 +192,9 @@ D:\rust-dock\
         ├── system_controls.rs          # Core Audio, WMI Brightness, WinRT Radio, Power, Keep Awake
         ├── wifi_scan.rs                # (Phase 3A) Native Wlanapi on-demand Wi-Fi list/connect/disconnect
         ├── audio_mixer.rs              # (Phase 3A) Core Audio output switcher + IAudioSessionManager2 per-app mixer
+        ├── audio_events.rs             # (Phase 3A) Callbacks about outputs & sessions, OWN_CHANGE
+        ├── power.rs                    # (Phase 3A) Battery Saver & display state notifications
+        ├── flyout.rs                   # (Phase 3A) Hides Windows' own volume pop-up below our OSD pill
         ├── media.rs                    # Optional WinRT SMTC (FNV-1a artwork refresh, clean titles)
         ├── display_project.rs          # Native QueryDisplayConfig / SetDisplayConfig wrapper
         ├── launcher_index.rs           # Async Start Menu .lnk + UWP/MSIX app indexer

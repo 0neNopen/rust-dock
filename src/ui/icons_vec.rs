@@ -54,6 +54,8 @@ pub enum Symbol {
     Chevron,
     ChevronLeft,
     ChevronUp,
+    /// An arrow to where one came from.
+    Back,
     Bell,
     Search,
     Check,
@@ -75,6 +77,12 @@ pub enum Symbol {
     Duplicate,
     Extend,
     SecondScreen,
+    /// What can play sound.
+    Speaker,
+    Headphones,
+    Monitor,
+    Microphone,
+    MicrophoneMuted,
 }
 
 /// The inside of `Symbol::Battery` on the grid: left, top, width and height.
@@ -108,7 +116,23 @@ const ARCS: [&str; 3] = [
     "M 6.2 12 A 8.2 8.2 0 0 1 17.8 12",
     "M 3.37 9.17 A 12.2 12.2 0 0 1 20.63 9.17",
 ];
+/// What is off has a gap for the slash.
+const ARCS_CUT: &str = "M 9.03 14.83 A 4.2 4.2 0 0 1 11.39 13.65 \
+                        M 6.2 12 A 8.2 8.2 0 0 1 8.25 10.51 \
+                        M 11.86 9.6 A 8.2 8.2 0 0 1 17.8 12 \
+                        M 3.37 9.17 A 12.2 12.2 0 0 1 5.33 7.59 \
+                        M 8.4 6.14 A 12.2 12.2 0 0 1 20.63 9.17";
 const BLUETOOTH: &str = "M 7 7.5 L 17 16.5 L 12 21 V 3 L 17 7.5 L 7 16.5";
+/// The slash takes the place of one of its lines.
+const BLUETOOTH_CUT: &str = "M 15.55 17.81 L 12 21 V 14.26 M 12 9.74 V 3 L 17 7.5 L 13.19 10.93 \
+                             M 10.81 13.07 L 7 16.5";
+const MICROPHONE: &str = "R 8.7 2.8 6.6 11.4 3.3 M 5.3 11 A 6.7 6.7 0 0 0 18.7 11 \
+                          M 12 17.7 V 21 M 8.6 21 H 15.4";
+const MICROPHONE_CUT: &str = "M 8.7 6.5 V 6.1 A 3.3 3.3 0 0 1 15.3 6.1 V 10.9 \
+                              A 3.3 3.3 0 0 1 14.86 12.55 M 8.7 10.9 A 3.3 3.3 0 0 0 12 14.2 \
+                              M 18.7 11 A 6.7 6.7 0 0 1 17.28 15.12 \
+                              M 5.3 11 A 6.7 6.7 0 0 0 14.94 17.02 \
+                              M 12 17.7 V 21 M 8.6 21 H 15.4";
 const SLASH: Part = (Pen::Line, "M 4.2 4.2 L 19.8 19.8");
 /// Two displays side by side, and a window on each of them.
 const DISPLAYS: [&str; 2] = [
@@ -142,13 +166,9 @@ impl Symbol {
                  R 3.4 13.4 7.2 7.2 2.2 R 13.4 13.4 7.2 7.2 2.2",
             )],
             Self::Wifi(level) => meter((Fill, WIFI_DOT), ARCS, level),
-            Self::WifiOff => {
-                let mut parts = meter((Dim, WIFI_DOT), ARCS, 0);
-                parts.push(SLASH);
-                parts
-            }
+            Self::WifiOff => vec![(Fill, WIFI_DOT), (Line, ARCS_CUT), SLASH],
             Self::Bluetooth => vec![(Line, BLUETOOTH)],
-            Self::BluetoothOff => vec![(Dim, BLUETOOTH), SLASH],
+            Self::BluetoothOff => vec![(Line, BLUETOOTH_CUT), SLASH],
             Self::Volume(level) => meter(SPEAKER, WAVES, level),
             Self::VolumeMuted => vec![SPEAKER, (Line, "M 15.2 9.4 L 20.4 14.6 M 20.4 9.4 L 15.2 14.6")],
             Self::Brightness => vec![(
@@ -211,6 +231,7 @@ impl Symbol {
             )],
             Self::Chevron => vec![(Line, "M 9.4 6.4 L 15 12 L 9.4 17.6")],
             Self::ChevronLeft => vec![(Line, "M 14.6 6.4 L 9 12 L 14.6 17.6")],
+            Self::Back => vec![(Line, "M 19.4 12 H 4.6 M 10.8 5.8 L 4.6 12 L 10.8 18.2")],
             Self::Bell => vec![(
                 Line,
                 "M 12 2.9 V 4.6 M 6 17.2 V 10.6 A 6 6 0 0 1 18 10.6 V 17.2 M 4.2 17.2 H 19.8 \
@@ -276,6 +297,21 @@ impl Symbol {
                 (Line, DISPLAYS[1]),
                 (Fill, SCREENS[1]),
             ],
+            Self::Speaker => vec![
+                (Line, "R 6 2.8 12 18.4 2.8 O 12 14.6 3.3"),
+                (Fill, "O 12 7 0.9"),
+            ],
+            Self::Headphones => vec![(
+                Line,
+                "M 4.8 13.6 V 11.6 A 7.2 7.2 0 0 1 19.2 11.6 V 13.6 \
+                 R 3 13.4 4.4 6.8 1.9 R 16.6 13.4 4.4 6.8 1.9",
+            )],
+            Self::Monitor => vec![(
+                Line,
+                "R 2.8 4 18.4 12.2 2.4 M 12 16.2 V 19.8 M 8.2 19.8 H 15.8",
+            )],
+            Self::Microphone => vec![(Line, MICROPHONE)],
+            Self::MicrophoneMuted => vec![(Line, MICROPHONE_CUT), SLASH],
             Self::Drop => vec![(
                 Line,
                 "M 12 3 L 17.24 11.28 A 6.2 6.2 0 1 1 6.76 11.28 Z",
@@ -498,7 +534,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 46] = [
+    pub(crate) const ALL: [Symbol; 52] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -527,6 +563,7 @@ pub(crate) mod tests {
         Symbol::Chevron,
         Symbol::ChevronLeft,
         Symbol::ChevronUp,
+        Symbol::Back,
         Symbol::Bell,
         Symbol::Search,
         Symbol::Check,
@@ -544,6 +581,11 @@ pub(crate) mod tests {
         Symbol::Duplicate,
         Symbol::Extend,
         Symbol::SecondScreen,
+        Symbol::Speaker,
+        Symbol::Headphones,
+        Symbol::Monitor,
+        Symbol::Microphone,
+        Symbol::MicrophoneMuted,
         // Beyond the top of the scale.
         Symbol::Volume(9),
     ];
@@ -641,18 +683,27 @@ pub(crate) mod tests {
         }
     }
 
-    /// Otherwise "off" could not be told from "on".
+    /// Otherwise "off" could not be told from "on". Nothing of it is dim, because only the
+    /// slash would be left of it on white.
     #[test]
     fn switched_off_symbols_are_struck_through() {
         for (on, off) in [
             (Symbol::Wifi(3), Symbol::WifiOff),
             (Symbol::Bluetooth, Symbol::BluetoothOff),
+            (Symbol::Microphone, Symbol::MicrophoneMuted),
         ] {
             assert!(!on.parts().contains(&SLASH));
             let parts = off.parts();
             assert_eq!(parts.last(), Some(&SLASH));
-            let rest = &parts[..parts.len() - 1];
-            assert!(rest.iter().all(|(pen, _)| *pen == Pen::Dim));
+            for (pen, path) in &parts[..parts.len() - 1] {
+                assert_ne!(*pen, Pen::Dim, "{off:?}");
+                // The slash is where both are equal. A gap keeps the lines apart from it.
+                for step in parse(path).unwrap() {
+                    if let Step::Move(x, y) | Step::Line(x, y) | Step::Arc { x, y, .. } = step {
+                        assert!((x - y).abs() > 2.0, "{off:?} {step:?}");
+                    }
+                }
+            }
         }
     }
 }

@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_SYSMENU,
 };
 
-use super::{hotkeys, taskbar, win_tracker};
+use super::{hotkeys, power, taskbar, win_tracker};
 use crate::core::events::{AppEvent, KeyPress, Surface, TimerId};
 use crate::core::geometry::RectPx;
 
@@ -55,11 +55,14 @@ pub const WM_ICONS_READY: u32 = WM_APP + 1;
 pub const WM_WIN_EVENTS: u32 = WM_APP + 2;
 /// A report from `SystemControls` is ready. `WM_APP + 3` is the tray icon.
 pub const WM_SYSTEM_CHANGED: u32 = WM_APP + 4;
+/// `AudioWave` has another shape for the wave.
+pub const WM_WAVE_MOVED: u32 = WM_APP + 5;
 
 pub const WIN_EVENT_WINDOWS: u32 = 1;
 pub const WIN_EVENT_FOREGROUND: u32 = 2;
 pub const WIN_EVENT_MOVED: u32 = 4;
 pub const WIN_EVENT_TASKBAR: u32 = 8;
+pub const WIN_EVENT_FLYOUT: u32 = 16;
 
 const CLASS_NAME: PCWSTR = w!("RustDockOverlay");
 
@@ -524,7 +527,7 @@ impl Drop for OverlayWindow {
     }
 }
 
-const TIMERS: [TimerId; 7] = [
+const TIMERS: [TimerId; 8] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
@@ -532,6 +535,7 @@ const TIMERS: [TimerId; 7] = [
     TimerId::IdleTrim,
     TimerId::Clock,
     TimerId::SaveConfig,
+    TimerId::HideOsd,
 ];
 
 fn timer_code(timer: TimerId) -> usize {
@@ -695,13 +699,6 @@ fn focus_message(
         // Alt alone opens the menu of a window, which this one does not have.
         WM_SYSKEYUP | WM_SYSCHAR => {}
         WM_SYSCOMMAND if wparam.0 as u32 & 0xFFF0 == SC_KEYMENU => {}
-        WM_MOUSEWHEEL => {
-            let delta = (wparam.0 >> 16) as u16 as i16;
-            push(AppEvent::Wheel(
-                surface,
-                f32::from(delta) / WHEEL_DELTA as f32,
-            ));
-        }
         WM_MOUSEACTIVATE => return Some(LRESULT(MA_ACTIVATE as isize)),
         WM_ACTIVATE => {
             if wparam.0 as u32 & 0xFFFF == WA_INACTIVE {
@@ -781,6 +778,14 @@ unsafe extern "system" fn window_proc(
             push(AppEvent::PointerUp(surface, x, y));
             let _ = ReleaseCapture();
         }
+        // Windows sends it to the window under the pointer, also without the focus.
+        WM_MOUSEWHEEL => {
+            let delta = (wparam.0 >> 16) as u16 as i16;
+            push(AppEvent::Wheel(
+                surface,
+                f32::from(delta) / WHEEL_DELTA as f32,
+            ));
+        }
         // Follows `PointerUp` after a normal release, when it has no effect.
         WM_CAPTURECHANGED => push(AppEvent::CaptureLost),
         WM_RBUTTONUP => {
@@ -803,6 +808,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_ICONS_READY => push(AppEvent::IconsReady),
         WM_SYSTEM_CHANGED => push(AppEvent::SystemChanged),
+        WM_WAVE_MOVED => push(AppEvent::WaveMoved),
         WM_HOTKEY => {
             if let Some(event) = hotkeys::event_of(wparam.0) {
                 push(event);
@@ -810,7 +816,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_POWERBROADCAST => {
             if surface == Surface::Dock {
-                push(AppEvent::PowerChanged);
+                push(power::event_of(wparam, lparam));
             }
             return LRESULT(1);
         }
@@ -821,6 +827,7 @@ unsafe extern "system" fn window_proc(
                 (WIN_EVENT_FOREGROUND, AppEvent::ForegroundChanged),
                 (WIN_EVENT_MOVED, AppEvent::ForegroundMoved),
                 (WIN_EVENT_TASKBAR, AppEvent::TaskbarShown),
+                (WIN_EVENT_FLYOUT, AppEvent::FlyoutShown),
             ] {
                 if bits & bit != 0 {
                     push(event);
@@ -1038,6 +1045,20 @@ mod tests {
             // SAFETY: a plain message to our own window.
             unsafe { SendMessageW(window.hwnd(), WM_HOTKEY, Some(WPARAM(id)), None) };
             assert_eq!(queue.pop(), event);
+        }
+    }
+
+    #[test]
+    fn the_wheel_works_without_the_focus() {
+        let _live = live_test_lock();
+        let queue = Rc::new(EventQueue::default());
+        let surface = Surface::ControlCenter;
+        let window = OverlayWindow::new(surface, queue.clone()).unwrap();
+        for (delta, notches) in [(120i16, 1.0), (-240, -2.0), (-12, -0.1)] {
+            let wheel = WPARAM((delta as u16 as usize) << 16);
+            // SAFETY: a message to our own window.
+            unsafe { SendMessageW(window.hwnd(), WM_MOUSEWHEEL, Some(wheel), None) };
+            assert_eq!(queue.pop(), Some(AppEvent::Wheel(surface, notches)));
         }
     }
 

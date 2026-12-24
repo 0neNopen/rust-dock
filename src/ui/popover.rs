@@ -199,6 +199,8 @@ fn depth_of(panes: usize) -> Depth {
 pub struct PopoverWindow {
     surface: Option<GlassSurface>,
     shadow: Option<PaneShadow>,
+    /// `None` for the usual one, see `depth_of`.
+    depth: Option<Depth>,
     reveal: Spring1D,
     bounds: RectPx,
     screen: RectPx,
@@ -222,10 +224,21 @@ impl PopoverWindow {
         Ok(Self::around(window, queue))
     }
 
+    /// One that only shows something. Every click goes to what is below it.
+    pub fn click_through(queue: Rc<EventQueue>) -> Result<Self> {
+        let window = OverlayWindow::click_through(queue.clone())?;
+        Ok(Self {
+            // It is small, and a wide shadow would shine through all of its glass.
+            depth: Some(Depth::TILE),
+            ..Self::around(window, queue)
+        })
+    }
+
     fn around(window: OverlayWindow, queue: Rc<EventQueue>) -> Self {
         Self {
             surface: None,
             shadow: None,
+            depth: None,
             reveal: Spring1D::new(0.0, REVEAL_OMEGA, 0.004),
             bounds: RectPx::default(),
             screen: RectPx::default(),
@@ -302,8 +315,8 @@ impl PopoverWindow {
                 .map_err(|error| tracing::warn!(%error, "no popover shadow"))
                 .ok();
             self.reveal.snap_to(0.0);
-            self.reveal.set_target(1.0);
         }
+        self.reveal.set_target(1.0);
         self.raise(place.dock);
         if let Some(surface) = &mut self.surface {
             let (width, height) = (self.bounds.width() as u32, self.bounds.height() as u32);
@@ -327,6 +340,16 @@ impl PopoverWindow {
         self.surface = None;
         self.bounds = RectPx::default();
         self.reveal.snap_to(0.0);
+    }
+
+    /// Lets it disappear within a few frames. The caller hides it when it
+    /// `has_faded_out`.
+    pub fn fade_out(&mut self) {
+        self.reveal.set_target(0.0);
+    }
+
+    pub fn has_faded_out(&self) -> bool {
+        self.reveal.target() == 0.0 && self.reveal.is_settled()
     }
 
     pub fn needs_animation_tick(&self) -> bool {
@@ -358,7 +381,7 @@ impl PopoverWindow {
             };
             shadow.show_or_hide(&Shade {
                 panes: glass.iter().map(on_screen).collect(),
-                depth: depth_of(glass.len()),
+                depth: self.depth.unwrap_or(depth_of(glass.len())),
                 scale: self.scale * self.dpi_scale,
                 opacity: self.reveal.value(),
                 screen: self.screen,

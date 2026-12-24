@@ -39,6 +39,10 @@ glass_tint_rgb = "#121218"
 # dark on a bright and dense tint.
 text_color_mode = "auto"
 
+# A quiet wave of glass along the bottom edge of the dock that moves with the music.
+# It rests in silence, and while Windows saves the battery.
+dock_audio_wave = false
+
 # The launcher symbol at the left end of the dock.
 enable_launcher = true
 
@@ -53,10 +57,10 @@ project_hotkey = "Alt+P"
 # "duckduckgo" or "off". Nothing is sent before that is chosen.
 launcher_web_search = "google"
 
-# The island on the right side: "detached" from the dock or "attached" to it.
-# It holds up to three buttons: the hidden tray icons, the Control Center with
-# Wi-Fi and volume, and the clock with the calendar.
-control_pill_style = "detached"
+# The island on the right side: "attached" to the dock behind a divider, or
+# "detached" as its own pill. It holds up to three buttons: the hidden tray icons,
+# the Control Center with Wi-Fi and volume, and the clock with the calendar.
+control_pill_style = "attached"
 show_tray_button = true
 enable_control_center = true
 show_clock = true
@@ -64,6 +68,11 @@ clock_24h = true
 
 # Media controls in the Control Center. Nusa has its own.
 control_center_media = false
+
+# A glass pill above the dock when the volume, the microphone, the brightness, Wi-Fi
+# or Bluetooth changes, for example with the Fn keys. It takes the place of the pop-up
+# that Windows shows.
+show_hardware_osd = true
 
 # Hides the Windows taskbar while rust-dock runs. A watchdog restores it.
 hide_windows_taskbar = false
@@ -163,16 +172,16 @@ impl WebSearch {
 /// Where the Mini Control & Status Island is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlPillStyle {
-    /// A pill of its own, right of the dock.
-    #[default]
-    Detached,
     /// The right end of the dock, behind a divider.
+    #[default]
     Attached,
+    /// A pill of its own, right of the dock.
+    Detached,
 }
 
 impl Choice for ControlPillStyle {
     const NAMES: &'static [(&'static str, Self)] =
-        &[("detached", Self::Detached), ("attached", Self::Attached)];
+        &[("attached", Self::Attached), ("detached", Self::Detached)];
 }
 
 /// Reads a color like `#121218`.
@@ -200,6 +209,7 @@ pub struct Config {
     /// `0xRRGGBB`.
     pub glass_tint_rgb: u32,
     pub text_color_mode: TextColorMode,
+    pub dock_audio_wave: bool,
     pub enable_launcher: bool,
     pub launcher_hotkey: String,
     pub launcher_web_search: WebSearch,
@@ -211,6 +221,7 @@ pub struct Config {
     pub show_clock: bool,
     pub clock_24h: bool,
     pub control_center_media: bool,
+    pub show_hardware_osd: bool,
     pub hide_windows_taskbar: bool,
     pub debug_log: bool,
 }
@@ -227,6 +238,7 @@ impl Default for Config {
             glass_blur_dip: theme::BACKDROP_BLUR,
             glass_tint_rgb: theme::GLASS_TINT_RGB,
             text_color_mode: TextColorMode::default(),
+            dock_audio_wave: false,
             enable_launcher: true,
             launcher_hotkey: "Alt+Space".into(),
             launcher_web_search: WebSearch::default(),
@@ -238,6 +250,7 @@ impl Default for Config {
             show_clock: true,
             clock_24h: true,
             control_center_media: false,
+            show_hardware_osd: true,
             hide_windows_taskbar: false,
             debug_log: false,
         }
@@ -290,6 +303,7 @@ impl Config {
                 .and_then(parse_rgb)
                 .unwrap_or(defaults.glass_tint_rgb),
             text_color_mode: choice(string("text_color_mode"), defaults.text_color_mode),
+            dock_audio_wave: flag("dock_audio_wave", defaults.dock_audio_wave),
             enable_launcher: flag("enable_launcher", defaults.enable_launcher),
             launcher_hotkey: text("launcher_hotkey", defaults.launcher_hotkey),
             launcher_web_search: choice(
@@ -304,6 +318,7 @@ impl Config {
             show_clock: flag("show_clock", defaults.show_clock),
             clock_24h: flag("clock_24h", defaults.clock_24h),
             control_center_media: flag("control_center_media", defaults.control_center_media),
+            show_hardware_osd: flag("show_hardware_osd", defaults.show_hardware_osd),
             hide_windows_taskbar: flag("hide_windows_taskbar", defaults.hide_windows_taskbar),
             debug_log: flag("debug_log", defaults.debug_log),
         })
@@ -329,6 +344,7 @@ impl Config {
             ("glass_blur_dip", number(self.glass_blur_dip)),
             ("glass_tint_rgb", text(&format_rgb(self.glass_tint_rgb))),
             ("text_color_mode", text(self.text_color_mode.as_str())),
+            ("dock_audio_wave", flag(self.dock_audio_wave)),
             ("enable_launcher", flag(self.enable_launcher)),
             ("launcher_hotkey", text(&self.launcher_hotkey)),
             (
@@ -343,6 +359,7 @@ impl Config {
             ("show_clock", flag(self.show_clock)),
             ("clock_24h", flag(self.clock_24h)),
             ("control_center_media", flag(self.control_center_media)),
+            ("show_hardware_osd", flag(self.show_hardware_osd)),
             ("hide_windows_taskbar", flag(self.hide_windows_taskbar)),
             ("debug_log", flag(self.debug_log)),
         ]
@@ -515,12 +532,14 @@ launcher_hotkey = "Ctrl+Alt+K"
 launcher_web_search = "duckduckgo"
 power_menu_hotkey = "Ctrl+Shift+X"
 project_hotkey = ""
-control_pill_style = "attached"
+control_pill_style = "detached"
 show_tray_button = false
 enable_control_center = false
 show_clock = false
 clock_24h = false
 control_center_media = true
+dock_audio_wave = true
+show_hardware_osd = false
 hide_windows_taskbar = true
 debug_log = true
 "##;
@@ -541,12 +560,14 @@ debug_log = true
             launcher_web_search: WebSearch::DuckDuckGo,
             power_menu_hotkey: "Ctrl+Shift+X".into(),
             project_hotkey: String::new(),
-            control_pill_style: ControlPillStyle::Attached,
+            control_pill_style: ControlPillStyle::Detached,
             show_tray_button: false,
             enable_control_center: false,
             show_clock: false,
             clock_24h: false,
             control_center_media: true,
+            dock_audio_wave: true,
+            show_hardware_osd: false,
             hide_windows_taskbar: true,
             debug_log: true,
         }
@@ -580,10 +601,12 @@ debug_log = true
         assert_eq!(config.glass_blur_dip, 3.5);
         assert_eq!(config.glass_tint_rgb, 0x121218);
         assert_eq!(config.text_color_mode, TextColorMode::Auto);
-        assert_eq!(config.control_pill_style, ControlPillStyle::Detached);
+        assert_eq!(config.control_pill_style, ControlPillStyle::Attached);
         assert!(config.enable_control_center && config.enable_launcher);
         assert!(config.show_tray_button && config.show_clock && config.clock_24h);
         assert!(!config.control_center_media);
+        assert!(!config.dock_audio_wave, "nobody asked for a wave");
+        assert!(config.show_hardware_osd);
         assert_eq!(config.launcher_hotkey, "Alt+Space");
         assert_eq!(config.launcher_web_search, WebSearch::Google);
         assert_eq!(config.power_menu_hotkey, "Alt+X");

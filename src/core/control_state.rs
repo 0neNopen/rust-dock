@@ -44,6 +44,8 @@ pub struct SystemStatus {
     pub bluetooth: Radio,
     /// `None` without any audio device.
     pub volume: Option<Volume>,
+    /// Whether the microphone is muted. `None` if there is none, or if nobody asked.
+    pub microphone: Option<bool>,
     pub brightness: Brightness,
 }
 
@@ -241,6 +243,7 @@ mod tests {
                 muted: false,
             }),
             brightness: Brightness::Level(0.8),
+            ..SystemStatus::default()
         }
     }
 

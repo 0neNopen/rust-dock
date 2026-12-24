@@ -6,20 +6,21 @@ use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_UP,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_UP,
 };
 
 use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
 
-/// The keys of a menu. Their identifiers begin at 1.
-const KEYS: [(Key, VIRTUAL_KEY); 6] = [
+/// The keys of everything above the dock. Their identifiers begin at 1.
+const KEYS: [(Key, VIRTUAL_KEY); 7] = [
     (Key::Escape, VK_ESCAPE),
     (Key::Enter, VK_RETURN),
     (Key::Up, VK_UP),
     (Key::Down, VK_DOWN),
     (Key::Left, VK_LEFT),
     (Key::Right, VK_RIGHT),
+    (Key::Backspace, VK_BACK),
 ];
 
 /// The identifier of the first hotkey from the settings.
@@ -41,8 +42,21 @@ pub enum Watched {
     #[default]
     Nothing,
     Escape,
-    /// Also Enter and the arrow keys.
+    /// Also Backspace, which leads back.
+    Page,
+    /// Escape, Enter and the arrow keys.
     Menu,
+}
+
+impl Watched {
+    fn includes(self, key: Key) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Escape => key == Key::Escape,
+            Self::Page => matches!(key, Key::Escape | Key::Backspace),
+            Self::Menu => key != Key::Backspace,
+        }
+    }
 }
 
 /// Takes keys from the app that has the focus. Our windows never have it, so all
@@ -67,14 +81,10 @@ impl KeyWatch {
                 let _ = UnregisterHotKey(Some(self.window), id);
             }
             self.window = window;
-            let count = match watched {
-                Watched::Nothing => 0,
-                Watched::Escape => 1,
-                Watched::Menu => KEYS.len(),
-            };
-            for (id, (key, code)) in (1..).zip(&KEYS[..count]) {
+            let keys = (1..).zip(&KEYS);
+            for (id, (key, code)) in keys.filter(|(_, (key, _))| watched.includes(*key)) {
                 let modifiers = match key {
-                    Key::Escape | Key::Enter => MOD_NOREPEAT,
+                    Key::Escape | Key::Enter | Key::Backspace => MOD_NOREPEAT,
                     // Held down, they run through the menu.
                     _ => HOT_KEY_MODIFIERS(0),
                 };
@@ -383,8 +393,12 @@ mod tests {
         assert_eq!(taken(), 1);
         watch.sync(window.hwnd(), Watched::Menu);
         assert_eq!(taken(), 6);
+        assert!(is_free(VK_BACK), "it corrects what is typed elsewhere");
         watch.sync(window.hwnd(), Watched::Escape);
         assert_eq!(taken(), 1);
+        watch.sync(window.hwnd(), Watched::Page);
+        assert!(!is_free(VK_ESCAPE) && !is_free(VK_BACK));
+        assert_eq!(taken(), 2);
         watch.sync(window.hwnd(), Watched::Nothing);
         assert_eq!(taken(), 0);
         watch.sync(window.hwnd(), Watched::Menu);
@@ -440,11 +454,12 @@ mod tests {
     #[test]
     fn every_key_has_its_event() {
         assert_eq!(event_of(1), Some(AppEvent::Key(Key::Escape)));
-        let keys: Vec<_> = (1..=6).filter_map(event_of).collect();
+        assert_eq!(event_of(7), Some(AppEvent::Key(Key::Backspace)));
+        let keys: Vec<_> = (1..=7).filter_map(event_of).collect();
         assert_eq!(keys, KEYS.map(|(key, _)| AppEvent::Key(key)));
         let shortcuts: Vec<_> = (16..=18).filter_map(event_of).collect();
         assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
-        for unknown in [0, 7, 15, 19, 99] {
+        for unknown in [0, 8, 15, 19, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

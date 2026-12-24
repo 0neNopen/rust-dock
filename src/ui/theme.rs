@@ -103,6 +103,24 @@ pub const GLASS_SEPARATOR: [ColorRgba; 2] = [
     ColorRgba::hex(0x000000, 0.16),
     ColorRgba::hex(0xFFFFFF, 0.16),
 ];
+/// The wave that music makes in the dock. Its water is lightest at the surface.
+pub const WAVE_BODY: [ColorRgba; 3] = [
+    ColorRgba::hex(0xFFFFFF, 0.30),
+    ColorRgba::hex(0xFFFFFF, 0.14),
+    ColorRgba::hex(0xFFFFFF, 0.04),
+];
+/// The light on the surface: at the left end, in the middle and at the right end. The
+/// shade below makes it visible on a white window.
+pub const WAVE_CREST: [ColorRgba; 3] = [
+    ColorRgba::hex(0xFFFFFF, 0.0),
+    ColorRgba::hex(0xFFFFFF, 0.72),
+    ColorRgba::hex(0xFFFFFF, 0.0),
+];
+pub const WAVE_SHADE: [ColorRgba; 3] = [
+    ColorRgba::hex(0x000000, 0.0),
+    ColorRgba::hex(0x000000, 0.20),
+    ColorRgba::hex(0x000000, 0.0),
+];
 /// The preview card under the pointer: a light film with a dark edge.
 pub const CARD_HIGHLIGHT: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.10);
 pub const CARD_EDGE: ColorRgba = ColorRgba::hex(0x000000, 0.16);
@@ -422,6 +440,8 @@ pub const DOCK_BOTTOM_MARGIN: f32 = 6.0;
 /// The least space between the dock and a visible Windows taskbar.
 pub const TASKBAR_CLEARANCE: f32 = 10.0;
 pub const DOCK_CORNER_RADIUS: f32 = 20.0;
+/// How high the loudest music lifts the surface of the wave.
+pub const WAVE_HEIGHT: f32 = 15.0;
 pub const DOCK_PAD_X: f32 = 12.0;
 pub const ICON_BASE_SIZE: f32 = 44.0;
 /// Between resting icons. A short row has wider gaps, because they hold the room
@@ -475,6 +495,9 @@ pub const WINDOW_RADIUS: f32 = 8.0;
 pub const CONTROL_CENTER_WIDTH: f32 = 348.0;
 /// Between the cards of the Control Center.
 pub const CONTROL_CARD_GAP: f32 = 8.0;
+/// The pill that shows what a key has changed.
+pub const OSD_WIDTH: f32 = 250.0;
+pub const OSD_HEIGHT: f32 = 44.0;
 pub const CONTROL_PILL_RADIUS: f32 = 18.0;
 
 pub const TOOLTIP_HEIGHT: f32 = 26.0;
@@ -495,6 +518,8 @@ pub const FONT_SIZE_CAPTION: f32 = 11.0;
 pub const FONT_SIZE_TITLE: f32 = 17.0;
 /// The clock in the calendar.
 pub const FONT_SIZE_HEADLINE: f32 = 28.0;
+/// The name of a page of the Control Center.
+pub const FONT_SIZE_PAGE: f32 = 14.0;
 /// The clock on the island, which gets smaller together with the dock.
 pub const FONT_SIZE_TIME: f32 = 14.5;
 pub const FONT_SIZE_DATE: f32 = 12.0;
@@ -537,6 +562,9 @@ mod tests {
         .chain(GLASS_RIM_PILL_CONTROL)
         .chain(GLASS_SEPARATOR)
         .chain(GLASS_SHEEN)
+        .chain(WAVE_BODY)
+        .chain(WAVE_CREST)
+        .chain(WAVE_SHADE)
         {
             let max = color.r.max(color.g).max(color.b);
             let min = color.r.min(color.g).min(color.b);

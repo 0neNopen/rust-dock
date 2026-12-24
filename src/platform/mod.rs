@@ -1,17 +1,23 @@
 //! Win32 and COM integration.
 
+pub mod audio_events;
+pub mod audio_mixer;
+pub mod audio_wave;
 pub mod clipboard;
 pub mod clock;
 pub mod display_project;
 pub mod drag_drop;
+pub mod flyout;
 pub mod fullscreen;
 pub mod hotkeys;
 pub mod icons;
 pub mod launcher_index;
 pub mod media;
+pub mod power;
 pub mod system_controls;
 pub mod taskbar;
 pub mod tray;
+pub mod wifi_scan;
 pub mod win_tracker;
 pub mod window;
 pub mod worker;
