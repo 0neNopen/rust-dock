@@ -1,5 +1,5 @@
 //! What was changed, but not in this dock: with the keys of the keyboard, by Windows or
-//! by another app. The dock shows it for a moment.
+//! by another app. The dock shows it for a moment, and also what the eyedropper has done.
 
 use std::mem::discriminant;
 use std::time::{Duration, Instant};
@@ -62,6 +62,12 @@ pub enum Notice {
     Bluetooth(bool),
     /// Both of them, as in airplane mode.
     Radios(bool),
+    /// The user has picked `0xRRGGBB`. It is not on the clipboard if another app was in the
+    /// way.
+    Color {
+        rgb: u32,
+        is_copied: bool,
+    },
 }
 
 impl Notice {

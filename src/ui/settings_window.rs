@@ -491,6 +491,7 @@ impl Page {
                         Shortcut::Launcher => "Finds apps, settings and files.",
                         Shortcut::PowerMenu => "Lock, sleep, restart and system tools.",
                         Shortcut::Project => "Chooses what a second display shows.",
+                        Shortcut::Clipboard => "Copies an older text again, or picks a color.",
                     },
                 }
             }
@@ -1151,7 +1152,7 @@ impl Page {
                     ("Off".to_owned(), ink.secondary)
                 };
                 let line = area.inset(8.0, 0.0);
-                painter.label(&text, &line, TextAlign::Center, color);
+                painter.label(&text, &line, TextAlign::Center, faded(color, share));
             }
             Control::Folder => {
                 painter.canvas.layer(area, FIELD_RADIUS, &layers.plate);
@@ -1351,6 +1352,7 @@ fn draw_preset(painter: &mut Painter, preset: &Preset, area: &RectF, is_chosen: 
         tint: ColorRgba::hex(preset.tint, preset.opacity),
         blur: preset.blur,
         ink: preset.ink,
+        adapts: false,
     };
     let pane = Glass {
         rect: picture.inset(16.0, 10.0),
@@ -1358,7 +1360,7 @@ fn draw_preset(painter: &mut Painter, preset: &Preset, area: &RectF, is_chosen: 
         tint: look.tint,
         rim: Rim::Dock,
     };
-    painter.canvas.with(look.ink(true), 1.0, |canvas| {
+    painter.canvas.with(look.ink(true, 0.0), 1.0, |canvas| {
         canvas.fill(&pane.rect, pane.radius, pane.tint);
         canvas.glass(&pane);
         let color = canvas.ink().primary;
@@ -1726,6 +1728,7 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::power_state::Power;
     use crate::platform::window::{primary_monitor, window_rect};
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::compositor::tests::Frame;
@@ -2268,7 +2271,7 @@ mod tests {
         let (note, _) = page.note(Row::Switch(Switch::HideTaskbar)).unwrap();
         assert!(note.starts_with("Hidden"), "{note}");
         let taken = Status {
-            problems: [None, Some(Problem::Taken), None],
+            problems: [None, Some(Problem::Taken), None, None],
             ..Status::default()
         };
         page.update(&other, taken);
@@ -2354,9 +2357,9 @@ mod tests {
                 }
                 if let Row::Hotkey(_) = row {
                     let mut page = page_of(tab, SIZE.1);
-                    page.status.problems = [Some(Problem::Taken); 3];
+                    page.status.problems = [Some(Problem::Taken); 4];
                     notes.push(page.note(*row));
-                    page.status.problems = [Some(Problem::NotAHotkey); 3];
+                    page.status.problems = [Some(Problem::NotAHotkey); 4];
                     notes.push(page.note(*row));
                 }
                 for (text, is_warning) in notes.into_iter().flatten() {
@@ -2587,6 +2590,8 @@ mod tests {
         let monitor = primary_monitor();
         let island = IslandContent {
             controls: [Symbol::Wifi(3), Symbol::Volume(2), Symbol::Sliders],
+            power: Power::default(),
+            shows_percent: false,
             time: "10:24".into(),
             date: "Fri, Jul 24".into(),
         };

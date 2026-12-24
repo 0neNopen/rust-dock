@@ -19,7 +19,7 @@ use crate::core::animation::Spring1D;
 use crate::core::events::{Key, KeyPress, Surface};
 use crate::core::geometry::RectF;
 use crate::core::launcher_state::{Item, LauncherState, LocalFile, COLUMNS};
-use crate::core::system_catalog::SystemEntry;
+use crate::core::system_catalog::{Action, SystemEntry};
 use crate::dock_store::PinnedApp;
 use crate::platform::clipboard;
 use crate::platform::window::{cursor_position, EventQueue};
@@ -557,9 +557,10 @@ fn draw_row(painter: &mut Painter, item: Item, row: &RectF, is_selected: bool) {
     let (name, place, verb) = match item {
         Item::App(app) => (Cow::Borrowed(&*app.display_name), "", "Open"),
         Item::System(entry) => {
-            let verb = match entry.action.ends_session() {
-                true => "",
-                false => "Open",
+            let verb = match entry.action {
+                Action::PickColor => "Pick",
+                action if action.ends_session() => "",
+                _ => "Open",
             };
             (entry.name.into(), entry.place(), verb)
         }

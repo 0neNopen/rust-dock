@@ -2,8 +2,8 @@
 //! settings. Everything about windows and pixels is elsewhere.
 
 use crate::config::{
-    format_rgb, parse_rgb, Choice, Config, ControlPillStyle, TextColorMode, VisibilityMode,
-    WebSearch,
+    format_rgb, parse_rgb, Choice, ClockStyle, Config, ControlPillStyle, TextColorMode,
+    VisibilityMode, WebSearch,
 };
 use crate::core::events::Shortcut;
 
@@ -91,14 +91,21 @@ pub enum Switch {
     HideTaskbar,
     DebugLog,
     Magnification,
+    /// The ink follows the light behind the glass.
+    AdaptiveContrast,
     ControlCenter,
     Tray,
+    /// The battery on the dock, and its percentage.
+    Battery,
+    BatteryPercent,
     Clock,
     Clock24h,
     Media,
     Launcher,
     /// Files and folders among the results of the launcher.
     FileSearch,
+    /// What was copied last.
+    Clipboard,
     /// The launcher instead of Start.
     WinKey,
     /// The wave that music makes on the dock.
@@ -108,18 +115,22 @@ pub enum Switch {
 }
 
 impl Switch {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::Autostart,
         Self::HideTaskbar,
         Self::DebugLog,
         Self::Magnification,
+        Self::AdaptiveContrast,
         Self::ControlCenter,
         Self::Tray,
+        Self::Battery,
+        Self::BatteryPercent,
         Self::Clock,
         Self::Clock24h,
         Self::Media,
         Self::Launcher,
         Self::FileSearch,
+        Self::Clipboard,
         Self::WinKey,
         Self::AudioWave,
         Self::HardwareOsd,
@@ -131,13 +142,17 @@ impl Switch {
             Self::HideTaskbar => &mut config.hide_windows_taskbar,
             Self::DebugLog => &mut config.debug_log,
             Self::Magnification => &mut config.magnification_enabled,
+            Self::AdaptiveContrast => &mut config.adaptive_auto_contrast,
             Self::ControlCenter => &mut config.enable_control_center,
             Self::Tray => &mut config.show_tray_button,
+            Self::Battery => &mut config.show_dock_battery,
+            Self::BatteryPercent => &mut config.dock_battery_percent,
             Self::Clock => &mut config.show_clock,
             Self::Clock24h => &mut config.clock_24h,
             Self::Media => &mut config.control_center_media,
             Self::Launcher => &mut config.enable_launcher,
             Self::FileSearch => &mut config.launcher_search_files,
+            Self::Clipboard => &mut config.enable_clipboard_history,
             Self::WinKey => &mut config.intercept_win_key,
             Self::AudioWave => &mut config.dock_audio_wave,
             Self::HardwareOsd => &mut config.show_hardware_osd,
@@ -161,13 +176,17 @@ impl Switch {
             Self::HideTaskbar => "Hide the Windows taskbar",
             Self::DebugLog => "Debug log",
             Self::Magnification => "Magnify icons under the pointer",
+            Self::AdaptiveContrast => "Adaptive contrast",
             Self::ControlCenter => "Control Center",
             Self::Tray => "Button for hidden icons",
+            Self::Battery => "Battery on the dock",
+            Self::BatteryPercent => "Battery percentage",
             Self::Clock => "Clock and calendar",
             Self::Clock24h => "24-hour clock",
             Self::Media => "Media card",
             Self::Launcher => "Launcher button on the dock",
             Self::FileSearch => "Find files and folders",
+            Self::Clipboard => "Clipboard history",
             Self::WinKey => "Replace Windows key shortcuts",
             Self::AudioWave => "Liquid music wave",
             Self::HardwareOsd => "Show what the Fn keys change",
@@ -179,14 +198,19 @@ impl Switch {
         match self {
             Self::HideTaskbar => Some("A watchdog brings it back if rust-dock ever stops."),
             Self::DebugLog => Some("Writes rust-dock.log from the next start on."),
+            Self::AdaptiveContrast => {
+                Some("Auto turns dark above bright windows, and light above dark ones.")
+            }
             Self::ControlCenter => {
                 Some("Wi-Fi, volume and quick toggles on the Mini Control Island.")
             }
             Self::Tray => Some("Shows the tray icons that Windows hides."),
+            Self::Battery => Some("Opens Battery & Power. Hidden on a PC without a battery."),
             Self::Media => Some("Off by default, because Nusa has media controls."),
             Self::FileSearch => Some("On the desktop, in Downloads and in Documents."),
+            Self::Clipboard => Some("25 texts, only in memory. Skips what apps mark as private."),
             Self::WinKey => Some(
-                "Replaces Win, Win+S, Win+X, Win+P and Win+A.\n\
+                "Replaces Win, Win+S, Win+X, Win+P, Win+A and Win+V.\n\
                  Uses a keyboard hook; turn off if a game anti-cheat objects.",
             ),
             Self::AudioWave => Some("Rests in silence and while the battery is saved."),
@@ -316,6 +340,7 @@ pub enum Pick {
     Island,
     Ink,
     WebSearch,
+    ClockStyle,
 }
 
 /// The index of a value among all values that its setting can have.
@@ -331,7 +356,13 @@ fn choose<T: Choice>(setting: &mut T, index: usize) {
 }
 
 impl Pick {
-    pub const ALL: [Self; 4] = [Self::Visibility, Self::Island, Self::Ink, Self::WebSearch];
+    pub const ALL: [Self; 5] = [
+        Self::Visibility,
+        Self::Island,
+        Self::Ink,
+        Self::WebSearch,
+        Self::ClockStyle,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -339,6 +370,7 @@ impl Pick {
             Self::Island => "Control island",
             Self::Ink => "Text and icons",
             Self::WebSearch => "Search the web with",
+            Self::ClockStyle => "Calendar clock style",
         }
     }
 
@@ -349,6 +381,7 @@ impl Pick {
             Self::Island => &["Attached", "Detached"],
             Self::Ink => &["Auto", "Dark", "Light"],
             Self::WebSearch => &["Google", "Bing", "DuckDuckGo", "Off"],
+            Self::ClockStyle => &["Clean", "Pixel Matrix", "Flip Glass"],
         }
     }
 
@@ -358,6 +391,7 @@ impl Pick {
             Self::Island => index_of::<ControlPillStyle>(config.control_pill_style),
             Self::Ink => index_of::<TextColorMode>(config.text_color_mode),
             Self::WebSearch => index_of::<WebSearch>(config.launcher_web_search),
+            Self::ClockStyle => index_of::<ClockStyle>(config.calendar_clock_style),
         }
     }
 
@@ -368,6 +402,7 @@ impl Pick {
             Self::Island => choose(&mut config.control_pill_style, index),
             Self::Ink => choose(&mut config.text_color_mode, index),
             Self::WebSearch => choose(&mut config.launcher_web_search, index),
+            Self::ClockStyle => choose(&mut config.calendar_clock_style, index),
         }
     }
 
@@ -379,7 +414,7 @@ impl Pick {
                 VisibilityMode::AutoHide => "Hides until the pointer touches the edge.",
                 VisibilityMode::AlwaysVisible => "Hides only in full screen.",
             },
-            Self::Island | Self::Ink | Self::WebSearch => return None,
+            Self::Island | Self::Ink | Self::WebSearch | Self::ClockStyle => return None,
         })
     }
 }
@@ -390,6 +425,7 @@ pub fn hotkey(config: &Config, shortcut: Shortcut) -> &str {
         Shortcut::PowerMenu => &config.power_menu_hotkey,
         Shortcut::Launcher => &config.launcher_hotkey,
         Shortcut::Project => &config.project_hotkey,
+        Shortcut::Clipboard => &config.clipboard_hotkey,
     }
 }
 
@@ -398,6 +434,7 @@ fn hotkey_mut(config: &mut Config, shortcut: Shortcut) -> &mut String {
         Shortcut::PowerMenu => &mut config.power_menu_hotkey,
         Shortcut::Launcher => &mut config.launcher_hotkey,
         Shortcut::Project => &mut config.project_hotkey,
+        Shortcut::Clipboard => &mut config.clipboard_hotkey,
     }
 }
 
@@ -406,6 +443,7 @@ pub fn hotkey_title(shortcut: Shortcut) -> &'static str {
         Shortcut::PowerMenu => "Power menu",
         Shortcut::Launcher => "Launcher",
         Shortcut::Project => "Project to a display",
+        Shortcut::Clipboard => "Show the clipboard",
     }
 }
 
@@ -529,8 +567,11 @@ impl Row {
     pub fn is_enabled(self, config: &Config) -> bool {
         match self {
             Self::Slider(Slider::Peak) => config.magnification_enabled,
-            Self::Switch(Switch::Clock24h) => config.show_clock,
+            Self::Switch(Switch::AdaptiveContrast) => config.text_color_mode == TextColorMode::Auto,
+            Self::Switch(Switch::BatteryPercent) => config.show_dock_battery,
+            Self::Switch(Switch::Clock24h) | Self::Pick(Pick::ClockStyle) => config.show_clock,
             Self::Switch(Switch::Media) => config.enable_control_center,
+            Self::Hotkey(Shortcut::Clipboard) => config.enable_clipboard_history,
             Self::Reset => *config != Config::default(),
             _ => true,
         }
@@ -602,7 +643,11 @@ impl Tab {
             Self::Appearance => &[
                 &[Row::Presets],
                 &[Row::Slider(Slider::Transparency), Row::Slider(Slider::Blur)],
-                &[Row::Tint, Row::Pick(Pick::Ink)],
+                &[
+                    Row::Tint,
+                    Row::Pick(Pick::Ink),
+                    Row::Switch(Switch::AdaptiveContrast),
+                ],
             ],
             Self::ControlCenter => &[
                 &[
@@ -610,7 +655,15 @@ impl Tab {
                     Row::Switch(Switch::Media),
                 ],
                 &[Row::Switch(Switch::Tray), Row::Switch(Switch::HardwareOsd)],
-                &[Row::Switch(Switch::Clock), Row::Switch(Switch::Clock24h)],
+                &[
+                    Row::Switch(Switch::Battery),
+                    Row::Switch(Switch::BatteryPercent),
+                ],
+                &[
+                    Row::Switch(Switch::Clock),
+                    Row::Switch(Switch::Clock24h),
+                    Row::Pick(Pick::ClockStyle),
+                ],
             ],
             Self::Launcher => &[
                 &[
@@ -622,6 +675,10 @@ impl Tab {
                     Row::Hotkey(Shortcut::Launcher),
                     Row::Hotkey(Shortcut::PowerMenu),
                     Row::Hotkey(Shortcut::Project),
+                ],
+                &[
+                    Row::Switch(Switch::Clipboard),
+                    Row::Hotkey(Shortcut::Clipboard),
                 ],
                 &[Row::Switch(Switch::WinKey)],
             ],
@@ -811,6 +868,8 @@ mod tests {
         assert_eq!(Pick::Visibility.labels(), ["Dodge", "Auto-Hide", "Always"]);
         assert_eq!(Pick::Ink.labels(), ["Auto", "Dark", "Light"]);
         assert_eq!(Pick::Island.labels(), ["Attached", "Detached"]);
+        let clocks = ["Clean", "Pixel Matrix", "Flip Glass"];
+        assert_eq!(Pick::ClockStyle.labels(), clocks);
     }
 
     /// A setting that has no control can only be found by reading the file.
@@ -847,16 +906,24 @@ mod tests {
         let peak = Row::Slider(Slider::Peak);
         let media = Row::Switch(Switch::Media);
         let format = Row::Switch(Switch::Clock24h);
-        for row in [peak, media, format] {
+        let style = Row::Pick(Pick::ClockStyle);
+        let percent = Row::Switch(Switch::BatteryPercent);
+        let contrast = Row::Switch(Switch::AdaptiveContrast);
+        let clipboard = Row::Hotkey(Shortcut::Clipboard);
+        let depending = [peak, media, format, style, percent, contrast, clipboard];
+        for row in depending {
             assert!(is_enabled(row, &default));
         }
         let off = Config {
             magnification_enabled: false,
             enable_control_center: false,
             show_clock: false,
+            show_dock_battery: false,
+            enable_clipboard_history: false,
+            text_color_mode: TextColorMode::Dark,
             ..default
         };
-        for row in [peak, media, format] {
+        for row in depending {
             assert!(!is_enabled(row, &off), "{row:?}");
         }
         assert!(is_enabled(Row::Switch(Switch::Clock), &off));

@@ -6,14 +6,14 @@ use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_UP,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 
 use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
 
 /// The keys of everything above the dock. Their identifiers begin at 1.
-const KEYS: [(Key, VIRTUAL_KEY); 7] = [
+const KEYS: [(Key, VIRTUAL_KEY); 8] = [
     (Key::Escape, VK_ESCAPE),
     (Key::Enter, VK_RETURN),
     (Key::Up, VK_UP),
@@ -21,6 +21,7 @@ const KEYS: [(Key, VIRTUAL_KEY); 7] = [
     (Key::Left, VK_LEFT),
     (Key::Right, VK_RIGHT),
     (Key::Backspace, VK_BACK),
+    (Key::Delete, VK_DELETE),
 ];
 
 /// The identifier of the first hotkey from the settings.
@@ -46,6 +47,8 @@ pub enum Watched {
     Page,
     /// Escape, Enter and the arrow keys.
     Menu,
+    /// Up and down, Enter, Escape, and Delete for a single line.
+    List,
 }
 
 impl Watched {
@@ -54,7 +57,8 @@ impl Watched {
             Self::Nothing => false,
             Self::Escape => key == Key::Escape,
             Self::Page => matches!(key, Key::Escape | Key::Backspace),
-            Self::Menu => key != Key::Backspace,
+            Self::Menu => !matches!(key, Key::Backspace | Key::Delete),
+            Self::List => !matches!(key, Key::Backspace | Key::Left | Key::Right),
         }
     }
 }
@@ -84,7 +88,7 @@ impl KeyWatch {
             let keys = (1..).zip(&KEYS);
             for (id, (key, code)) in keys.filter(|(_, (key, _))| watched.includes(*key)) {
                 let modifiers = match key {
-                    Key::Escape | Key::Enter | Key::Backspace => MOD_NOREPEAT,
+                    Key::Escape | Key::Enter | Key::Backspace | Key::Delete => MOD_NOREPEAT,
                     // Held down, they run through the menu.
                     _ => HOT_KEY_MODIFIERS(0),
                 };
@@ -395,6 +399,10 @@ mod tests {
         watch.sync(window.hwnd(), Watched::Menu);
         assert_eq!(taken(), 6);
         assert!(is_free(VK_BACK), "it corrects what is typed elsewhere");
+        assert!(is_free(VK_DELETE));
+        watch.sync(window.hwnd(), Watched::List);
+        assert_eq!(taken(), 5);
+        assert!(!is_free(VK_DELETE) && is_free(VK_LEFT) && is_free(VK_RIGHT));
         watch.sync(window.hwnd(), Watched::Escape);
         assert_eq!(taken(), 1);
         watch.sync(window.hwnd(), Watched::Page);
@@ -434,20 +442,20 @@ mod tests {
             Shortcut::ALL.map(|shortcut| shortcuts.problem(shortcut))
         };
         let (taken, wrong) = (Some(Problem::Taken), Some(Problem::NotAHotkey));
-        assert_eq!(sync(["", " ", ""]), [None; 3], "all are switched off");
-        assert_eq!(sync([first, "", "Alt"]), [None, None, wrong]);
-        assert_eq!(sync([first, first, second]), [None, taken, None]);
+        assert_eq!(sync(["", " ", "", ""]), [None; 4], "all are switched off");
+        assert_eq!(sync([first, "", "Alt", ""]), [None, None, wrong, None]);
+        assert_eq!(sync([first, first, "", second]), [None, taken, None, None]);
         // Two of them change places.
-        assert_eq!(sync([second, "", first]), [None; 3]);
-        assert_eq!(sync(["", second, first]), [None; 3]);
+        assert_eq!(sync([second, "", "", first]), [None; 4]);
+        assert_eq!(sync(["", second, first, ""]), [None; 4]);
         // Another app has it for a while.
         let elsewhere = OverlayWindow::new(Surface::Popover, Rc::default()).unwrap();
         let hotkey = Hotkey::parse("Ctrl+Alt+Shift+F22").unwrap();
         let other = GlobalHotkey::register(elsewhere.hwnd(), 1, hotkey).unwrap();
-        let wanted = ["Ctrl+Alt+Shift+F22", "", ""];
-        assert_eq!(sync(wanted), [taken, None, None]);
+        let wanted = ["Ctrl+Alt+Shift+F22", "", "", ""];
+        assert_eq!(sync(wanted), [taken, None, None, None]);
         drop(other);
-        assert_eq!(sync(wanted), [None; 3], "it is asked for again");
+        assert_eq!(sync(wanted), [None; 4], "it is asked for again");
         drop(shortcuts);
         assert!(GlobalHotkey::register(elsewhere.hwnd(), 1, hotkey).is_ok());
     }
@@ -455,12 +463,12 @@ mod tests {
     #[test]
     fn every_key_has_its_event() {
         assert_eq!(event_of(1), Some(AppEvent::Key(Key::Escape)));
-        assert_eq!(event_of(7), Some(AppEvent::Key(Key::Backspace)));
-        let keys: Vec<_> = (1..=7).filter_map(event_of).collect();
+        assert_eq!(event_of(8), Some(AppEvent::Key(Key::Delete)));
+        let keys: Vec<_> = (1..=8).filter_map(event_of).collect();
         assert_eq!(keys, KEYS.map(|(key, _)| AppEvent::Key(key)));
-        let shortcuts: Vec<_> = (16..=18).filter_map(event_of).collect();
+        let shortcuts: Vec<_> = (16..=19).filter_map(event_of).collect();
         assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
-        for unknown in [0, 8, 15, 19, 99] {
+        for unknown in [0, 9, 15, 20, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

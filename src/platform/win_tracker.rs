@@ -567,7 +567,7 @@ pub fn close_window(id: WindowId) {
 
 /// The working directory for a launch. Shortcuts and packaged apps bring their
 /// own, which any other value would replace, even an empty one.
-fn launch_directory<'a>(path: &'a str, aumid: Option<&str>) -> Option<&'a Path> {
+pub(super) fn launch_directory<'a>(path: &'a str, aumid: Option<&str>) -> Option<&'a Path> {
     let path = Path::new(path);
     let is_shortcut = path
         .extension()
@@ -581,18 +581,18 @@ fn launch_directory<'a>(path: &'a str, aumid: Option<&str>) -> Option<&'a Path> 
 
 /// Something for the shell to start.
 #[derive(Debug, Clone, Copy, Default)]
-struct Start<'a> {
-    file: &'a str,
-    arguments: &'a str,
-    directory: Option<&'a Path>,
-    as_admin: bool,
+pub(super) struct Start<'a> {
+    pub file: &'a str,
+    pub arguments: &'a str,
+    pub directory: Option<&'a Path>,
+    pub as_admin: bool,
     /// Windows shows no message if there is no such file.
-    is_quiet: bool,
+    pub is_quiet: bool,
 }
 
 impl Start<'_> {
     /// The shell may block for seconds, for example on an elevation prompt.
-    fn run(&self) -> Result<()> {
+    pub fn run(&self) -> Result<()> {
         let file = HSTRING::from(self.file);
         let arguments = (!self.arguments.is_empty()).then(|| HSTRING::from(self.arguments));
         let directory = self.directory.map(HSTRING::from);

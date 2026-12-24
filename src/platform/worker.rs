@@ -155,6 +155,18 @@ impl<R> Requests<R> {
         (!self.signal.is_stopped()).then_some(batch)
     }
 
+    /// Like `next_until`, but takes everything that has come meanwhile.
+    pub fn batch_until(&self, deadline: Option<Instant>) -> Wake<Vec<R>> {
+        match self.next_until(deadline) {
+            Wake::Request(first) => {
+                let rest = self.queue.try_iter().flatten();
+                Wake::Request(std::iter::once(first).chain(rest).collect())
+            }
+            Wake::Overdue => Wake::Overdue,
+            Wake::End => Wake::End,
+        }
+    }
+
     pub fn outbox(&self) -> Outbox<R> {
         self.outbox.clone()
     }
@@ -219,6 +231,15 @@ impl<T: Clone + PartialEq> Board<T> {
         // First, so that anything after this is announced again.
         self.announced.store(false, Ordering::Release);
         lock(&self.value).clone()
+    }
+
+    /// Like `read`, but leaves nothing for the next time.
+    pub fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.announced.store(false, Ordering::Release);
+        std::mem::take(&mut *lock(&self.value))
     }
 }
 

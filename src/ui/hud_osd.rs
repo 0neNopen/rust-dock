@@ -1,4 +1,5 @@
-//! What was changed with a key, on a small pill of glass above the dock.
+//! What was changed with a key, or picked with the eyedropper, on a small pill of glass
+//! above the dock.
 //!
 //! It goes away by itself, lets every click through and never takes the focus. While it
 //! is closed, nothing of it exists on the GPU. See `core::osd` for what it shows.
@@ -9,6 +10,7 @@ use std::rc::Rc;
 
 use windows::core::Result;
 
+use crate::config::format_rgb;
 use crate::core::animation::Spring1D;
 use crate::core::geometry::RectF;
 use crate::core::osd::Notice;
@@ -18,7 +20,7 @@ use crate::ui::control_center::loudness;
 use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::{faded, Painter};
 use crate::ui::popover::{Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
-use crate::ui::theme;
+use crate::ui::theme::{self, ColorRgba};
 
 const WIDTH: f32 = theme::OSD_WIDTH;
 const HEIGHT: f32 = theme::OSD_HEIGHT;
@@ -32,6 +34,8 @@ const VALUE_GAP: f32 = 8.0;
 const TRACK_HEIGHT: f32 = 5.0;
 /// What has no effect now is still there.
 const INACTIVE: f32 = 0.45;
+/// The line around a color.
+const SWATCH_EDGE: f32 = 0.5;
 /// How fast the level follows a key that is held down.
 const LEVEL_OMEGA: f32 = 36.0;
 
@@ -86,12 +90,20 @@ fn place_above(dock: &Placement, popover: Option<RectF>) -> Placement {
     }
 }
 
+/// What stands on the left of the pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mark {
+    Symbol(Symbol),
+    /// A drop of this color.
+    Swatch(u32),
+}
+
 /// What the pill says.
 #[derive(Debug, PartialEq)]
 struct Face {
-    symbol: Symbol,
+    mark: Mark,
     /// A name, unless there is a level.
-    name: &'static str,
+    name: Cow<'static, str>,
     level: Option<f32>,
     value: Cow<'static, str>,
     /// Whether the level counts. It does not while the sound is muted.
@@ -100,15 +112,15 @@ struct Face {
 
 fn face(notice: Notice) -> Face {
     let level = |symbol, level: f32| Face {
-        symbol,
-        name: "",
+        mark: Mark::Symbol(symbol),
+        name: "".into(),
         level: Some(level),
         value: format!("{:.0}%", level * 100.0).into(),
         is_active: true,
     };
-    let switch = |symbols: [Symbol; 2], name, is_on: bool| Face {
-        symbol: symbols[usize::from(is_on)],
-        name,
+    let switch = |symbols: [Symbol; 2], name: &'static str, is_on: bool| Face {
+        mark: Mark::Symbol(symbols[usize::from(is_on)]),
+        name: name.into(),
         level: None,
         value: if is_on { "On" } else { "Off" }.into(),
         is_active: is_on,
@@ -136,6 +148,17 @@ fn face(notice: Notice) -> Face {
             is_on,
         ),
         Notice::Radios(is_on) => switch(wifi, "Wi-Fi and Bluetooth", is_on),
+        Notice::Color { rgb, is_copied } => Face {
+            mark: Mark::Swatch(rgb),
+            name: if is_copied {
+                format!("Copied {}", format_rgb(rgb)).into()
+            } else {
+                "The clipboard is busy".into()
+            },
+            level: None,
+            value: "".into(),
+            is_active: true,
+        },
     }
 }
 
@@ -150,7 +173,18 @@ fn draw(painter: &mut Painter, layout: &Layout, glass: &Glass, face: &Face, leve
     painter.canvas.glass(glass);
     let (x, y) = (layout.icon.center_x(), layout.icon.center_y());
     let square = painter.square(x, y, ICON);
-    painter.canvas.symbol(face.symbol, &square, ink.primary);
+    match face.mark {
+        Mark::Symbol(symbol) => painter.canvas.symbol(symbol, &square, ink.primary),
+        Mark::Swatch(rgb) => {
+            let radius = square.h / 2.0;
+            painter
+                .canvas
+                .mark(&square, radius, ColorRgba::hex(rgb, 1.0));
+            // Otherwise, a color like that of the glass could not be told from it.
+            let edge = faded(ink.primary, SWATCH_EDGE);
+            painter.canvas.outline(&square, radius, 1.0, edge);
+        }
+    }
     if face.level.is_some() {
         let track = layout.track();
         let radius = track.h / 2.0;
@@ -164,7 +198,7 @@ fn draw(painter: &mut Painter, layout: &Layout, glass: &Glass, face: &Face, leve
         }
     } else {
         let color = ink.primary;
-        painter.label(face.name, &layout.middle, TextAlign::Leading, color);
+        painter.label(&face.name, &layout.middle, TextAlign::Leading, color);
     }
     painter.label(&face.value, &layout.value, TextAlign::Trailing, color);
 }
@@ -289,15 +323,23 @@ mod tests {
         });
         let levels = [0.0, 0.01, 0.5, 1.0];
         let levels = levels.map(|level| [volume(level, false), Notice::Brightness(level)]);
-        let muted = [volume(0.4, true)];
+        let others = [volume(0.4, true), picked(true), picked(false)];
         let switches = switches.into_iter().flatten();
-        switches.chain(levels.concat()).chain(muted).collect()
+        switches.chain(levels.concat()).chain(others).collect()
+    }
+
+    fn picked(is_copied: bool) -> Notice {
+        let rgb = 0x0A84FF;
+        Notice::Color { rgb, is_copied }
     }
 
     #[test]
     fn the_pill_says_what_was_changed() {
         let say = |notice| {
-            let Face { symbol, value, .. } = face(notice);
+            let Face { mark, value, .. } = face(notice);
+            let Mark::Symbol(symbol) = mark else {
+                panic!("{notice:?} has no symbol");
+            };
             (symbol, value.into_owned())
         };
         for (notice, symbol, value) in [
@@ -317,6 +359,15 @@ mod tests {
         for notice in all() {
             let Face { level, name, .. } = face(notice);
             assert_eq!(level.is_none(), !name.is_empty(), "either or: {notice:?}");
+        }
+    }
+
+    #[test]
+    fn a_picked_color_is_named_and_shown() {
+        for (is_copied, name) in [(true, "Copied #0A84FF"), (false, "The clipboard is busy")] {
+            let face = face(picked(is_copied));
+            assert_eq!(face.mark, Mark::Swatch(0x0A84FF));
+            assert_eq!((&*face.name, &*face.value), (name, ""));
         }
     }
 
@@ -408,7 +459,7 @@ mod tests {
             let Face { name, value, .. } = face(notice);
             let style = crate::ui::compositor::TextStyle::Label;
             let mut width = |text: &str| renderer.measure(text, style);
-            assert!(width(name) <= layout.middle.w, "{name}");
+            assert!(width(&name) <= layout.middle.w, "{name}");
             assert!(width(&value) <= layout.value.w, "{value}");
         }
 

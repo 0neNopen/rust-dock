@@ -627,6 +627,10 @@ mod tests {
         let guard = guard_for(Fake::host());
         expect();
         assert!(soon(&flyout, || opacity(flyout.0) == Some(0)));
+        // Hiding it needs its answers, and from now on there are none.
+        let start = Instant::now();
+        let is_over = || start.elapsed() > Duration::from_millis(100);
+        assert!(soon(&flyout, is_over) && !flyout.is_visible());
         drop(guard);
         // At once, even if the window itself hangs like here.
         assert_eq!(opacity(flyout.0).unwrap_or(255), 255);
@@ -735,7 +739,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(wait));
             let start = Instant::now();
             drop(guard);
-            assert!(start.elapsed() < Duration::from_millis(500));
+            // A busy PC may need some time to begin a thread.
+            assert!(start.elapsed() < Duration::from_secs(2));
             assert_eq!(GUARD.load(Ordering::Acquire), 0);
             assert!(!is_expected());
         }

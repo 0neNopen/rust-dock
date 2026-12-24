@@ -15,6 +15,7 @@ use taffy::prelude::*;
 use crate::config::{Config, ControlPillStyle};
 use crate::core::animation::{largest_growth, magnified_sizes_at};
 use crate::core::dock_state::{DockState, DockTarget, Popover, ICON_REST};
+use crate::core::drop_map::{DropApp, DropMap};
 use crate::core::geometry::{RectF, RectPx};
 use crate::core::settings_state::Slider;
 use crate::ui::theme;
@@ -33,7 +34,7 @@ const EDGE_STRIP_OVERHANG: f32 = 40.0;
 /// The least space between an icon and a popover that a click has opened.
 const WAVE_CLEARANCE: f32 = 2.0;
 
-/// The Mini Control & Status Island: up to three buttons side by side.
+/// The Mini Control & Status Island: up to four buttons side by side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IslandFrame {
     pub style: ControlPillStyle,
@@ -41,8 +42,20 @@ pub struct IslandFrame {
     pub tray: bool,
     /// Wi-Fi, volume and the Control Center.
     pub controls: bool,
+    /// The width of the battery at scale 1. `None` without one.
+    pub battery: Option<f32>,
     /// The width of the time and the date at scale 1. `None` without a clock.
     pub clock: Option<f32>,
+}
+
+/// How wide the parts of the island get at scale 1, whatever they show. So the dock never
+/// moves because of a new minute or another percentage.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct IslandRoom {
+    /// The time and the date.
+    pub clock: f32,
+    /// The battery with its percentage. `None` on a PC without one.
+    pub battery: Option<f32>,
 }
 
 /// Everything about the dock that does not depend on the apps in it.
@@ -60,15 +73,16 @@ pub struct DockFrame {
 }
 
 impl DockFrame {
-    /// `clock_width` is the width of the time and the date at scale 1.
-    pub fn of(config: &Config, above_taskbar: bool, clock_width: f32) -> Self {
+    pub fn of(config: &Config, above_taskbar: bool, room: IslandRoom) -> Self {
         let island = IslandFrame {
             style: config.control_pill_style,
             tray: config.show_tray_button,
             controls: config.enable_control_center,
-            clock: config.show_clock.then_some(clock_width),
+            battery: room.battery.filter(|_| config.show_dock_battery),
+            clock: config.show_clock.then_some(room.clock),
         };
-        let has_zones = island.tray || island.controls || island.clock.is_some();
+        let has_text = island.battery.is_some() || island.clock.is_some();
+        let has_zones = island.tray || island.controls || has_text;
         Self {
             scale: config.scale,
             bottom_margin: config.bottom_margin_dip,
@@ -105,7 +119,7 @@ impl DockFrame {
         for slider in [Slider::Scale, Slider::BottomMargin] {
             slider.set_share(&mut config, 1.0);
         }
-        Self::of(&config, true, 0.0).canvas_height()
+        Self::of(&config, true, IslandRoom::default()).canvas_height()
     }
 }
 
@@ -123,7 +137,7 @@ pub struct Zone {
     pub target: DockTarget,
     /// As high as the pill, and up to the dividers beside it.
     pub area: RectF,
-    /// Its symbols, or the box for the text of the clock.
+    /// Its symbols, or the box for the battery or the text of the clock.
     pub content: Vec<RectF>,
 }
 
@@ -143,6 +157,8 @@ pub struct DockLayoutSnapshot {
     pub pill: RectF,
     pub launcher: Option<RectF>,
     pub icons: Vec<RectF>,
+    /// The same without the wave, for files that are dropped.
+    pub rest_icons: Vec<RectF>,
     /// Engraved lines between the launcher, pinned apps, running apps and the
     /// zones of the island.
     pub dividers: Vec<RectF>,
@@ -150,6 +166,8 @@ pub struct DockLayoutSnapshot {
     pub dots: Vec<Option<Dot>>,
     pub tooltip: Option<RectF>,
     pub drop_indicator: Option<RectF>,
+    /// Around the app that would open the files that are held above it.
+    pub drop_ring: Option<RectF>,
     /// Where the icon that is being dragged floats.
     pub drag_icon: Option<(usize, RectF)>,
     margin: f32,
@@ -255,8 +273,12 @@ impl Strip {
             let icons = [PAD, GAP, GAP].map(|gap| (gap, ICON, ICON));
             zones.push((DockTarget::Controls, icons.to_vec()));
         }
-        if let Some(width) = island.clock {
-            zones.push((DockTarget::Clock, vec![(PAD, width, ICON_REST)]));
+        let boxes = [
+            (DockTarget::Battery, island.battery),
+            (DockTarget::Clock, island.clock),
+        ];
+        for (target, width) in boxes {
+            zones.extend(width.map(|width| (target, vec![(PAD, width, ICON_REST)])));
         }
         for (index, (target, content)) in zones.into_iter().enumerate() {
             if index > 0 {
@@ -570,6 +592,7 @@ pub fn compute_dock_layout(
         scale: s,
         pill,
         launcher,
+        icons: rest_icons,
         mut dividers,
         island,
         ..
@@ -604,7 +627,7 @@ pub fn compute_dock_layout(
     let named = state.tooltip().and_then(|target| match target {
         DockTarget::App(index) => icons.get(index).copied(),
         DockTarget::Launcher => launcher,
-        DockTarget::Tray | DockTarget::Controls | DockTarget::Clock => {
+        DockTarget::Tray | DockTarget::Controls | DockTarget::Battery | DockTarget::Clock => {
             let mut zones = island.iter().flat_map(|island| &island.zones);
             zones
                 .find(|zone| zone.target == target)
@@ -639,6 +662,11 @@ pub fn compute_dock_layout(
         let center_y = pill.bottom() - (theme::ICON_BOTTOM_INSET + ICON_REST / 2.0) * s;
         RectF::new(x - w / 2.0, center_y - h / 2.0, w, h)
     });
+    let target = state.opens_with().and_then(|index| icons.get(index));
+    let drop_ring = target.map(|icon| {
+        let gap = theme::DROP_RING_GAP * s;
+        icon.inset(-gap, -gap)
+    });
     let drag_icon = state.dragging().map(|(index, x)| {
         let slot = icons[index];
         (index, RectF::new(x - slot.w / 2.0, slot.y, slot.w, slot.h))
@@ -649,11 +677,13 @@ pub fn compute_dock_layout(
         pill,
         launcher,
         icons,
+        rest_icons,
         dividers,
         island,
         dots,
         tooltip,
         drop_indicator,
+        drop_ring,
         drag_icon,
         margin: frame.margin(),
         above_taskbar: frame.above_taskbar,
@@ -713,6 +743,21 @@ impl DockLayoutSnapshot {
                 x >= left && x < right && y >= icon.y.min(self.pill.y)
             })
             .map(DockTarget::App)
+    }
+
+    /// Where files can be dropped, in pixels. For the same reason, an app reaches from the
+    /// upper edge of the pill down to the edge of the screen.
+    pub fn drop_map(&self, state: &DockState, dpi_scale: f32) -> DropMap {
+        let (top, bottom) = (self.pill.y, self.viewport_h);
+        let apps = self.rest_icons.iter().zip(state.items());
+        let apps = apps.map(|(icon, item)| DropApp {
+            area: RectF::new(icon.x, top, icon.w, bottom - top).to_px(dpi_scale),
+            opens_files: item.opens_files,
+        });
+        DropMap {
+            apps: apps.collect(),
+            pinned: state.pinned_count(),
+        }
     }
 
     /// The height of the edge strip in DIPs.
@@ -818,20 +863,24 @@ impl DockLayoutSnapshot {
 mod tests {
     use super::*;
     use crate::config::VisibilityMode;
-    use crate::core::dock_state::DockTarget::{App, Clock, Controls, Launcher, Tray};
+    use crate::core::dock_state::DockTarget::{App, Battery, Clock, Controls, Launcher, Tray};
     use crate::core::dock_state::RunningWindow;
+    use crate::core::drop_map::{DropIntent, Payload};
     use crate::dock_store::PinnedApp;
     use ControlPillStyle::{Attached, Detached};
 
     const VW: f32 = 1920.0;
-    /// About as wide as "20:42".
-    const CLOCK: f32 = 38.0;
+    /// The clock is about as wide as "20:42", and the battery shows its percentage.
+    const ROOM: IslandRoom = IslandRoom {
+        clock: 38.0,
+        battery: Some(64.0),
+    };
 
     fn dock(pinned: usize, running: usize) -> DockState {
         let pins: Vec<_> = (0..pinned)
             .map(|i| PinnedApp {
                 id: format!("p{i}"),
-                exe_path: String::new(),
+                exe_path: format!("C:\\p{i}.exe"),
                 aumid: None,
                 display_name: format!("Pinned {i}"),
                 launch_path: None,
@@ -858,7 +907,7 @@ mod tests {
     fn frame() -> DockFrame {
         DockFrame {
             scale: 1.0,
-            ..DockFrame::of(&Config::default(), false, CLOCK)
+            ..DockFrame::of(&Config::default(), false, ROOM)
         }
     }
 
@@ -871,13 +920,14 @@ mod tests {
         }
     }
 
-    /// The island with the zones whose bit is set: tray, controls and clock.
+    /// The island with the zones whose bit is set: tray, controls, battery and clock.
     fn island(style: ControlPillStyle, zones: u8) -> Option<IslandFrame> {
         (zones != 0).then_some(IslandFrame {
             style,
             tray: zones & 1 != 0,
             controls: zones & 2 != 0,
-            clock: (zones & 4 != 0).then_some(CLOCK),
+            battery: ROOM.battery.filter(|_| zones & 4 != 0),
+            clock: (zones & 8 != 0).then_some(ROOM.clock),
         })
     }
 
@@ -908,10 +958,11 @@ mod tests {
         [false, true].into_iter().flat_map(|launcher| {
             [
                 None,
-                island(Detached, 7),
-                island(Attached, 7),
+                island(Detached, 15),
+                island(Attached, 15),
                 island(Detached, 2),
-                island(Attached, 5),
+                island(Attached, 9),
+                island(Attached, 4),
             ]
             .into_iter()
             .map(move |island| DockFrame {
@@ -977,7 +1028,7 @@ mod tests {
                         bottom_margin_dip,
                         ..Config::default()
                     };
-                    let height = DockFrame::of(&config, above_taskbar, 60.0).canvas_height();
+                    let height = DockFrame::of(&config, above_taskbar, ROOM).canvas_height();
                     assert!(height <= most, "{height} at {scale}");
                 }
             }
@@ -1002,10 +1053,10 @@ mod tests {
         assert!(near(launcher.y, layout.icons[0].y), "in line with the apps");
 
         // After the launcher, between pinned and running apps, and inside the
-        // attached island (apps | tray | controls | clock).
+        // attached island (apps | tray | controls | battery | clock).
         let mut dividers = layout.dividers.clone();
         dividers.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let [first, second, third, fourth, fifth] = dividers[..] else {
+        let [first, second, third, fourth, fifth, sixth] = dividers[..] else {
             panic!("{dividers:?}");
         };
         assert!(near(first.x, launcher.right() + 8.0));
@@ -1013,6 +1064,7 @@ mod tests {
         assert!(second.x > layout.icons[7].right() && second.right() < layout.icons[8].x);
         assert!(third.x > layout.icons[11].right());
         assert!(fourth.x > third.right() && fifth.x > fourth.right());
+        assert!(sixth.x > fifth.right());
         for divider in dividers {
             assert_eq!((divider.w, divider.h), (1.0, 30.0));
             assert!(near(divider.y - layout.icons[0].y, 7.0), "centered");
@@ -1031,7 +1083,7 @@ mod tests {
 
         // Detached remains available and sits 10 DIP right of the main pill.
         let detached_frame = DockFrame {
-            island: island(Detached, 7),
+            island: island(Detached, 15),
             ..frame
         };
         let detached_layout = self::layout(&state, &detached_frame);
@@ -1046,7 +1098,7 @@ mod tests {
     /// 0.88 is the default scale.
     #[test]
     fn the_default_dock_is_sleek() {
-        let frame = DockFrame::of(&Config::default(), false, CLOCK);
+        let frame = DockFrame::of(&Config::default(), false, ROOM);
         let layout = layout(&dock(8, 0), &frame);
         assert!(near(layout.pill.h, 54.56), "{}", layout.pill.h);
         assert!(near(layout.icons[0].w, 38.72));
@@ -1097,7 +1149,7 @@ mod tests {
         // Without magnification there is nothing to make room for.
         let still = DockFrame {
             magnification: 1.0,
-            island: island(Detached, 7),
+            island: island(Detached, 15),
             ..frame()
         };
         for count in 1..=25 {
@@ -1121,13 +1173,14 @@ mod tests {
             (3, 0, true, None, 1),
             (3, 0, false, island(Detached, 2), 0),
             (3, 0, false, island(Detached, 3), 1),
-            (3, 0, false, island(Detached, 7), 2),
+            (3, 0, false, island(Detached, 15), 3),
             (3, 0, false, island(Attached, 1), 1),
-            (2, 2, true, island(Attached, 7), 5),
+            (2, 2, true, island(Attached, 15), 6),
+            (2, 2, true, island(Attached, 11), 5),
             (0, 0, true, island(Detached, 4), 0),
-            (0, 0, true, island(Attached, 6), 2),
+            (0, 0, true, island(Attached, 10), 2),
             (0, 0, false, island(Attached, 2), 0),
-            (0, 0, false, island(Attached, 5), 1),
+            (0, 0, false, island(Attached, 9), 1),
         ] {
             let frame = DockFrame {
                 launcher,
@@ -1175,7 +1228,7 @@ mod tests {
                         bottom_margin,
                         above_taskbar,
                         scale,
-                        island: island(style, 7),
+                        island: island(style, 15),
                         ..frame()
                     };
                     let expected = if above_taskbar {
@@ -1283,7 +1336,7 @@ mod tests {
                     for (pinned, running) in [(5, 0), (6, 3), (9, 4)] {
                         let frame = DockFrame {
                             scale,
-                            island: island(style, 7),
+                            island: island(style, 15),
                             ..frame()
                         };
                         let mut state = dock(pinned, running);
@@ -1411,7 +1464,7 @@ mod tests {
     #[test]
     fn the_island_is_divided_into_zones() {
         for style in [Detached, Attached] {
-            for wanted in 1..=7_u8 {
+            for wanted in 1..=15_u8 {
                 let frame = DockFrame {
                     island: island(style, wanted),
                     ..frame()
@@ -1419,7 +1472,12 @@ mod tests {
                 let layout = layout(&dock(3, 1), &frame);
                 let island = layout.island.as_ref().unwrap();
                 assert_eq!(island.detached, style == Detached);
-                let all = [(1, Tray, 1), (2, Controls, 3), (4, Clock, 1)];
+                let all = [
+                    (1, Tray, 1),
+                    (2, Controls, 3),
+                    (4, Battery, 1),
+                    (8, Clock, 1),
+                ];
                 let expected = all.iter().filter(|(bit, ..)| wanted & bit != 0);
                 let expected: Vec<_> = expected.map(|(_, zone, count)| (*zone, *count)).collect();
                 let zones = island.zones.iter();
@@ -1452,23 +1510,48 @@ mod tests {
         let nothing = Config {
             show_tray_button: false,
             enable_control_center: false,
+            show_dock_battery: false,
             show_clock: false,
             ..Config::default()
         };
-        assert_eq!(DockFrame::of(&nothing, false, CLOCK).island, None);
-        let one = |tray, controls, clock| {
+        assert_eq!(DockFrame::of(&nothing, false, ROOM).island, None);
+        let some = |zones: u8, room| {
             let config = Config {
-                show_tray_button: tray,
-                enable_control_center: controls,
-                show_clock: clock,
+                show_tray_button: zones & 1 != 0,
+                enable_control_center: zones & 2 != 0,
+                show_dock_battery: zones & 4 != 0,
+                show_clock: zones & 8 != 0,
                 ..Config::default()
             };
-            DockFrame::of(&config, false, CLOCK).island
+            DockFrame::of(&config, false, room).island
         };
-        assert_eq!(one(true, false, false), island(Attached, 1));
-        assert_eq!(one(false, true, false), island(Attached, 2));
-        assert_eq!(one(false, false, true), island(Attached, 4));
-        assert_eq!(one(true, true, true), island(Attached, 7));
+        for zones in [1, 2, 4, 8, 15] {
+            assert_eq!(some(zones, ROOM), island(Attached, zones));
+        }
+        // A desktop PC, whatever the settings say.
+        let desktop = IslandRoom {
+            battery: None,
+            ..ROOM
+        };
+        assert_eq!(some(15, desktop), island(Attached, 11));
+        assert_eq!(some(4, desktop), None);
+    }
+
+    /// A new percentage or the charger must not move anything.
+    #[test]
+    fn the_battery_has_the_room_that_it_was_given() {
+        for style in [Detached, Attached] {
+            let frame = DockFrame {
+                scale: 0.88,
+                island: island(style, 15),
+                ..frame()
+            };
+            let layout = layout(&dock(4, 1), &frame);
+            let zone = layout.zone(Battery).unwrap();
+            assert!(near(zone.content[0].w, 64.0 * 0.88));
+            assert!(near(zone.area.w, (64.0 + 28.0) * 0.88));
+            assert!(near(zone.content[0].center_y(), layout.icons[0].center_y()));
+        }
     }
 
     #[test]
@@ -1499,7 +1582,7 @@ mod tests {
     #[test]
     fn an_attached_island_is_the_end_of_the_dock() {
         let frame = DockFrame {
-            island: island(Attached, 7),
+            island: island(Attached, 15),
             ..frame()
         };
         let layout = layout(&dock(3, 2), &frame);
@@ -1557,7 +1640,7 @@ mod tests {
     fn the_tooltip_is_centered_and_clamped_to_the_viewport() {
         let (mut state, frame) = (dock(3, 0), frame());
         state.set_label_width(80.0);
-        for target in [App(1), Launcher, Tray, Controls, Clock] {
+        for target in [App(1), Launcher, Tray, Controls, Battery, Clock] {
             state.set_hovered(Some(target));
             state.set_label_width(80.0);
             let layout = layout(&state, &frame);
@@ -1568,7 +1651,7 @@ mod tests {
             let named = match target {
                 App(index) => layout.icons[index],
                 Launcher => layout.launcher.unwrap(),
-                Tray | Controls | Clock => zone(target),
+                Tray | Controls | Battery | Clock => zone(target),
             };
             let tooltip = layout.tooltip.unwrap();
             assert_eq!(tooltip.w, 80.0 + 22.0);
@@ -1587,7 +1670,7 @@ mod tests {
     fn hit_testing_maps_points_to_targets() {
         for style in [Detached, Attached] {
             let frame = DockFrame {
-                island: island(style, 7),
+                island: island(style, 15),
                 ..frame()
             };
             let layout = layout(&dock(3, 1), &frame);
@@ -1614,7 +1697,7 @@ mod tests {
                 assert_eq!(layout.hit_test(x, edge), Some(Launcher));
             }
             let island = layout.island.as_ref().unwrap();
-            assert_eq!(island.zones.len(), 3);
+            assert_eq!(island.zones.len(), 4);
             for Zone { target, area, .. } in &island.zones {
                 for x in [area.x + 0.1, area.center_x(), area.right() - 0.1] {
                     assert_eq!(layout.hit_test(x, row), Some(*target));
@@ -1626,7 +1709,10 @@ mod tests {
             let mut x = area.x + 0.1;
             while x < area.right() {
                 let hit = layout.hit_test(x, row);
-                assert!(matches!(hit, Some(Tray | Controls | Clock)), "{x}");
+                assert!(
+                    matches!(hit, Some(Tray | Controls | Battery | Clock)),
+                    "{x}"
+                );
                 x += 0.25;
             }
             assert_eq!(layout.hit_test(area.right() + 0.5, row), None);
@@ -1638,7 +1724,7 @@ mod tests {
     fn the_gap_beside_the_island_belongs_to_the_window_below() {
         for dpi_scale in [1.0_f32, 1.25, 1.5] {
             let frame = DockFrame {
-                island: island(Detached, 7),
+                island: island(Detached, 15),
                 ..frame()
             };
             let (vw, vh) = viewport(&frame, dpi_scale);
@@ -1710,7 +1796,7 @@ mod tests {
             for style in [Detached, Attached] {
                 let frame = DockFrame {
                     bottom_margin,
-                    island: island(style, 7),
+                    island: island(style, 15),
                     ..frame()
                 };
                 let mut state = dock(3, 0);
@@ -1825,6 +1911,90 @@ mod tests {
             assert_eq!(index, 0);
             assert!(near(floating.center_x(), x));
             assert_eq!(layout.tooltip, None);
+        }
+    }
+
+    #[test]
+    fn a_file_is_opened_by_the_icon_below_it_and_pinned_beside_it() {
+        for (frame, scale) in every_frame().zip([0.7, 0.9, 1.0, 1.4].into_iter().cycle()) {
+            let frame = DockFrame { scale, ..frame };
+            for dpi in [1.0, 1.25, 1.5] {
+                let state = dock(4, 2);
+                let viewport = viewport(&frame, dpi);
+                let layout = compute_dock_layout(&state, &frame, viewport);
+                let map = layout.drop_map(&state, dpi);
+                assert_eq!((map.apps.len(), map.pinned), (6, 4));
+                let y = ((layout.pill.center_y()) * dpi) as i32;
+                let intent = |x: f32| map.intent((x * dpi) as i32, y, Payload::Apps);
+                for (index, icon) in layout.icons.iter().enumerate() {
+                    let on_icon = intent(icon.center_x());
+                    assert_eq!(on_icon, Some(DropIntent::OpenWith(index)));
+                    let beside = intent(icon.x - theme::ICON_GAP / 2.0 * layout.scale);
+                    assert_eq!(beside, Some(DropIntent::Pin(index.min(4))));
+                    // Down to the edge of the screen, and up to the label.
+                    let x = (icon.center_x() * dpi) as i32;
+                    let edge = (viewport.1 * dpi).round() as i32 - 1;
+                    let label = (layout.pill.y * dpi) as i32 - 2;
+                    let at = |y| map.intent(x, y, Payload::Documents);
+                    assert_eq!(at(edge), Some(DropIntent::OpenWith(index)));
+                    assert_eq!(at(label), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_wave_moves_no_place_to_drop() {
+        let (mut state, frame) = (dock(5, 1), frame());
+        let still = layout(&state, &frame);
+        point(&mut state, &frame, VW, still.icons[2].center_x());
+        let waving = layout(&state, &frame);
+        assert_ne!(waving.icons, still.icons);
+        assert_eq!(waving.drop_map(&state, 1.0), still.drop_map(&state, 1.0));
+    }
+
+    #[test]
+    fn a_dock_below_the_edge_opens_nothing() {
+        let (mut state, frame) = (dock(3, 0), frame());
+        hide(&mut state);
+        let layout = layout(&state, &frame);
+        let map = layout.drop_map(&state, 1.0);
+        let edge = viewport(&frame, 1.0).1 as i32 - 1;
+        let x = layout.rest_icons[1].center_x() as i32;
+        assert_eq!(map.intent(x, edge, Payload::Documents), None);
+    }
+
+    #[test]
+    fn a_ring_surrounds_the_app_that_opens_the_files() {
+        for frame in every_frame() {
+            let mut state = dock(4, 2);
+            assert_eq!(layout(&state, &frame).drop_ring, None);
+            for index in 0..6 {
+                state.hold_files(Some(DropIntent::OpenWith(index)));
+                state.set_label_width(120.0);
+                let layout = layout(&state, &frame);
+                let ring = layout.drop_ring.unwrap();
+                let icon = &layout.icons[index];
+                assert!(ring.x < icon.x && ring.right() > icon.right());
+                assert!(near(ring.center_x(), icon.center_x()));
+                assert!(near(ring.center_y(), icon.center_y()));
+                // Inside of the dock, and beside its neighbors.
+                assert!(ring.y > layout.pill.y + 1.0);
+                assert!(ring.bottom() < layout.pill.bottom() - 1.0);
+                for (other, icon) in layout.icons.iter().enumerate() {
+                    let is_beside = ring.right() < icon.x || ring.x > icon.right();
+                    assert!(other == index || is_beside);
+                }
+                // The label says what happens, instead of a line in a gap.
+                let label = layout.tooltip.unwrap();
+                assert!(label.bottom() < layout.pill.y);
+                assert_eq!(layout.drop_indicator, None);
+            }
+            state.hold_files(Some(DropIntent::Pin(2)));
+            let layout = layout(&state, &frame);
+            assert_eq!((layout.drop_ring, layout.tooltip), (None, None));
+            let line = layout.drop_indicator.unwrap();
+            assert!(line.x > layout.icons[1].right() && line.right() < layout.icons[2].x);
         }
     }
 

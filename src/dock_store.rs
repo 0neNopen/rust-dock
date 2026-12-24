@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,13 @@ impl PinnedApp {
     /// What a click on the pin opens.
     pub fn launch_target(&self) -> &str {
         self.launch_path.as_deref().unwrap_or(&self.exe_path)
+    }
+
+    /// Whether it is an app, and not a shortcut to a document or a web page.
+    pub fn is_program(&self) -> bool {
+        let is_packaged = self.aumid.as_deref().is_some_and(|id| !id.is_empty());
+        let extension = Path::new(&self.exe_path).extension();
+        is_packaged || extension.is_some_and(|kind| kind.eq_ignore_ascii_case("exe"))
     }
 }
 

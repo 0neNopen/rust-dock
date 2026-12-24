@@ -1,6 +1,7 @@
 //! What the cards of all popovers have in common: symbols, text and buttons.
 
 use crate::core::geometry::RectF;
+use crate::core::power_state::{Battery, Health, Power};
 use crate::ui::compositor::{Canvas, TextAlign, TextStyle};
 use crate::ui::icons_vec::Symbol;
 use crate::ui::theme::{self, ColorRgba, Ink};
@@ -41,6 +42,13 @@ impl<'a, 'b> Painter<'a, 'b> {
 
     pub fn label(&mut self, text: &str, rect: &RectF, align: TextAlign, color: ColorRgba) {
         self.canvas.text(text, rect, TextStyle::Label, align, color);
+    }
+
+    /// A label on a field in the color of an accent. The field is opaque, so there is no
+    /// shadow: the one of dark ink is light, and would make white letters thick.
+    pub fn label_on_accent(&mut self, text: &str, rect: &RectF) {
+        let (style, align) = (TextStyle::Label, TextAlign::Center);
+        self.canvas.plain_text(text, rect, style, align, WHITE);
     }
 
     pub fn caption(&mut self, text: &str, rect: &RectF, align: TextAlign) {
@@ -127,6 +135,75 @@ impl<'a, 'b> Painter<'a, 'b> {
             .fill(&circle, circle.w / 2.0, faded(WHITE, share));
     }
 
+    /// The battery and, if there is room for it, its percentage: together in the middle.
+    pub fn battery_with_text(&mut self, room: &RectF, power: &Power, shows_percent: bool) {
+        let Some(battery) = &power.battery else {
+            return;
+        };
+        let (icon, gap) = (theme::BATTERY_WIDTH * self.s, theme::BATTERY_GAP * self.s);
+        let text = format!("{}%", battery.percent);
+        let width = if shows_percent {
+            gap + self.canvas.label_width(&text)
+        } else {
+            0.0
+        };
+        let x = room.center_x() - (icon + width) / 2.0;
+        self.battery(x + icon / 2.0, room.center_y(), battery, power.is_saving);
+        if shows_percent {
+            let rect = RectF::new(x + icon + gap, room.y, width - gap, room.h);
+            self.label(&text, &rect, TextAlign::Leading, self.ink.primary);
+        }
+    }
+
+    /// A battery that shows how full it is, with a bolt while it is plugged in and a leaf
+    /// while Windows saves energy.
+    pub fn battery(&mut self, x: f32, y: f32, battery: &Battery, is_saving: bool) {
+        const CONTACT: (f32, f32) = (1.9, 5.0);
+        const GAP: f32 = 1.2;
+        const RADIUS: f32 = 4.0;
+        let (s, ink) = (self.s, self.ink);
+        // A little of a color is easy to miss, so the case warns as well.
+        let (color, outline) = match battery.health() {
+            Health::Charging => (theme::ACCENT_GREEN, ink.primary),
+            Health::Good => (ink.primary, ink.primary),
+            Health::Low => (theme::ACCENT_AMBER, theme::ACCENT_AMBER),
+            Health::Critical => (theme::ACCENT_RED, theme::ACCENT_RED),
+        };
+        let (width, height) = (theme::BATTERY_WIDTH * s, theme::BATTERY_HEIGHT * s);
+        let (left, top) = (x - width / 2.0, y - height / 2.0);
+        let case = width - (GAP + CONTACT.0) * s;
+        let case = self.canvas.on_pixels(&RectF::new(left, top, case, height));
+        let contact = self.canvas.on_pixels(&RectF::new(
+            case.right() + GAP * s,
+            case.center_y() - CONTACT.1 / 2.0 * s,
+            CONTACT.0 * s,
+            CONTACT.1 * s,
+        ));
+        let pen = theme::SYMBOL_STROKE * s;
+        self.canvas.case(&case, RADIUS * s, pen, outline);
+        self.canvas.mark(&contact, CONTACT.0 / 2.0 * s, outline);
+
+        let inset = pen + GAP * s;
+        let full = self.canvas.on_pixels(&case.inset(inset, inset));
+        // Wide enough to show the color of a warning, also when nearly empty.
+        let charge = (full.w * f32::from(battery.percent) / 100.0).max(2.4 * s);
+        let cell = RectF::new(full.x, full.y, charge, full.h);
+        let cell = self.canvas.on_pixels(&cell);
+        let radius = (RADIUS * s - inset).max(1.0 * s);
+        self.canvas.fill(&cell, radius.min(charge / 2.0), color);
+        if battery.plugged_in {
+            let bolt = self.square(case.center_x(), case.center_y(), 15.0);
+            self.canvas.cut_out(Symbol::Bolt, &bolt, 1.0 * s);
+            self.canvas.symbol(Symbol::Bolt, &bolt, ink.primary);
+        }
+        if is_saving {
+            let leaf = self.square(case.right() - 4.0 * s, case.bottom() - 0.5 * s, 12.0);
+            self.canvas.cut_out(Symbol::LeafBadge, &leaf, 1.0 * s);
+            self.canvas
+                .symbol(Symbol::LeafBadge, &leaf, theme::ACCENT_GREEN);
+        }
+    }
+
     /// How wide the label of a button can be on this card.
     pub fn button_room(card: &RectF, s: f32) -> f32 {
         card.w - (2.0 * BUTTON_PAD + BUTTON_ICON + BUTTON_GAP) * s
@@ -149,5 +226,71 @@ impl<'a, 'b> Painter<'a, 'b> {
         }
         let text = RectF::new(x + icon + gap, card.y, width, card.h);
         self.label(label, &text, TextAlign::Leading, self.ink.primary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::events::Surface;
+    use crate::platform::window::OverlayWindow;
+    use crate::platform::{live_test_lock, OleGuard};
+    use crate::ui::compositor::Renderer;
+    use std::rc::Rc;
+
+    /// How many pixels have the color of an accent, premultiplied from blue to alpha.
+    fn count(frame: &crate::ui::compositor::tests::Frame, color: ColorRgba) -> usize {
+        let is_it = |pixel: &[u8; 4]| {
+            let [b, g, r, a] = pixel.map(f32::from);
+            let same = |channel: f32, wanted: f32| (channel / a - wanted).abs() < 0.02;
+            a > 230.0 && same(r, color.r) && same(g, color.g) && same(b, color.b)
+        };
+        frame.places(is_it).len()
+    }
+
+    #[test]
+    fn the_battery_has_the_color_of_its_state() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        let (green, amber, red) = (theme::ACCENT_GREEN, theme::ACCENT_AMBER, theme::ACCENT_RED);
+        for dpi in [96, 120, 144] {
+            let side = 64 * dpi / 96;
+            renderer
+                .resize_surface(&mut surface, side, side, dpi)
+                .unwrap();
+            for ink in [Ink::LIGHT, Ink::DARK] {
+                let mut look = |percent, plugged_in, is_saving| {
+                    let battery = Battery {
+                        percent,
+                        plugged_in,
+                        is_charging: plugged_in,
+                        seconds_left: None,
+                    };
+                    let frame = renderer.pixels(&surface, ink, |canvas| {
+                        Painter::new(canvas).battery(32.0, 32.0, &battery, is_saving);
+                    });
+                    [green, amber, red, ink.primary].map(|color| count(&frame, color))
+                };
+                let [full, half] = [100, 50].map(|percent| look(percent, false, false));
+                assert_eq!(full[..3], [0, 0, 0], "neutral as long as all is well");
+                assert_eq!(half[..3], [0, 0, 0]);
+                assert!(full[3] > half[3] + 20, "{full:?} {half:?}");
+                for (percent, only) in [(20, 1), (11, 1), (10, 2), (0, 2)] {
+                    let colors = look(percent, false, false);
+                    for (index, count) in colors[..3].iter().enumerate() {
+                        assert_eq!(*count > 10, index == only, "{percent}: {colors:?}");
+                    }
+                }
+                let charging = look(100, true, false);
+                assert!(charging[0] > 40 && charging[3] > 20, "with a bolt");
+                assert_eq!(charging[1..3], [0, 0]);
+                assert!(look(5, true, false)[2] == 0, "help is on its way");
+                // The leaf.
+                assert!(look(100, false, true)[0] > 10);
+            }
+        }
     }
 }

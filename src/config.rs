@@ -35,9 +35,11 @@ glass_opacity = 0.06
 glass_blur_dip = 3.5
 glass_tint_rgb = "#121218"
 
-# Color of text and symbols on the glass: "light", "dark", or "auto", which is
-# dark on a bright and dense tint.
+# Color of text and symbols on the glass: "light", "dark", or "auto". With
+# adaptive_auto_contrast, "auto" follows what is behind the glass: dark above a white
+# window, light above a dark one. Without it, only the tint matters.
 text_color_mode = "auto"
+adaptive_auto_contrast = true
 
 # A quiet wave of glass along the bottom edge of the dock that moves with the music.
 # It rests in silence, and while Windows saves the battery.
@@ -53,11 +55,17 @@ launcher_hotkey = "Alt+Space"
 power_menu_hotkey = "Alt+X"
 project_hotkey = "Alt+P"
 
+# The last 25 texts that were copied, to copy one of them again, and its hotkey. They are
+# only in memory, until the dock ends. What an app marks as private, as password managers
+# do, is never read.
+enable_clipboard_history = true
+clipboard_hotkey = "Alt+V"
+
 # Lets the Windows key alone and Win+S open the launcher of the dock instead of Start and
-# Search, Win+X the power menu, Win+P the projection and Win+A the Control Center. Every
-# other shortcut stays with Windows. This needs a keyboard hook, which looks at nothing
-# else, stores nothing and rests while an app fills the screen. Turn it off if the
-# anti-cheat of a game objects.
+# Search, Win+X the power menu, Win+P the projection, Win+A the Control Center and Win+V
+# the clipboard. Every other shortcut stays with Windows. This needs a keyboard hook,
+# which looks at nothing else, stores nothing and rests while an app fills the screen.
+# Turn it off if the anti-cheat of a game objects.
 intercept_win_key = false
 
 # Where the launcher can search the web for what is typed: "google", "bing",
@@ -69,13 +77,22 @@ launcher_web_search = "google"
 launcher_search_files = true
 
 # The island on the right side: "attached" to the dock behind a divider, or
-# "detached" as its own pill. It holds up to three buttons: the hidden tray icons,
-# the Control Center with Wi-Fi and volume, and the clock with the calendar.
+# "detached" as its own pill. It holds up to four buttons: the hidden tray icons, the
+# Control Center with Wi-Fi and volume, the battery, and the clock with the calendar.
 control_pill_style = "attached"
 show_tray_button = true
 enable_control_center = true
 show_clock = true
 clock_24h = true
+
+# The battery on the island, and its charge in percent beside it. A PC without a
+# battery shows neither.
+show_dock_battery = true
+dock_battery_percent = false
+
+# The large clock in the calendar: "clean" text, a "pixel" matrix of dots, or two cards
+# that "flip". The button beside the clock changes it as well.
+calendar_clock_style = "clean"
 
 # Media controls in the Control Center. Nusa has its own.
 control_center_media = false
@@ -195,6 +212,37 @@ impl Choice for ControlPillStyle {
         &[("attached", Self::Attached), ("detached", Self::Detached)];
 }
 
+/// How the calendar shows the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockStyle {
+    /// Large text.
+    #[default]
+    Clean,
+    /// A matrix of dots.
+    Pixel,
+    /// A card for the hour and one for the minute.
+    Flip,
+}
+
+impl Choice for ClockStyle {
+    const NAMES: &'static [(&'static str, Self)] = &[
+        ("clean", Self::Clean),
+        ("pixel", Self::Pixel),
+        ("flip", Self::Flip),
+    ];
+}
+
+impl ClockStyle {
+    /// The one that the button beside the clock turns to.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clean => Self::Pixel,
+            Self::Pixel => Self::Flip,
+            Self::Flip => Self::Clean,
+        }
+    }
+}
+
 /// Reads a color like `#121218`.
 pub fn parse_rgb(text: &str) -> Option<u32> {
     let digits = text.strip_prefix('#')?;
@@ -220,6 +268,8 @@ pub struct Config {
     /// `0xRRGGBB`.
     pub glass_tint_rgb: u32,
     pub text_color_mode: TextColorMode,
+    /// Matters only with `TextColorMode::Auto`.
+    pub adaptive_auto_contrast: bool,
     pub dock_audio_wave: bool,
     pub enable_launcher: bool,
     pub launcher_hotkey: String,
@@ -227,12 +277,17 @@ pub struct Config {
     pub launcher_search_files: bool,
     pub power_menu_hotkey: String,
     pub project_hotkey: String,
+    pub enable_clipboard_history: bool,
+    pub clipboard_hotkey: String,
     pub intercept_win_key: bool,
     pub control_pill_style: ControlPillStyle,
     pub show_tray_button: bool,
     pub enable_control_center: bool,
+    pub show_dock_battery: bool,
+    pub dock_battery_percent: bool,
     pub show_clock: bool,
     pub clock_24h: bool,
+    pub calendar_clock_style: ClockStyle,
     pub control_center_media: bool,
     pub show_hardware_osd: bool,
     pub hide_windows_taskbar: bool,
@@ -251,6 +306,7 @@ impl Default for Config {
             glass_blur_dip: theme::BACKDROP_BLUR,
             glass_tint_rgb: theme::GLASS_TINT_RGB,
             text_color_mode: TextColorMode::default(),
+            adaptive_auto_contrast: true,
             dock_audio_wave: false,
             enable_launcher: true,
             launcher_hotkey: "Alt+Space".into(),
@@ -258,12 +314,17 @@ impl Default for Config {
             launcher_search_files: true,
             power_menu_hotkey: "Alt+X".into(),
             project_hotkey: "Alt+P".into(),
+            enable_clipboard_history: true,
+            clipboard_hotkey: "Alt+V".into(),
             intercept_win_key: false,
             control_pill_style: ControlPillStyle::default(),
             show_tray_button: true,
             enable_control_center: true,
+            show_dock_battery: true,
+            dock_battery_percent: false,
             show_clock: true,
             clock_24h: true,
+            calendar_clock_style: ClockStyle::default(),
             control_center_media: false,
             show_hardware_osd: true,
             hide_windows_taskbar: false,
@@ -318,6 +379,7 @@ impl Config {
                 .and_then(parse_rgb)
                 .unwrap_or(defaults.glass_tint_rgb),
             text_color_mode: choice(string("text_color_mode"), defaults.text_color_mode),
+            adaptive_auto_contrast: flag("adaptive_auto_contrast", defaults.adaptive_auto_contrast),
             dock_audio_wave: flag("dock_audio_wave", defaults.dock_audio_wave),
             enable_launcher: flag("enable_launcher", defaults.enable_launcher),
             launcher_hotkey: text("launcher_hotkey", defaults.launcher_hotkey),
@@ -328,12 +390,23 @@ impl Config {
             launcher_search_files: flag("launcher_search_files", defaults.launcher_search_files),
             power_menu_hotkey: text("power_menu_hotkey", defaults.power_menu_hotkey),
             project_hotkey: text("project_hotkey", defaults.project_hotkey),
+            enable_clipboard_history: flag(
+                "enable_clipboard_history",
+                defaults.enable_clipboard_history,
+            ),
+            clipboard_hotkey: text("clipboard_hotkey", defaults.clipboard_hotkey),
             intercept_win_key: flag("intercept_win_key", defaults.intercept_win_key),
             control_pill_style: choice(string("control_pill_style"), defaults.control_pill_style),
             show_tray_button: flag("show_tray_button", defaults.show_tray_button),
             enable_control_center: flag("enable_control_center", defaults.enable_control_center),
+            show_dock_battery: flag("show_dock_battery", defaults.show_dock_battery),
+            dock_battery_percent: flag("dock_battery_percent", defaults.dock_battery_percent),
             show_clock: flag("show_clock", defaults.show_clock),
             clock_24h: flag("clock_24h", defaults.clock_24h),
+            calendar_clock_style: choice(
+                string("calendar_clock_style"),
+                defaults.calendar_clock_style,
+            ),
             control_center_media: flag("control_center_media", defaults.control_center_media),
             show_hardware_osd: flag("show_hardware_osd", defaults.show_hardware_osd),
             hide_windows_taskbar: flag("hide_windows_taskbar", defaults.hide_windows_taskbar),
@@ -361,6 +434,7 @@ impl Config {
             ("glass_blur_dip", number(self.glass_blur_dip)),
             ("glass_tint_rgb", text(&format_rgb(self.glass_tint_rgb))),
             ("text_color_mode", text(self.text_color_mode.as_str())),
+            ("adaptive_auto_contrast", flag(self.adaptive_auto_contrast)),
             ("dock_audio_wave", flag(self.dock_audio_wave)),
             ("enable_launcher", flag(self.enable_launcher)),
             ("launcher_hotkey", text(&self.launcher_hotkey)),
@@ -371,12 +445,23 @@ impl Config {
             ("launcher_search_files", flag(self.launcher_search_files)),
             ("power_menu_hotkey", text(&self.power_menu_hotkey)),
             ("project_hotkey", text(&self.project_hotkey)),
+            (
+                "enable_clipboard_history",
+                flag(self.enable_clipboard_history),
+            ),
+            ("clipboard_hotkey", text(&self.clipboard_hotkey)),
             ("intercept_win_key", flag(self.intercept_win_key)),
             ("control_pill_style", text(self.control_pill_style.as_str())),
             ("show_tray_button", flag(self.show_tray_button)),
             ("enable_control_center", flag(self.enable_control_center)),
+            ("show_dock_battery", flag(self.show_dock_battery)),
+            ("dock_battery_percent", flag(self.dock_battery_percent)),
             ("show_clock", flag(self.show_clock)),
             ("clock_24h", flag(self.clock_24h)),
+            (
+                "calendar_clock_style",
+                text(self.calendar_clock_style.as_str()),
+            ),
             ("control_center_media", flag(self.control_center_media)),
             ("show_hardware_osd", flag(self.show_hardware_osd)),
             ("hide_windows_taskbar", flag(self.hide_windows_taskbar)),
@@ -546,18 +631,24 @@ glass_opacity = 0.5
 glass_blur_dip = 5.5
 glass_tint_rgb = "#F2F3f7"
 text_color_mode = "dark"
+adaptive_auto_contrast = false
 enable_launcher = false
 launcher_hotkey = "Ctrl+Alt+K"
 launcher_web_search = "duckduckgo"
 launcher_search_files = false
 power_menu_hotkey = "Ctrl+Shift+X"
 project_hotkey = ""
+enable_clipboard_history = false
+clipboard_hotkey = "Ctrl+Alt+V"
 intercept_win_key = true
 control_pill_style = "detached"
 show_tray_button = false
 enable_control_center = false
+show_dock_battery = false
+dock_battery_percent = true
 show_clock = false
 clock_24h = false
+calendar_clock_style = "flip"
 control_center_media = true
 dock_audio_wave = true
 show_hardware_osd = false
@@ -576,18 +667,24 @@ debug_log = true
             glass_blur_dip: 5.5,
             glass_tint_rgb: 0xF2F3F7,
             text_color_mode: TextColorMode::Dark,
+            adaptive_auto_contrast: false,
             enable_launcher: false,
             launcher_hotkey: "Ctrl+Alt+K".into(),
             launcher_web_search: WebSearch::DuckDuckGo,
             launcher_search_files: false,
             power_menu_hotkey: "Ctrl+Shift+X".into(),
             project_hotkey: String::new(),
+            enable_clipboard_history: false,
+            clipboard_hotkey: "Ctrl+Alt+V".into(),
             intercept_win_key: true,
             control_pill_style: ControlPillStyle::Detached,
             show_tray_button: false,
             enable_control_center: false,
+            show_dock_battery: false,
+            dock_battery_percent: true,
             show_clock: false,
             clock_24h: false,
+            calendar_clock_style: ClockStyle::Flip,
             control_center_media: true,
             dock_audio_wave: true,
             show_hardware_osd: false,
@@ -624,9 +721,12 @@ debug_log = true
         assert_eq!(config.glass_blur_dip, 3.5);
         assert_eq!(config.glass_tint_rgb, 0x121218);
         assert_eq!(config.text_color_mode, TextColorMode::Auto);
+        assert!(config.adaptive_auto_contrast);
         assert_eq!(config.control_pill_style, ControlPillStyle::Attached);
         assert!(config.enable_control_center && config.enable_launcher);
         assert!(config.show_tray_button && config.show_clock && config.clock_24h);
+        assert!(config.show_dock_battery && !config.dock_battery_percent);
+        assert_eq!(config.calendar_clock_style, ClockStyle::Clean);
         assert!(!config.control_center_media);
         assert!(!config.dock_audio_wave, "nobody asked for a wave");
         assert!(config.show_hardware_osd);
@@ -636,6 +736,8 @@ debug_log = true
         assert!(!config.intercept_win_key, "nobody asked for a hook");
         assert_eq!(config.power_menu_hotkey, "Alt+X");
         assert_eq!(config.project_hotkey, "Alt+P");
+        assert!(config.enable_clipboard_history);
+        assert_eq!(config.clipboard_hotkey, "Alt+V");
     }
 
     /// The file that Phase 1 created, with a key that has no use any more.
@@ -728,8 +830,13 @@ launcher_hotkey = false
 launcher_web_search = "altavista"
 power_menu_hotkey = 7
 project_hotkey = []
+enable_clipboard_history = "no"
+clipboard_hotkey = 1.5
 show_clock = 1
 clock_24h = "24"
+show_dock_battery = "always"
+dock_battery_percent = 100
+calendar_clock_style = "sundial"
 "#,
         )
         .unwrap();
@@ -755,6 +862,18 @@ clock_24h = "24"
         check::<TextColorMode>(3);
         check::<ControlPillStyle>(2);
         check::<WebSearch>(4);
+        check::<ClockStyle>(3);
+    }
+
+    /// The button beside the clock shows all of them, one after the other.
+    #[test]
+    fn the_clock_styles_go_round() {
+        let mut seen = vec![ClockStyle::default()];
+        while seen.len() < 4 {
+            seen.push(seen[seen.len() - 1].next());
+        }
+        let (first, last) = (ClockStyle::Clean, ClockStyle::Flip);
+        assert_eq!(seen, [first, ClockStyle::Pixel, last, first]);
     }
 
     #[test]

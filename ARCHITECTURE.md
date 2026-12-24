@@ -2,6 +2,7 @@
 
 **Target Stack:**
 - **Phase 1 & 2A (Shipped on `main` @ `b51c555`):** Rust (stable `x86_64-pc-windows-msvc`), `windows` (`0.62`), `windows-core` (`0.62`), `windows-future` (`0.3`), `windows-collections` (`0.3`), `windows-numerics` (`0.3`), `taffy` (`0.7`), `serde` + `serde_json` + `toml` (`0.8`), `tracing` + `tracing-subscriber`; `tempfile` for tests.
+- **Phase 3B Additions (no new crate, one more feature of `windows`: `Win32_UI_Shell_Common`):** `core/power_state.rs`, `core/energy_saver.rs`, `platform/power_vitals.rs` and `ui/control_center/battery.rs` (battery on the dock, Energy Saver, `← Battery & Power`), `ui/clock_face.rs` (`Pixel Matrix` and `Flip Glass`), `core/contrast.rs`, `platform/screen.rs` and `platform/backdrop.rs` (ink that follows the light), `core/drop_map.rs` and `platform/open_with.rs` (files on an app), `core/clipboard_state.rs`, `platform/clipboard_history.rs`, `ui/clipboard_popover.rs` and `ui/list.rs` (clipboard history), and `platform/pixel_probe.rs` and `ui/eyedropper.rs` (`Pick color`).
 - **Phase 3A+ Additions (no new crate, one more feature of `windows`: `Devices_Enumeration`):** `ui/control_center/bluetooth.rs` + `platform/bluetooth_devices.rs` (in-place `← Bluetooth`), `core/password.rs` + `ui/control_center/prompt.rs` + `WlanSetProfile` in `wifi_scan.rs` (password in place, zeroized buffer), a guard thread in `platform/flyout.rs`, `core/system_catalog.rs` + `core/symbol.rs` (settings and tools in the launcher), `platform/local_files.rs` (shallow search of `Desktop`, `Downloads` and `Documents`), and `platform/win_key.rs` (`intercept_win_key = false` by default).
 - **Phase 3A Additions (no new crate, only features of `windows`):** `Win32_NetworkManagement_WiFi` + `_Ndis` (`Wlanapi`), `Win32_Devices_FunctionDiscovery` (names of audio devices), `Win32_Media_KernelStreaming` + `Win32_Media_Multimedia` (WASAPI loopback format), `Win32_System_Diagnostics_ToolHelp` (the app behind an embedded browser that plays its sound).
 
@@ -54,21 +55,25 @@ Clear glass needs a backdrop that still contains the text and colors behind it. 
    - In Phase 2, the Dock window expands from 2 panes (`pill`, `tooltip`) to 3 panes (`main_pill`, `control_island_pill`, `tooltip`) — sharing ONE swapchain and ONE `OverlayWindow` when `control_pill_style = "detached"`!
    - The **Modular Liquid-Glass Control Center** (`ui/control_center.rs`) uses `N` independent `GlassPane`s (one per floating pill/squircle card: utility pills, connectivity pills, quick toggles, optional media card, brightness slider pill, volume slider pill, footer pill) inside ONE `OverlayWindow` + ONE `GlassSurface`, so empty gaps between cards are 100% transparent to the sharp desktop behind!
 2. **Lazy GPU Lifecycle (0 MB Idle GPU for Popovers):**
-   - `PreviewPopover`, `ControlCenterPopover`, `CalendarPopover`, `GlassMenu`, `ProjectPopover`, and `LauncherPopover` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
-   - Only one top-level popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, or `Launcher`) may be open at a time (opening one automatically closes the others cleanly).
+   - `PreviewPopover`, `ControlCenterPopover`, `CalendarPopover`, `GlassMenu`, `ProjectPopover`, `ClipboardPopover`, and `LauncherPopover` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
+   - Only one top-level popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, `Clipboard`, or `Launcher`) may be open at a time (opening one automatically closes the others cleanly).
 3. **On-Demand Native Settings GUI (`ui/settings_window.rs` — 0 MB Idle RAM):**
    - Regular movable Win32 window (`WS_OVERLAPPEDWINDOW` or custom DWM-framed dark/light glass window) drawn with Direct2D/DirectWrite — **ZERO WebView2**.
    - Created lazily on user request (`Settings` button / tray menu) and **completely destroyed (`DestroyWindow` + all state dropped)** on `WM_CLOSE` → `+0.0 MB` RAM when closed, `+4..8 MB` temporary while open.
    - Emits live `AppEvent::ConfigPreviewChanged(Config)` on every slider/swatch drag (re-rendering Dock & Control Center live at 60fps) and schedules a debounced 300ms atomic write to `config.toml`.
 4. **Control Center Pages, Music Wave & Hardware OSD (Phase 3A):**
-   - `ControlView::Main | WiFi | Bluetooth | Sound` share ONE `PopoverWindow`. A page has three panes (header, list, footer) in the footprint of the cards, and its worker (`WifiScan` / `BluetoothDevices` / `AudioMixer`) lives exactly as long as the page: `App::turn_to` starts it, `App::close_pages` drops it. The only exception is a new Wi-Fi password that is still being tried: `App::joining` keeps the worker for at most `25 s`, because somebody has to take back a wrong one.
+   - `ControlView::Main | WiFi | Bluetooth | Sound | Battery` share ONE `PopoverWindow`. A page has three panes (header, list, footer) in the footprint of the cards, and its worker (`WifiScan` / `BluetoothDevices` / `AudioMixer` / `PowerVitals`) lives exactly as long as the page: `App::turn_to` starts it, `App::close_pages` drops it. There are two exceptions. A new Wi-Fi password that is still being tried: `App::joining` keeps the worker for at most `25 s`, because somebody has to take back a wrong one. And `PowerVitals` first finishes what the user has asked for (Energy Saver or a power mode), also from the tile on the first page (`App::sync_vitals`).
+   - `← Battery & Power` reads the memory (`GlobalMemoryStatusEx`) and the power mode every `2 s`, and only while it is open. The battery itself needs no timer, see Rule 7.
    - The Control Center takes the focus only while a password is typed (`ControlCenter::needs_keys`), and gives it back to the window that had it before. It closes when it loses the focus meanwhile.
    - The wave is a layer of its own (`WaveLayer`) in the first pane of the dock, below everything that is drawn on it. `ui/wave.rs` paints the low strip on the CPU, and the renderer only copies it (`CopyFromMemory` + `Present(0)`). The dock itself is not drawn again: that alone took `547 ms` CPU in 5 s, and the strip takes `219 ms`.
    - The OSD is a `PopoverWindow::click_through` with a GPU surface only while it can be seen.
 5. **Adaptive Text & Icon Contrast (`TextColorMode`):**
    - `Light`: Light ink (`#F5F5F7`) with thin dark halo (`TEXT_SHADOW`) for guaranteed legibility over bright/clear glass.
    - `Dark`: Crisp dark ink (`#141418`) with subtle light rim/no dark outline for bright frosted/white tints.
-   - `Auto`: Selects `Dark` ink automatically when `glass_tint` luminance is bright (`> 0.55`) and `glass_opacity >= 0.25`, otherwise `Light` ink.
+   - `Auto` with `adaptive_auto_contrast = true` (default): The ink follows the light behind the glass (Rule 6) and fades from one to the other in about a fifth of a second (`Ink::toward`). The dock, the open popover and the OSD pill each have an ink of their own (`core::contrast::AutoInk`), because each has something else behind it.
+   - `Auto` without it, and always on opaque glass: Selects `Dark` ink when `glass_tint` luminance is bright (`> 0.55`) and `glass_opacity >= 0.25`, otherwise `Light` ink.
+6. **Screen Color Eyedropper (`ui/eyedropper.rs`):**
+   - Exists only between `Pick color` and the click: a net over the whole screen that gets the pointer, a click-through loupe, and a thread that copies `11 × 11` pixels (`PixelProbe`). `App::stop_eyedropper` drops all three at once. No hook, and no picture of the whole screen.
 
 ---
 
@@ -86,18 +91,22 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Unplated UWP App Icons (`platform/icons.rs`):** For `shell:AppsFolder\<AUMID>` packages, attempt to resolve `altform-unplated` PNG icon assets from the installed AppX package path (decoded via WIC `IWICImagingFactory` into premultiplied BGRA) before falling back to `IShellItemImageFactory::GetImage`, removing opaque dark square UWP tile plates cleanly.
 - **Notifications Reality (Windows 11):** Unpackaged `.exe` processes cannot access `UserNotificationListener` without Sparse MSIX Package Identity. Phase 2 provides a 1-click `Notifications` (`Win+N`) trigger inside `CalendarPopover`; full native Glass Notification interception is explicitly scoped to optional Phase 3 Sparse MSIX packaging.
 - **Win+X / Power Menu Reality:** `Win+X` is reserved by `explorer.exe` (`RegisterHotKey` fails, and only the opt-in `intercept_win_key` installs a hook for it). Phase 2 delivers a 100% Clear Liquid Glass Power Menu triggered by **right-clicking the Launcher (`⊞`) icon** on the Dock AND via configurable **`Alt+X`** (`RegisterHotKey`), sharing a unified `ui/glass_menu.rs` component with Dock App right-click context menus. Destructive `Restart` and `Shut down` actions require a 2-click inline confirmation.
-- **Z-order from top to bottom:** Active overlay (`Launcher` / `ControlCenter` / `Calendar` / `GlassMenu` / `Project` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
-- **Alt Hotkeys & Focus:** After `Alt+Space` / `Alt+X` / `Alt+P`, a lone `Alt` release opens the menu of the app in front. Mask it with an unassigned key (`system_controls::press_unassigned_key`), but only AFTER the popover has opened: sent earlier, it costs the dock the right to call `SetForegroundWindow`, which `WM_HOTKEY` has given it. A hook gives no such right, so after a Windows key the dock presses the unassigned key BEFORE the popover opens.
+- **Z-order from top to bottom:** Loupe and net of the eyedropper → OSD pill → Active overlay (`Launcher` / `ControlCenter` / `Calendar` / `GlassMenu` / `Project` / `Clipboard` / `Preview`) → `Dock` → Shadows. `App::raise` restores this order on every foreground change. (Note: `SettingsWindow` is a normal interactive top-level window that takes keyboard/mouse focus cleanly when opened.)
+- **Alt Hotkeys & Focus:** After `Alt+Space` / `Alt+X` / `Alt+P` / `Alt+V`, a lone `Alt` release opens the menu of the app in front. Mask it with an unassigned key (`system_controls::press_unassigned_key`), but only AFTER the popover has opened: sent earlier, it costs the dock the right to call `SetForegroundWindow`, which `WM_HOTKEY` has given it. A hook gives no such right, so after a Windows key the dock presses the unassigned key BEFORE the popover opens.
 - **Frame Pacing Across Windows:** Each swap chain that calls `Present(1)` waits for its own vsync, so Dock + Settings together would drop to 30 fps. Only the last window drawn for a frame waits (`Renderer::set_waiting`), the others use `Present(0)`.
 - **One Picture for Many Messages:** An event only marks what has changed (`dirty`, `popover_dirty`, `settings_dirty`). The loop first takes every message that has come in (for at most `8 ms`, `LONGEST_BATCH`), and then draws once. Drawing after every message made each letter wait for a vsync of its own: after 12 quickly typed letters the launcher was `370–450 ms` behind, and now it is `8–45 ms`. Only a popover that opens is drawn at once, because a window has to be visible before it may take the focus.
 - **Modern Standby Sleep Safety (`platform/system_controls.rs`):** Always check `GetPwrCapabilities` before calling `SetSuspendState(false, false, false)`. On Modern Standby (`AoAc == true`) or S3-less laptops where Hibernate is enabled, `SetSuspendState` silently performs S4 Hibernate (feeling like a shutdown). Use `WM_SYSCOMMAND(SC_MONITORPOWER, 2)` on those systems so Windows enters instant S0 sleep.
-- **Opt-In Windows Key Hook (`platform/win_key.rs`, `intercept_win_key = false` default):** Never install `WH_KEYBOARD_LL` by default. Only when the user turns on `intercept_win_key` in Settings, a dedicated thread runs `SetWindowsHookExW(WH_KEYBOARD_LL)`. It inspects strictly `VK_LWIN`/`VK_RWIN` and the chord keys (`S`, `X`, `P`, `A`), and posts `WM_WIN_KEY` to the dock. A unit test makes sure that no other file sets a hook.
+- **Opt-In Windows Key Hook (`platform/win_key.rs`, `intercept_win_key = false` default):** Never install `WH_KEYBOARD_LL` by default. Only when the user turns on `intercept_win_key` in Settings, a dedicated thread runs `SetWindowsHookExW(WH_KEYBOARD_LL)`. It inspects strictly `VK_LWIN`/`VK_RWIN` and the chord keys (`S`, `X`, `P`, `A`, `V`), and posts `WM_WIN_KEY` to the dock. A unit test makes sure that no other file sets a hook.
   - **No hook where it could disturb:** `App::sync_win_key` ends the thread (`UnhookWindowsHookEx` + join, `< 1 ms`) when the setting goes off, while an app fills the screen, while the user has hidden the dock, while Settings records a hotkey, and first of all in `App::drop`.
-  - **The Windows key itself always goes on to Windows**, so it can never be stuck. An unassigned key (`0xE8`) before its release keeps Start closed. Only the four letters are swallowed, together with their repetitions and their release.
+  - **The Windows key itself always goes on to Windows**, so it can never be stuck. An unassigned key (`0xE8`) before its release keeps Start closed. Only the five letters are swallowed, together with their repetitions and their release.
   - **Ask `GetAsyncKeyState` whether the Windows key is down** instead of remembering it: the hook sees nothing while the PC is locked (`Win+L`), and would take an `S` for `Win+S` afterwards.
-  - The callback never waits, logs or stores a key. Between two keys it knows only whether the Windows key was pressed alone, and which of the four letters are still down. The dock marks the keys that it presses itself (`OWN_KEY`).
-  - Without a Control Center (`enable_control_center = false`), `Win+A` stays with Windows. While an app that runs as administrator is in front, Windows shows its keys to no hook of a normal process, so all shortcuts stay with Windows there.
-- **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`, mouse only — NEVER global keyboard Raw Input!) strictly while a non-activating popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search) and `ControlCenter` while typing an inline Wi-Fi password, use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL`.**
+  - The callback never waits, logs or stores a key. Between two keys it knows only whether the Windows key was pressed alone, and which of the five letters are still down. The dock marks the keys that it presses itself (`OWN_KEY`).
+  - Without a Control Center (`enable_control_center = false`), `Win+A` stays with Windows, and so does `Win+V` without a clipboard history (`enable_clipboard_history = false`). While an app that runs as administrator is in front, Windows shows its keys to no hook of a normal process, so all shortcuts stay with Windows there.
+- **Files Above the Dock (`core/drop_map.rs`, `platform/drag_drop.rs`, `platform/open_with.rs`):** OLE wants its answer inside of `DragOver`, so `App::update_layout` leaves a map of the icons at rest (`DropMap`) for the drop target, which decides on its own and tells the dock what a drop would do (`DropIntent::OpenWith` / `Pin` / nothing).
+  - Documents and folders have the whole width of an icon, because nothing else can be done with them. Programs and shortcuts could be pinned as well, so only the middle half of an icon opens them, and the rest belongs to the gaps. A shortcut to a document or a web page on the dock takes no files.
+  - Every path becomes one quoted argument, also with spaces or a backslash at its end. A shortcut stands for the document that it opens. Packaged apps get their files with `IApplicationActivationManager::ActivateForFile`, and if they have no contract for it, with `ActivateApplication` and the paths. File Explorer gets one path at a time, for at most `15` windows.
+  - The dock comes up for files that it cannot take where they are, or a hidden dock would close the way to its icons. The names of files are never logged.
+- **Outside-Click Dismissal:** Register Win32 Raw Input (`RIDEV_INPUTSINK`, mouse only — NEVER global keyboard Raw Input!) strictly while a non-activating popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, `Clipboard`) is open, and unregister (`RIDEV_REMOVE`) immediately on close. For `Launcher` (which accepts keyboard input for search) and `ControlCenter` while typing an inline Wi-Fi password, use standard `WM_ACTIVATE(WA_INACTIVE)` dismissal + `Escape` key! **NEVER install `WH_MOUSE_LL`.**
 
 - **Windows' Own Volume & Brightness Pop-Up (`platform/flyout.rs`, build 26300):** It is a window of the class `XamlExplorerHostIslandWindow` in `explorer.exe`, `234 × 62` pixels in the place of our OSD pill (`169 × 61` before it has its size).
   - **Finding it:** `EVENT_OBJECT_SHOW` and `EVENT_OBJECT_UNCLOAKED` report it. `EnumWindows` never lists it, because Windows keeps it above all windows of apps, but `FindWindowExW(None, last, class, None)` does. Alt+Tab and Task View have the same class, but they are as large as the screen and have the focus: check both.
@@ -138,7 +147,34 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **App Indexer (`platform/launcher_index.rs`):** Scan both folders `Microsoft\Windows\Start Menu` (of `%PROGRAMDATA%` and `%APPDATA%`) and the UWP/MSIX entries of `shell:AppsFolder` asynchronously at `THREAD_PRIORITY_BELOW_NORMAL` into a compact in-memory list (`< 1 MB`), refreshing lazily on demand — zero startup freeze! Not only their folder `Programs`: makers of PCs put shortcuts beside it. An entry without a name is left out instead of ending the list, and an incomplete list is read again the next time.
 - **Package Names (`core/launcher_state.rs`):** The visible name of a packaged app may lack the name of its maker: `Care Center` is the package `AcerIncorporated.AcerCareCenterS`. The search compares the words of the package as well, so `acer care` finds it.
 - **Local Files (`platform/local_files.rs`):** `Desktop`, `Downloads`, `Documents` (known folders, which may be in OneDrive) and one level below, at most `1,500` entries, the newest first. The thread starts when the launcher opens for the first time and looks again only when it opens. It reads the folders again only if the modification time of one of them has changed. Hidden and system entries and names with a leading dot are left out, links are not followed, and no file is opened. `1,317` entries take `9–30 ms` and `0.5 MB`. A file is found only if every typed word stands in its name as it is: names of files have many words, so initials like `vsc` would be in most of them.
-- **Idle Working-Set Trim:** Keep throttled `SetProcessWorkingSetSize(-1, -1)` 3s after idle settle (min 30s cooldown), including right after closing Control Center, Launcher, or Settings GUI, and after the OSD pill or the music wave has gone!
+- **Idle Working-Set Trim:** Keep throttled `SetProcessWorkingSetSize(-1, -1)` 3s after idle settle (min 30s cooldown), including right after closing Control Center, Launcher, or Settings GUI, and after the OSD pill, the music wave or the eyedropper has gone!
+
+### Rule 6: What the Dock Reads From the Screen (`platform/backdrop.rs`, `platform/pixel_probe.rs`)
+- **A copy of the screen shows glass as it was.** What `BitBlt` returns for our own blurred glass is often the picture from before the last window came to the front, although the display shows the right one. So never measure behind a pane: `contrast::surroundings` takes a strip on both sides of the dock (`60 DIP`, `20 DIP` away) and one above it (`12 DIP`), without the other windows of the dock and their shadows. What is there goes on behind the pane.
+- **Never `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` for that.** The dock would disappear from every recording and every shared screen for as long, and flicker there.
+- **A copy waits for the next frame of `dwm.exe`** (`13–16 ms`, however small it is, with about `1 ms` CPU), so only a worker thread may ask for one. `HALFTONE` averages `4 × 4` pixels on the way.
+- **Nobody looks on a timer.** A look follows a change: another window in front, a foreground window that moves or changes its size, a new display, theme or wallpaper, the dock that comes up, a popover or pill that opens, and the pointer that reaches the dock (another tab of a browser is another page, but Windows tells nobody). The dock looks as soon as it has been quiet for `150 ms`, once more after `350 ms` (the animation of the window is over) and after `900 ms` (an app that has just started has painted something), and then not at all. A pane that is about to open looks at its own place, because nothing of it is there yet.
+- **Hysteresis:** The average of the relative luminance below the tint turns the ink dark above `0.60` and light below `0.46`. In between, the ink stays.
+- Measured with two real windows, one white and one dark, that took turns `120` times every `350 ms`: the ink was right at the end of every turn and never went back and forth. It begins to change after about `200 ms` and is done after about `400 ms`. GDI objects and handles stay the same.
+- **The net of the eyedropper is as large as the screen**, so the shell would take it for an app in full screen, lower the taskbar and hold back notifications. The window property `NonRudeHWND` tells it otherwise, and has to be there before the window is shown.
+- **The loupe never covers the pixels that it shows.** It stands beside the pointer and changes sides at the edges. A quick pointer can still reach the place of the loupe, so the click hides it, waits for one frame (`DwmFlush`) and only then reads the pixel: right in `30` of `30` such clicks, about `60 ms` after the click. The click counts when the button goes up, so no app below gets half of it.
+
+### Rule 7: Energy Saver & Power Mode (`core/energy_saver.rs`, `platform/power.rs`, `platform/power_vitals.rs`)
+- **News:** `WM_POWERBROADCAST` for the power source, the charge, the display and Energy Saver (`GUID_POWER_SAVING_STATUS`, and since 24H2 `GUID_ENERGY_SAVER_STATUS`, which is in the SDK but not in the crate `windows`), then `GetSystemPowerStatus`. No timer. Only the time that is left has no message, so it is read when the pointer reaches the battery.
+- **Energy Saver has no switch that a program may use.** But it begins as soon as the charge is not above `ESBATTTHRESHOLD` of the active power plan. The dock sets that to `100` and chooses the plan once more (`PowerSetActiveScheme`), or Windows would only look at the value later. Nobody has to be an administrator for it.
+- **The thresholds belong to the user.** Before the dock writes any, it keeps theirs in `%APPDATA%\rust-dock\energy-saver.toml`, so that they survive a crash and a restart. They come back when the user switches it off, when the PC is plugged in and does not save any more, and at the next switch if another plan is in use by then. A threshold that was changed elsewhere meanwhile stays as it is. A `100` that nobody has explained counts as the usual `20`.
+- **Off below the user's own threshold:** Windows would start it again at once, so the threshold is `0` until the PC is plugged in.
+- **While plugged in**, Windows takes both values without an error and still does not start it (build 26300). The dock waits `1.2 s` at most, puts everything back, and turns to `← Battery & Power`, which says why and links to `ms-settings:powersleep`.
+- **Power mode:** `PowerGetActualOverlayScheme` and `PowerSetActiveOverlayScheme` are in `powrprof.dll`, but in no library of the SDK. Look them up (`GetProcAddress`) and take their absence as an ordinary answer. The balanced mode is the GUID of zeros. While Energy Saver is on, the mode belongs to Windows.
+- To choose a plan or a mode takes up to `0.1 s`: do it on the worker.
+
+### Rule 8: The Clipboard Is Private (`platform/clipboard_history.rs`, `core/clipboard_state.rs`)
+- **First the marks, then the text.** One of these formats is enough, and nothing is read, kept, logged or told to the dock: `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore` (with spaces, as KeePass and others write it), `ClipboardViewerIgnore`, or `CanIncludeInClipboardHistory` with a `0`. An answer that cannot be read is no permission. If Windows cannot register these names, there is no history. A copy without a mark cannot be recognized, whatever it is. Many password managers that run as an extension of a browser cannot set one (the same goes for `Win+V` of Windows).
+- **Only in memory:** At most `25` texts with `256 KB` each and `1.9 MB` together, and one entry for the same text. Longer texts are left out, because half of one would be of no use. An entry is overwritten when it is forgotten (`PrivateText`), and each text gets all its room at once, because one that grows leaves copies of itself behind. What Windows needs to hand texts over and to draw them is out of reach.
+- **Event-driven:** `AddClipboardFormatListener`, and a worker that waits `60 ms` before it opens the clipboard: an app puts several formats there, and a hasty reader would be in its way.
+- **Own copies** are recognized by `GetClipboardSequenceNumber`, so nobody reads them again.
+- **Off is off:** The listener, the thread, all texts, `Alt+V` and `Win+V` are gone at once.
+- The popover never takes the focus, so that the text can be pasted into the same app right after the click. `Up`, `Down`, `Enter`, `Delete` and `Escape` are hotkeys, but only while it is open.
 
 ---
 
@@ -167,9 +203,14 @@ D:\rust-dock\
     │   ├── animation.rs                # Spring1D & cosine wave magnification math
     │   ├── dock_state.rs               # Pinned + running reconciliation, hover, auto-hide, popovers
     │   ├── calendar.rs                 # Pure-Rust monthly calendar grid math (zero date crates)
-    │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Battery/Media)
+    │   ├── clipboard_state.rs          # (Phase 3B) The last 25 texts, pins, limits; overwritten when forgotten
+    │   ├── contrast.rs                 # (Phase 3B) Luminance, hysteresis & where to look around a pane
+    │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Media)
+    │   ├── drop_map.rs                 # (Phase 3B) Files above an icon: open with it, or pin beside it
+    │   ├── energy_saver.rs             # (Phase 3B) Switches Energy Saver & gives the thresholds back
     │   ├── mixer_state.rs              # (Phase 3A) Outputs & app volumes, own changes ahead of Windows
     │   ├── osd.rs                      # (Phase 3A) Which change is worth a pill, and what it says
+    │   ├── power_state.rs              # (Phase 3B) Battery, power mode & memory, own wishes ahead of Windows
     │   ├── spectrum.rs                 # (Phase 3A) Radix-2 FFT -> 20 calm bands, silence, when to listen
     │   ├── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid/search state
     │   ├── system_catalog.rs           # (Phase 3A+) Windows settings, tools & session actions with synonyms
@@ -180,7 +221,8 @@ D:\rust-dock\
     │   ├── mod.rs
     │   ├── theme.rs                    # Clear Liquid Glass palette, adaptive ink & DIP tokens
     │   ├── icons_vec.rs                # Crisp Direct2D vector geometry chrome icons (zero emoji)
-    │   ├── painter.rs                  # Shared Direct2D glass/text/symbol drawing helpers
+    │   ├── painter.rs                  # Shared Direct2D glass/text/symbol/battery drawing helpers
+    │   ├── list.rs                     # (Phase 3B) Scrollable list of rows, for the pages & the clipboard
     │   ├── popover.rs                  # Shared lazy PopoverWindow + Placement clamping (y >= 240 DIP)
     │   ├── dock_layout.rs              # taffy Flexbox Main Dock Pill + 3-Zone Control Island
     │   ├── glass_effect.rs             # CreateBackdropBrush -> Blur(blur_dip*DPI) -> Saturation(1.25)
@@ -189,12 +231,16 @@ D:\rust-dock\
     │   ├── preview_popover.rs          # DwmRegisterThumbnail live-preview popover
     │   ├── control_center.rs           # Modular Liquid-Glass Control Center popover
     │   ├── control_center/
-    │   │   ├── page.rs                 # (Phase 3A) Header, scrollable list & footer of a page
+    │   │   ├── page.rs                 # (Phase 3A) Header & footer of a page around its list
     │   │   ├── wifi.rs                 # (Phase 3A) ← Wi-Fi
     │   │   ├── prompt.rs               # (Phase 3A+) Password field inside the row of a network
     │   │   ├── bluetooth.rs            # (Phase 3A+) ← Bluetooth
-    │   │   └── sound.rs                # (Phase 3A) ← Sound
+    │   │   ├── sound.rs                # (Phase 3A) ← Sound
+    │   │   └── battery.rs              # (Phase 3B) ← Battery & Power
     │   ├── calendar_popover.rs         # Clear Liquid-Glass monthly Calendar + Notifications trigger
+    │   ├── clock_face.rs               # (Phase 3B) Pixel Matrix & Flip Glass clocks of the calendar
+    │   ├── clipboard_popover.rs        # (Phase 3B) Clear Glass clipboard history (Alt+V / Win+V)
+    │   ├── eyedropper.rs               # (Phase 3B) Glass loupe that picks a color of the screen
     │   ├── glass_menu.rs               # Clear Glass Power Menu (2-click Restart/Shut down) & App Menu
     │   ├── project_popover.rs          # (Phase 2B) Clear Glass Display Projection (Win+P / Alt+P)
     │   ├── launcher_popover.rs         # (Phase 2B) Centered Glass App Launcher / Spotlight popover
@@ -204,28 +250,34 @@ D:\rust-dock\
     └── platform/
         ├── mod.rs
         ├── clock.rs                    # Minute-aligned local clock & date formatter (0% idle CPU)
-        ├── hotkeys.rs                  # RegisterHotKey (Alt+Space, Alt+X, Alt+P) & popover KeyWatch
-        ├── win_key.rs                  # (Phase 3A+ opt-in) The only keyboard hook: Win, Win+S/X/P/A
+        ├── hotkeys.rs                  # RegisterHotKey (Alt+Space, Alt+X, Alt+P, Alt+V) & popover KeyWatch
+        ├── win_key.rs                  # (Phase 3A+ opt-in) The only keyboard hook: Win, Win+S/X/P/A/V
         ├── worker.rs                   # Lightweight background threads: with requests, or with messages
         ├── window.rs                   # PerMonitorV2 overlay HWND, SetWindowRgn, mouse Raw Input
         ├── win_tracker.rs              # SetWinEventHook + EnumWindows + DWMWA_CLOAKED + AUMID
         ├── taskbar.rs                  # Crash-safe Shell_TrayWnd hide/restore + detached watchdog
         ├── icons.rs                    # Background high-res icon extractor (Shell + unplated UWP)
         ├── fullscreen.rs               # Chromium/Electron-safe fullscreen + dodge-active detector
-        ├── drag_drop.rs                # Explorer drop-to-pin (IDropTarget)
+        ├── drag_drop.rs                # Files from Explorer (IDropTarget): open with an app, or pin
+        ├── open_with.rs                # (Phase 3B) Starts an app with files, also a packaged one
+        ├── screen.rs                   # (Phase 3B) Copies of small parts of the screen
+        ├── backdrop.rs                 # (Phase 3B) Worker that measures the light around the glass
+        ├── pixel_probe.rs              # (Phase 3B) Worker that reads the pixels around the pointer
         ├── tray.rs                     # Shell_NotifyIconW menu + HKCU\...\Run autostart
         ├── system_controls.rs          # Core Audio, WMI Brightness, WinRT Radio, Power, Keep Awake
         ├── wifi_scan.rs                # (Phase 3A) Native Wlanapi on-demand Wi-Fi list/connect/join/disconnect
         ├── bluetooth_devices.rs        # (Phase 3A+) Paired devices, battery, connect/disconnect of audio devices
         ├── audio_mixer.rs              # (Phase 3A) Core Audio output switcher + IAudioSessionManager2 per-app mixer
         ├── audio_events.rs             # (Phase 3A) Callbacks about outputs & sessions, OWN_CHANGE
-        ├── power.rs                    # (Phase 3A) Battery Saver & display state notifications
+        ├── power.rs                    # (Phase 3A) Battery, Energy Saver & display state notifications
+        ├── power_vitals.rs             # (Phase 3B) Worker for Energy Saver, power mode & memory
         ├── flyout.rs                   # (Phase 3A) Guard thread that hides Windows' own volume pop-up
         ├── media.rs                    # Optional WinRT SMTC (FNV-1a artwork refresh, clean titles)
         ├── display_project.rs          # Native QueryDisplayConfig / SetDisplayConfig wrapper
         ├── launcher_index.rs           # Async Start Menu .lnk + UWP/MSIX app indexer
         ├── local_files.rs              # (Phase 3A+) Files & folders on the desktop, in Downloads & Documents
         ├── audio_wave.rs               # (Phase 3A opt-in) WASAPI Loopback + auto-sleep liquid wave DSP
-        ├── clipboard.rs                # Text to & from the clipboard; (Phase 3B opt-in) ring buffer + eyedropper
+        ├── clipboard.rs                # Text to & from the clipboard
+        ├── clipboard_history.rs        # (Phase 3B) Hears what is copied, and skips what is private
         └── airpods_ble.rs              # (Phase 3) Passive Apple Continuity 0x004C BLE battery parser
 ```

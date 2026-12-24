@@ -106,16 +106,50 @@ impl Month {
     }
 }
 
+/// The time as the digits of a clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reading {
+    /// A clock with twice 12 hours has no zero before the 9.
+    pub hour: [Option<u8>; 2],
+    pub minute: [u8; 2],
+    /// "AM" or "PM", if there is a need for it.
+    pub half: Option<&'static str>,
+}
+
+impl Reading {
+    pub fn hour_text(&self) -> String {
+        self.hour.iter().flatten().map(u8::to_string).collect()
+    }
+
+    pub fn minute_text(&self) -> String {
+        self.minute.iter().map(u8::to_string).collect()
+    }
+}
+
 impl LocalTime {
+    pub fn reading(&self, is_24h: bool) -> Reading {
+        let digits = |number: u32| [(number / 10 % 10) as u8, (number % 10) as u8];
+        let hour = match self.hour % 12 {
+            _ if is_24h => self.hour,
+            0 => 12,
+            hour => hour,
+        };
+        let [tens, ones] = digits(hour);
+        Reading {
+            hour: [Some(tens).filter(|tens| is_24h || *tens > 0), Some(ones)],
+            minute: digits(self.minute),
+            half: (!is_24h).then_some(if self.hour < 12 { "AM" } else { "PM" }),
+        }
+    }
+
     /// "20:42", or "8:42 PM".
     pub fn clock(&self, is_24h: bool) -> String {
-        let Self { hour, minute, .. } = *self;
-        if is_24h {
-            return format!("{hour:02}:{minute:02}");
+        let reading = self.reading(is_24h);
+        let time = format!("{}:{}", reading.hour_text(), reading.minute_text());
+        match reading.half {
+            Some(half) => format!("{time} {half}"),
+            None => time,
         }
-        let half = if hour < 12 { "AM" } else { "PM" };
-        let hour = if hour % 12 == 0 { 12 } else { hour % 12 };
-        format!("{hour}:{minute:02} {half}")
     }
 
     /// Until another minute begins. Never 0.
@@ -267,6 +301,10 @@ mod tests {
             let time = at(hour, minute, 0, 0);
             assert_eq!(time.clock(true), day);
             assert_eq!(time.clock(false), half);
+            let (reading, digits) = (time.reading(true), time.reading(false));
+            let text = format!("{}:{}", reading.hour_text(), reading.minute_text());
+            assert_eq!((text.as_str(), reading.half), (day, None));
+            assert_eq!(digits.half, half.split(' ').next_back());
         }
     }
 

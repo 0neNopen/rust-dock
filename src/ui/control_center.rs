@@ -7,6 +7,7 @@
 //! What needs more room, such as the list of networks, has a page that takes the place
 //! of the cards.
 
+mod battery;
 mod bluetooth;
 mod page;
 mod prompt;
@@ -19,25 +20,24 @@ use windows::core::Result;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::core::animation::Spring1D;
-use crate::core::control_state::{
-    slider_value, Battery, Brightness, Change, Health, Radio, SystemStatus, Volume,
-};
+use crate::core::control_state::{slider_value, Brightness, Change, Radio, SystemStatus, Volume};
 use crate::core::events::{KeyPress, Surface};
 use crate::core::geometry::RectF;
 use crate::core::mixer_state::{MixerChange, Sounds};
 use crate::core::password::{wipe, Password};
+use crate::core::power_state::{PowerMode, PowerState};
 use crate::platform::bluetooth_devices;
 use crate::platform::clipboard;
 use crate::platform::media::{Media, Track};
 use crate::platform::wifi_scan::{self, Nearby, Ssid};
 use crate::platform::window::EventQueue;
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
-use crate::ui::icons_vec::{Symbol, BATTERY_CELL, GRID};
+use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::{faded, Painter};
 use crate::ui::popover::{Placement, PopoverWindow};
 use crate::ui::theme;
 
-use page::{List, Pointer, Rows, FOOT, HEAD};
+use page::{List, Pointer, Rows, FOOT, HEAD, INSET};
 use prompt::Prompt;
 
 /// The key of the artwork in the icon cache. No app has a key like this.
@@ -55,6 +55,8 @@ pub enum ControlView {
     Bluetooth,
     /// The outputs, and the volume of each app.
     Sound,
+    /// The battery, the memory and the power mode.
+    Battery,
 }
 
 impl ControlView {
@@ -64,13 +66,14 @@ impl ControlView {
             Self::WiFi => "Wi-Fi",
             Self::Bluetooth => "Bluetooth",
             Self::Sound => "Sound",
+            Self::Battery => "Battery & Power",
         }
     }
 
     /// The switch in the head, if the page is about a radio.
     fn switch(self) -> Option<Control> {
         match self {
-            Self::Main | Self::Sound => None,
+            Self::Main | Self::Sound | Self::Battery => None,
             Self::WiFi => Some(Control::Wifi),
             Self::Bluetooth => Some(Control::Bluetooth),
         }
@@ -83,6 +86,10 @@ impl ControlView {
             Self::WiFi => ("More Wi-Fi settings", Some(Control::WifiSettings)),
             Self::Bluetooth => ("More Bluetooth settings", Some(Control::BluetoothSettings)),
             Self::Sound => ("More sound settings", Some(Control::SoundSettings)),
+            Self::Battery => {
+                let label = "More power & battery settings";
+                (label, Some(Control::PowerSettings))
+            }
         }
     }
 }
@@ -102,8 +109,12 @@ pub enum Control {
     BluetoothDevices,
     /// Keeps the display on.
     KeepAwake,
+    /// Lets Windows save energy.
+    EnergySaver,
     Lock,
     Sleep,
+    /// Turns to the page about the battery.
+    Battery,
     Previous,
     PlayPause,
     Next,
@@ -142,6 +153,10 @@ pub enum Control {
     AppVolume(u32),
     /// The settings of Windows for sound.
     SoundSettings,
+    /// What Windows prefers.
+    Mode(PowerMode),
+    /// The settings of Windows for power and battery.
+    PowerSettings,
 }
 
 impl Control {
@@ -183,8 +198,7 @@ pub enum Command {
 #[derive(Debug, Clone, Copy)]
 pub struct Content<'a> {
     pub status: &'a SystemStatus,
-    /// `None` on a PC without a battery.
-    pub battery: Option<Battery>,
+    pub power: &'a PowerState,
     /// `None` if the settings do not want a media card.
     pub media: Option<&'a Media>,
     pub keep_awake: bool,
@@ -252,6 +266,7 @@ enum Card {
     Wifi,
     Bluetooth,
     KeepAwake,
+    EnergySaver,
     Lock,
     Sleep,
     Media,
@@ -269,7 +284,10 @@ enum Card {
 const ROWS: [(f32, &[Card]); 7] = [
     (36.0, &[Card::Screenshot, Card::Project]),
     (56.0, &[Card::Wifi, Card::Bluetooth]),
-    (52.0, &[Card::KeepAwake, Card::Lock, Card::Sleep]),
+    (
+        52.0,
+        &[Card::KeepAwake, Card::EnergySaver, Card::Lock, Card::Sleep],
+    ),
     (72.0, &[Card::Media]),
     (44.0, &[Card::Brightness]),
     (44.0, &[Card::Volume]),
@@ -289,7 +307,7 @@ impl Modules {
         Self {
             media: content.media.is_some(),
             brightness: content.status.brightness != Brightness::Unsupported,
-            battery: content.battery.is_some(),
+            battery: content.power.battery().is_some(),
         }
     }
 
@@ -297,7 +315,8 @@ impl Modules {
         match card {
             Card::Media => self.media,
             Card::Brightness => self.brightness,
-            Card::Battery => self.battery,
+            // Windows saves energy only on battery.
+            Card::Battery | Card::EnergySaver => self.battery,
             _ => true,
         }
     }
@@ -371,7 +390,7 @@ impl Layout {
         let list = card(HEAD * s + gap, bottom - FOOT * s - gap);
         self.view = view;
         self.cards = vec![(Card::Head, head), (Card::List, list), (Card::Foot, foot)];
-        self.list = Some(List::new(&list, s));
+        self.list = Some(List::new(list.inset(INSET * s, INSET * s), s));
         let parts = page::head(&head, s);
         self.parts = vec![(Control::Back, parts.back)];
         let (_, settings) = view.foot();
@@ -404,6 +423,8 @@ impl Layout {
                 add(more, toggle(rect, s).more);
             }
             Card::KeepAwake => add(Control::KeepAwake, *rect),
+            Card::EnergySaver => add(Control::EnergySaver, *rect),
+            Card::Battery => add(Control::Battery, *rect),
             Card::Lock => add(Control::Lock, *rect),
             Card::Sleep => add(Control::Sleep, *rect),
             Card::Media => {
@@ -418,7 +439,7 @@ impl Layout {
                 add(Control::Volume, slider(rect, s).area);
                 add(Control::Sounds, slider(rect, s).more);
             }
-            Card::Battery | Card::Head | Card::List | Card::Foot => {}
+            Card::Head | Card::List | Card::Foot => {}
         }
     }
 
@@ -676,6 +697,8 @@ impl Panel {
 
 /// Everything about a device that does not exist or has not answered yet.
 const INACTIVE: f32 = 0.45;
+/// Beside the caption of a tile.
+const TILE_PAD: f32 = 5.0;
 
 impl Painter<'_, '_> {
     /// A symbol above its caption. If it is a switch that is on, it has a badge.
@@ -690,7 +713,7 @@ impl Painter<'_, '_> {
                 .symbol(symbol, &self.square(x, y, 20.0), self.ink.primary);
         }
         let text = RectF::new(card.x, card.y + 31.0 * s, card.w, 15.0 * s);
-        self.caption(caption, &text.inset(8.0 * s, 0.0), TextAlign::Center);
+        self.caption(caption, &text.inset(TILE_PAD * s, 0.0), TextAlign::Center);
     }
 
     fn switch(&mut self, card: &RectF, symbol: Symbol, title: &str, detail: &str, is_on: bool) {
@@ -762,43 +785,6 @@ impl Painter<'_, '_> {
         }
         let (x, y) = (track.x + filled, track.center_y());
         self.canvas.knob(x, y, KNOB * self.s);
-    }
-
-    fn battery(&mut self, card: &RectF, battery: Battery) {
-        let s = self.s;
-        let health = battery.health();
-        let color = match health {
-            Health::Charging => theme::ACCENT_GREEN,
-            Health::Good => self.ink.primary,
-            Health::Low => theme::ACCENT_AMBER,
-            Health::Critical => theme::ACCENT_RED,
-        };
-        let text = format!("{}%", battery.percent);
-        let (case, gap, bolt) = (24.0 * s, 6.0 * s, 14.0 * s);
-        let bolt = if battery.plugged_in { bolt } else { 0.0 };
-        let width = self.canvas.label_width(&text);
-        let x = card.center_x() - (case + gap + width + bolt) / 2.0;
-        let square = self.square(x + case / 2.0, card.center_y(), 24.0);
-        self.canvas
-            .symbol(Symbol::Battery, &square, self.ink.primary);
-        let unit = square.w / GRID;
-        let [left, top, full, height] = BATTERY_CELL;
-        // Wide enough to show the color of a warning, also when nearly empty.
-        let charge = (full * f32::from(battery.percent) / 100.0).max(2.8);
-        let cell = RectF::new(
-            square.x + left * unit,
-            square.y + top * unit,
-            charge * unit,
-            height * unit,
-        );
-        self.canvas
-            .fill(&cell, (1.2 * unit).min(cell.w / 2.0), color);
-        let label = RectF::new(x + case + gap, card.y, width, card.h);
-        self.label(&text, &label, TextAlign::Leading, self.ink.primary);
-        if battery.plugged_in {
-            let square = self.square(label.right() + bolt / 2.0 + s, card.center_y(), 14.0);
-            self.canvas.symbol(Symbol::Bolt, &square, color);
-        }
     }
 
     fn media(&mut self, card: &RectF, media: &Media, pointer: &Pointer) {
@@ -925,7 +911,7 @@ struct Motion {
     /// How far the content of a new page is away from its place: from 1 on the right,
     /// or from -1 on the left, to 0.
     turn: Spring1D,
-    /// The switch in the head, from 0 to 1.
+    /// The switch of the page, from 0 to 1.
     switch: Spring1D,
     /// The angle of the arrow that stands for a search.
     spin: f32,
@@ -977,10 +963,12 @@ impl Panel {
                 Card::Wifi => Some(Control::Wifi),
                 Card::Bluetooth => Some(Control::Bluetooth),
                 Card::KeepAwake => Some(Control::KeepAwake),
+                Card::EnergySaver => Some(Control::EnergySaver),
                 Card::Lock => Some(Control::Lock),
                 Card::Sleep => Some(Control::Sleep),
+                Card::Battery => Some(Control::Battery),
                 Card::Foot => self.layout.view.foot().1,
-                Card::Media | Card::Brightness | Card::Volume | Card::Battery => None,
+                Card::Media | Card::Brightness | Card::Volume => None,
                 Card::Head | Card::List => None,
             };
             if let Some(is_pressed) = control.and_then(|control| pointer.on(control)) {
@@ -1036,6 +1024,10 @@ impl Panel {
                     let is_on = content.keep_awake;
                     painter.tile(rect, Symbol::KeepAwake, "Keep Awake", is_on);
                 }
+                Card::EnergySaver => {
+                    let is_on = content.power.is_saving();
+                    painter.tile(rect, Symbol::Leaf, "Energy Saver", is_on);
+                }
                 Card::Lock => painter.tile(rect, Symbol::Lock, "Lock", false),
                 Card::Sleep => painter.tile(rect, Symbol::Sleep, "Sleep", false),
                 Card::Media => {
@@ -1058,11 +1050,7 @@ impl Panel {
                     painter.slider(rect, volume_symbol(status), value, knob, is_on);
                     painter.chevron(&slider(rect, s).more);
                 }
-                Card::Battery => {
-                    if let Some(battery) = content.battery {
-                        painter.battery(rect, battery);
-                    }
-                }
+                Card::Battery => painter.battery_with_text(rect, &content.power.power(), true),
                 Card::Head => {
                     painter.head(rect, self.layout.view.title(), &pointer);
                     if let Some(switch) = self.layout.view.switch() {
@@ -1100,12 +1088,15 @@ pub struct ControlCenter {
 }
 
 /// What the page of a view lists.
-fn rows<'a>(view: ControlView, content: &Content<'a>, prompt: &'a Prompt) -> Rows<'a> {
+///
+/// `knob` is where the switch of the page is right now.
+fn rows<'a>(view: ControlView, content: &Content<'a>, prompt: &'a Prompt, knob: f32) -> Rows<'a> {
     match view {
         ControlView::Main => Rows::new(),
         ControlView::WiFi => wifi::rows(content.status, content.networks, prompt),
         ControlView::Bluetooth => bluetooth::rows(content.status, content.devices),
         ControlView::Sound => sound::rows(content.sounds),
+        ControlView::Battery => battery::rows(content.power, knob),
     }
 }
 
@@ -1137,13 +1128,17 @@ impl ControlCenter {
         place: &Placement,
         content: &Content,
     ) -> Result<()> {
-        let mut layout = if self.view == ControlView::Main {
-            Layout::new(Modules::of(content), place)
+        let is_page = self.view != ControlView::Main;
+        // A page stays as large as the cards were, also if one of them goes away.
+        let modules = if is_page && self.place.is_some() {
+            self.panel.layout.modules
         } else {
-            // A page stays as large as the cards were, also if one of them goes away.
-            let cards = Layout::new(self.panel.layout.modules, place);
-            cards.turned_to(self.view, place.monitor.dpi_scale())
+            Modules::of(content)
         };
+        let mut layout = Layout::new(modules, place);
+        if is_page {
+            layout = layout.turned_to(self.view, place.monitor.dpi_scale());
+        }
         if let Some(before) = &self.panel.layout.list {
             layout.list = layout.list.map(|list| list.with_scroll_of(before));
         }
@@ -1155,6 +1150,14 @@ impl ControlCenter {
         self.panel.layout = layout;
         self.place = Some(*place);
         self.window.open(renderer, &scaled, &rect)
+    }
+
+    /// What it shows when it opens the next time.
+    pub fn begin_with(&mut self, view: ControlView, content: &Content) {
+        if self.place.is_none() {
+            self.view = view;
+            self.motion.switch.snap_to(switch_of(view, content));
+        }
     }
 
     /// Turns to another page, in the same place. The caller renders it next.
@@ -1337,7 +1340,8 @@ impl ControlCenter {
             self.stop_typing();
         }
         let needs_place = self.prompt.needs_place();
-        let rows = rows(self.view, content, &self.prompt);
+        let knob = self.motion.switch.value();
+        let rows = rows(self.view, content, &self.prompt, knob);
         if let Some(list) = &mut self.panel.layout.list {
             list.fill(&rows);
             if needs_place {
@@ -1373,16 +1377,21 @@ impl ControlCenter {
     }
 }
 
-/// Where the switch in the head of the page belongs.
+/// Where the switch of the page belongs.
 fn switch_of(view: ControlView, content: &Content) -> f32 {
     let radio = view.switch().map(|switch| switch.radio(content.status));
-    f32::from(u8::from(radio == Some(Radio::On)))
+    let is_on = if view == ControlView::Battery {
+        content.power.is_saving()
+    } else {
+        radio == Some(Radio::On)
+    };
+    f32::from(u8::from(is_on))
 }
 
 /// Whether the page is looking for something.
 fn is_busy(view: ControlView, content: &Content) -> bool {
     match view {
-        ControlView::Main | ControlView::Sound => false,
+        ControlView::Main | ControlView::Sound | ControlView::Battery => false,
         ControlView::WiFi => content.networks.activity.is_scanning,
         ControlView::Bluetooth => content.devices.activity.is_looking,
     }
@@ -1390,11 +1399,13 @@ fn is_busy(view: ControlView, content: &Content) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::battery::tests as batteries;
     use super::bluetooth::tests as devices;
     use super::sound::tests::sounds;
     use super::wifi::tests::{found, network, ssid};
     use super::*;
     use crate::core::control_state::Network;
+    use crate::core::power_state::Modes;
     use crate::platform::icons::IconImage;
     use crate::platform::media::Artwork;
     use crate::platform::wifi_scan::{Activity, Nearby, Networks, Report};
@@ -1403,7 +1414,9 @@ mod tests {
     use crate::ui::compositor::TextStyle;
     use crate::ui::popover::tests::place;
     use crate::ui::theme::Ink;
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock};
+
+    static NO_BATTERY: LazyLock<PowerState> = LazyLock::new(PowerState::default);
 
     /// On a PC without a battery.
     fn content<'a>(status: &'a SystemStatus, media: Option<&'a Media>) -> Content<'a> {
@@ -1427,7 +1440,7 @@ mod tests {
         };
         Content {
             status,
-            battery: None,
+            power: &NO_BATTERY,
             media,
             keep_awake: true,
             networks: NOTHING,
@@ -1453,7 +1466,7 @@ mod tests {
         brightness: true,
         battery: true,
     };
-    const CONTROLS: [Control; 17] = [
+    const CONTROLS: [Control; 19] = [
         Control::Screenshot,
         Control::Project,
         Control::Settings,
@@ -1462,8 +1475,10 @@ mod tests {
         Control::Bluetooth,
         Control::BluetoothDevices,
         Control::KeepAwake,
+        Control::EnergySaver,
         Control::Lock,
         Control::Sleep,
+        Control::Battery,
         Control::Previous,
         Control::PlayPause,
         Control::Next,
@@ -1545,6 +1560,35 @@ mod tests {
             let room = Painter::button_room(&layout.card(card).unwrap(), 1.0);
             assert!(width <= room, "{name}: {width} of {room}");
         }
+        for (card, name) in [
+            (Card::KeepAwake, "Keep Awake"),
+            (Card::EnergySaver, "Energy Saver"),
+        ] {
+            let width = renderer.measure(name, TextStyle::Caption);
+            let room = layout.card(card).unwrap().w - 2.0 * TILE_PAD;
+            assert!(width <= room, "{name}: {width} of {room}");
+        }
+    }
+
+    /// Four tiles where there is a battery, and otherwise three.
+    #[test]
+    fn the_quick_toggles_share_their_row_equally() {
+        let tiles = |battery| {
+            let modules = Modules {
+                battery,
+                ..EVERYTHING
+            };
+            let layout = Layout::new(modules, &place(96, 1200, 1.0));
+            let y = layout.card(Card::KeepAwake).unwrap().y;
+            let row = layout.cards.iter().filter(|(_, rect)| rect.y == y);
+            let (cards, widths): (Vec<_>, Vec<_>) = row.map(|(card, rect)| (*card, rect.w)).unzip();
+            let widest = widths.iter().copied().fold(0.0, f32::max);
+            assert!(widths.iter().all(|width| widest - width <= 1.0));
+            cards
+        };
+        let (awake, saver) = (Card::KeepAwake, Card::EnergySaver);
+        assert_eq!(tiles(true), [awake, saver, Card::Lock, Card::Sleep]);
+        assert_eq!(tiles(false), [awake, Card::Lock, Card::Sleep]);
     }
 
     #[test]
@@ -1716,10 +1760,11 @@ mod tests {
 
     // ----- pages -----
 
-    const PAGES: [ControlView; 3] = [
+    const PAGES: [ControlView; 4] = [
         ControlView::WiFi,
         ControlView::Bluetooth,
         ControlView::Sound,
+        ControlView::Battery,
     ];
 
     #[test]
@@ -1776,7 +1821,7 @@ mod tests {
             ..content(&status, None)
         };
         let prompt = Prompt::default();
-        let rows = rows(ControlView::WiFi, &content, &prompt);
+        let rows = rows(ControlView::WiFi, &content, &prompt, 0.0);
         panel.layout.list.as_mut().unwrap().fill(&rows);
         panel.point();
     }
@@ -1870,7 +1915,7 @@ mod tests {
             ..content(&status, None)
         };
         let prompt = Prompt::default();
-        let rows = rows(ControlView::Sound, &content, &prompt);
+        let rows = rows(ControlView::Sound, &content, &prompt, 0.0);
         panel.layout.list.as_mut().unwrap().fill(&rows);
         panel.point();
     }
@@ -1993,7 +2038,8 @@ mod tests {
             control_center.show(&renderer, &place, &content).unwrap();
             control_center.render(&mut renderer, &content).unwrap();
             let bounds = control_center.window().bounds();
-            for view in PAGES {
+            // The other page is never longer than its place.
+            for view in PAGES.into_iter().filter(|v| *v != ControlView::Battery) {
                 control_center.turn_to(view, &renderer, &content).unwrap();
                 assert_eq!(control_center.view(), view);
                 control_center.render(&mut renderer, &content).unwrap();
@@ -2029,6 +2075,47 @@ mod tests {
             assert!(!control_center.window().has_gpu_resources());
             assert!(!control_center.needs_animation_tick());
         }
+    }
+
+    /// The battery on the dock leads directly to its page.
+    #[test]
+    fn the_control_center_can_begin_with_a_page() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut control_center = ControlCenter::new(Rc::default()).unwrap();
+        let status = SystemStatus {
+            brightness: Brightness::Level(0.4),
+            ..SystemStatus::default()
+        };
+        let vitals = batteries::vitals(Modes::Chosen(PowerMode::Balanced));
+        let mut power = batteries::state(62, true, vitals);
+        power.request_saver(1, true);
+        let content = Content {
+            power: &power,
+            ..content(&status, Some(&Media::Nothing))
+        };
+        let place = place(96, 1200, 1.0);
+        control_center.begin_with(ControlView::Battery, &content);
+        control_center.show(&renderer, &place, &content).unwrap();
+        control_center.render(&mut renderer, &content).unwrap();
+        assert_eq!(control_center.view(), ControlView::Battery);
+        assert!(!control_center.motion.is_moving(), "it is already there");
+        assert_eq!(control_center.motion.switch.value(), 1.0);
+        assert!(!control_center.wheel(-2.0), "everything can be seen");
+        let bounds = control_center.window().bounds();
+        // It has the size of the cards, which are behind it.
+        control_center.begin_with(ControlView::Sound, &content);
+        assert_eq!(control_center.view(), ControlView::Battery, "too late");
+        let back = ControlView::Main;
+        control_center.turn_to(back, &renderer, &content).unwrap();
+        control_center.render(&mut renderer, &content).unwrap();
+        assert_eq!(control_center.window().bounds(), bounds);
+        assert_eq!(control_center.panel.layout.modules, EVERYTHING);
+        control_center.hide(&mut renderer);
+        control_center.show(&renderer, &place, &content).unwrap();
+        assert_eq!(control_center.view(), back, "as usual");
+        control_center.hide(&mut renderer);
     }
 
     /// Each page looks at its own radio.
@@ -2095,7 +2182,8 @@ mod tests {
             let head = page::head(&layout.card(Card::Head).unwrap(), 1.0);
             assert!(renderer.measure(view.title(), TextStyle::Page) <= head.title.w);
         }
-        for (text, room) in wifi::tests::TEXTS.into_iter().chain(devices::TEXTS) {
+        let texts = wifi::tests::TEXTS.into_iter().chain(devices::TEXTS);
+        for (text, room) in texts.chain(batteries::TEXTS) {
             let width = renderer.measure(text, TextStyle::Caption);
             assert!(width <= room, "{text}: {width} of {room}");
         }

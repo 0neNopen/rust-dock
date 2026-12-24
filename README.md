@@ -29,9 +29,13 @@ cargo build --release
 ```
 
 - Right-click the tray icon for quick controls (`Show/Hide Dock`, `Visibility Mode`, `Hide Windows Taskbar`, `Start with Windows`, `Settings...`, `Open Config`, `Reload Config`, `Exit`).
-- Global hotkeys: `Alt+Space` (App Launcher), `Alt+X` (Power Menu), `Alt+P` (Display Projection). Change them or switch them off under `Settings...` → `Launcher & Hotkeys`, or in `config.toml`.
-- `Replace Windows key shortcuts` (`intercept_win_key`, off by default) on the same page gives `Win`, `Win+S`, `Win+X`, `Win+P` and `Win+A` to `rust-dock`. All other shortcuts stay with Windows. It uses a keyboard hook, which looks only at these keys and is gone while an app fills the screen; turn it off if a game anti-cheat objects.
+- Global hotkeys: `Alt+Space` (App Launcher), `Alt+X` (Power Menu), `Alt+P` (Display Projection), `Alt+V` (Clipboard History). Change them or switch them off under `Settings...` → `Launcher & Hotkeys`, or in `config.toml`.
+- `Replace Windows key shortcuts` (`intercept_win_key`, off by default) on the same page gives `Win`, `Win+S`, `Win+X`, `Win+P`, `Win+A` and `Win+V` to `rust-dock`. All other shortcuts stay with Windows. It uses a keyboard hook, which looks only at these keys and is gone while an app fills the screen; turn it off if a game anti-cheat objects.
 - The launcher also finds files and folders on the desktop, in `Downloads` and in `Documents` (`launcher_search_files`, on by default). It reads only their names, and only when it opens.
+- The clipboard history (`enable_clipboard_history`, on by default) keeps the last `25` texts in memory, never on the disk, and forgets them when the dock ends. What an app marks as private, as password managers do, is not even read. A copy without such a mark is kept like any other text. Many password managers that run as an extension of a browser cannot set one. Switch it off on the page `Launcher & Hotkeys`.
+- Drop files on an app of the dock to open them with it, or between two apps to pin them.
+- `Energy Saver` in the Control Center needs no administrator. It raises the threshold of the active power plan and gives your own one back, at the latest when the PC is plugged in. Windows may start it only on battery.
+- The ink of the dock follows what is behind it (`adaptive_auto_contrast`, on by default), as long as the text color is `Auto`.
 - **Replacing the default Windows Taskbar cleanly (recommended):** Enable **Hide Windows Taskbar** in the `rust-dock` tray menu (and optionally turn on Windows Settings → Personalization → Taskbar → *Automatically hide the taskbar* so maximized windows reclaim full 100% screen height with zero bottom gap).
 - `Open Config` creates `%APPDATA%\rust-dock\config.toml` with comments for every setting. Glass clarity is controlled by `glass_opacity` (`0.06` default, `0.0` pure clear frosted glass, up to `0.85`).
 
@@ -52,4 +56,10 @@ cargo build --release
   - **Deeper Launcher Search:** `132` settings and tools of Windows (`Mobile hotspot`, `Cast`, `Device Manager`, `Environment Variables`, …) with synonyms, packaged apps of PC makers also by the name of the maker, and local files and folders. `Restart` and `Shut down` ask for a second press.
   - **One Volume Pill:** Windows' own volume and brightness pop-up is transparent and hidden while the pill of `rust-dock` is there.
   - **Opt-In Windows Key (`intercept_win_key`, off by default):** `Win`, `Win+S`, `Win+X`, `Win+P` and `Win+A` open the glass windows of `rust-dock`.
-- **Phase 3B (Next — Custom Clock, Dock Battery, Energy Saver & Anti-Mainstream Polish):** Live Dockbar Battery indicator (charging bolt, leaf badge, amber `<= 20%`, red `<= 10%`), 1-click native `Energy Saver` toggle, customizable Big Calendar Clock (`Clean` · `Pixel Matrix` · `Flip Glass`), Real-Time Screen-Edge Adaptive Auto-Contrast, Drag-File-Onto-App-Icon, In-Place `← Battery & Power` Vitals Micro-Card (RAM + 1-click Power Mode), and opt-in Glass Clipboard History (`Alt+V`/`Win+V`) + Screen Color Eyedropper (`Pick Color`).
+- **Phase 3B (Completed on the feature branch — Battery, Adaptive Contrast, Open With & Clipboard):** `1.53 MiB` binary, `742/742` tests passing, `< 3 MB` Working Set 6 s after anything is closed, `0 ms` idle CPU.
+  - **Battery on the Dock & `← Battery & Power` Page:** Vector battery with a bolt while plugged in, a leaf for Energy Saver, amber at `<= 20%` and red at `<= 10%`, on request with its percentage. A click opens the page with the time that is left, Energy Saver, the memory and the power mode of Windows.
+  - **1-Click `Energy Saver`:** A tile in the Control Center that follows Windows in both directions.
+  - **Three Clocks for the Calendar (`calendar_clock_style`):** `Clean`, `Pixel Matrix` (`5 × 7` dots) and `Flip Glass` (split cards), changed in the Settings or with the small button of the calendar.
+  - **Adaptive Contrast (`adaptive_auto_contrast`):** Dark ink above white windows and light ink above dark ones, for the dock and for everything that opens above it. It looks only after something has changed.
+  - **Open With:** Files dropped on an app of the dock open there, also several at once and with packaged apps.
+  - **Glass Clipboard History (`Alt+V`, optionally `Win+V`) & `Pick color`:** The last `25` texts with pins, only in memory. A glass loupe picks the color of any pixel as `#RRGGBB`, from the clipboard history or from the launcher.

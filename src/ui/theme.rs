@@ -1,6 +1,7 @@
 //! Design tokens from `DESIGN_SYSTEM.md`. Lengths are DIPs at scale 1.
 
 use crate::config::{Config, TextColorMode};
+use crate::core::contrast::{linear, WEIGHTS};
 
 /// Straight-alpha sRGB, the form Direct2D brushes take.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,24 +44,29 @@ impl ColorRgba {
 
     /// The contrast of two opaque colors, as defined by the WCAG.
     fn contrast(self, other: Self) -> f32 {
-        let linear = |v: f32| {
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
         let light = |color: Self| {
+            let [red, green, blue] = WEIGHTS;
             let (r, g, b) = (linear(color.r), linear(color.g), linear(color.b));
-            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+            red * r + green * g + blue * b + 0.05
         };
         let (a, b) = (light(self), light(other));
         a.max(b) / a.min(b)
     }
 
+    /// The ink that can be read best on this opaque color.
+    pub fn best_ink(self) -> Self {
+        let (light, dark) = (TEXT_PRIMARY, TEXT_PRIMARY_DARK.with_alpha(1.0));
+        if dark.contrast(self) > light.contrast(self) {
+            dark
+        } else {
+            light
+        }
+    }
+
     /// How bright the color looks, from 0 to 1. Ignores the alpha.
     pub fn luminance(self) -> f32 {
-        0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
+        let [red, green, blue] = WEIGHTS;
+        red * self.r + green * self.g + blue * self.b
     }
 }
 
@@ -121,6 +127,13 @@ pub const WAVE_SHADE: [ColorRgba; 3] = [
     ColorRgba::hex(0x000000, 0.20),
     ColorRgba::hex(0x000000, 0.0),
 ];
+/// Between the pixels in the loupe. A gray that can be seen on black and on white.
+pub const LOUPE_GRID: ColorRgba = ColorRgba::hex(0x808080, 0.24);
+/// The ring around the pixel that would be picked, and the line around that.
+pub const LOUPE_TARGET: [ColorRgba; 2] = [
+    ColorRgba::hex(0xFFFFFF, 0.96),
+    ColorRgba::hex(0x000000, 0.55),
+];
 /// The preview card under the pointer: a light film with a dark edge.
 pub const CARD_HIGHLIGHT: ColorRgba = ColorRgba::hex(0xF5F5F7, 0.10);
 pub const CARD_EDGE: ColorRgba = ColorRgba::hex(0x000000, 0.16);
@@ -172,6 +185,13 @@ pub const SYMBOL_STROKE: f32 = 1.5;
 pub const MARK_SHADOW: f32 = 0.45;
 /// How far the shadow of symbols and marks reaches beyond them, in DIPs.
 pub const MARK_SHADOW_SPREAD: f32 = 0.75;
+
+/// The ring around an app that would open the files above it. It catches the light at its
+/// top, like the rim of a lens: the share of the ink at the top, in the middle and at the
+/// bottom.
+pub const DROP_RING: [f32; 3] = [1.0, 0.42, 0.72];
+/// The glass inside of it: the share of `Ink::film`.
+pub const DROP_RING_FILM: f32 = 0.7;
 
 /// The knob of a slider, from the bottom to the top layer: how far the layer
 /// reaches beyond the knob, how far it is moved down, and its color.
@@ -225,6 +245,30 @@ impl Ink {
     /// The outline of something that casts a shadow of the given opacity.
     pub fn shadow(&self, opacity: f32) -> ColorRgba {
         self.halo.with_alpha(self.halo.a * opacity)
+    }
+
+    /// On the way from this ink to another one, from 0 to 1.
+    pub fn toward(&self, other: &Self, share: f32) -> Self {
+        if share <= 0.0 {
+            return *self;
+        }
+        if share >= 1.0 {
+            return *other; // Without any rounding.
+        }
+        let mix = |from: ColorRgba, to: ColorRgba| {
+            let alpha = from.a + (to.a - from.a) * share;
+            from.mixed(to, share).with_alpha(alpha)
+        };
+        Self {
+            primary: mix(self.primary, other.primary),
+            secondary: mix(self.secondary, other.secondary),
+            quiet: mix(self.quiet, other.quiet),
+            dot_active: mix(self.dot_active, other.dot_active),
+            dot_running: mix(self.dot_running, other.dot_running),
+            film: mix(self.film, other.film),
+            film_edge: mix(self.film_edge, other.film_edge),
+            halo: mix(self.halo, other.halo),
+        }
     }
 }
 
@@ -319,6 +363,8 @@ pub struct GlassStyle {
     /// `glass_blur_dip`.
     pub blur: f32,
     pub ink: TextColorMode,
+    /// `adaptive_auto_contrast`: `TextColorMode::Auto` follows the light behind the glass.
+    pub adapts: bool,
 }
 
 impl GlassStyle {
@@ -327,6 +373,7 @@ impl GlassStyle {
             tint: ColorRgba::hex(config.glass_tint_rgb, config.glass_opacity),
             blur: config.glass_blur_dip,
             ink: config.text_color_mode,
+            adapts: config.adaptive_auto_contrast,
         }
     }
 
@@ -403,12 +450,20 @@ impl GlassStyle {
         (pane, ink)
     }
 
-    /// The ink for panes that show a live blur, or for opaque ones.
-    pub fn ink(&self, blurred: bool) -> Ink {
+    /// Whether the ink depends on what is behind the glass. Opaque glass shows nothing of
+    /// that.
+    pub fn follows_light(&self, blurred: bool) -> bool {
+        self.adapts && blurred && self.ink == TextColorMode::Auto
+    }
+
+    /// The ink for panes that show a live blur, or for opaque ones. `dark` is how much
+    /// the light behind the glass asks for the dark one, from 0 to 1.
+    pub fn ink(&self, blurred: bool, dark: f32) -> Ink {
         let bright =
             self.tint.luminance() > BRIGHT_TINT && tint_opacity(self.tint.a, blurred) >= DENSE_TINT;
         match self.ink {
             TextColorMode::Dark => Ink::DARK,
+            _ if self.follows_light(blurred) => Ink::LIGHT.toward(&Ink::DARK, dark),
             TextColorMode::Auto if bright => Ink::DARK,
             TextColorMode::Auto | TextColorMode::Light => Ink::LIGHT,
         }
@@ -458,6 +513,11 @@ pub const DOT_SIZE_ACTIVE: f32 = 4.0;
 pub const DOT_SIZE_RUNNING: f32 = 3.5;
 pub const DOT_BOTTOM_INSET: f32 = 4.0;
 pub const SEPARATOR_HEIGHT: f32 = 30.0;
+/// The ring around an app that would open the files above it: how far it is from the
+/// icon, its corners, and its width.
+pub const DROP_RING_GAP: f32 = 3.0;
+pub const DROP_RING_RADIUS: f32 = 14.0;
+pub const DROP_RING_WIDTH: f32 = 2.0;
 
 /// The highlight below the launcher and the zones of the island.
 pub const BUTTON_RADIUS: f32 = 14.0;
@@ -469,6 +529,11 @@ pub const CONTROL_ISLAND_HEIGHT: f32 = DOCK_PILL_HEIGHT;
 pub const CONTROL_ICON_SIZE: f32 = 22.0;
 pub const CONTROL_ICON_GAP: f32 = 13.0;
 pub const TRAY_ICON_SIZE: f32 = 20.0;
+/// The battery on the island: its case and the contact beside it.
+pub const BATTERY_WIDTH: f32 = 26.0;
+pub const BATTERY_HEIGHT: f32 = 13.0;
+/// Between the battery and its percentage.
+pub const BATTERY_GAP: f32 = 6.0;
 /// Between the content of a zone and its dividers, or the ends of the island.
 pub const ZONE_PAD_X: f32 = 14.0;
 
@@ -477,6 +542,7 @@ pub const PANE_RADIUS: f32 = 20.0;
 pub const CALENDAR_WIDTH: f32 = 312.0;
 pub const GLASS_MENU_WIDTH: f32 = 236.0;
 pub const PROJECT_POPOVER_WIDTH: f32 = 276.0;
+pub const CLIPBOARD_POPOVER_WIDTH: f32 = 360.0;
 /// Between the dock and what a click opens above it. The scale does not change it.
 pub const POPOVER_GAP: f32 = 10.0;
 /// Between the largest icon and a live preview.
@@ -487,7 +553,7 @@ pub const LAUNCHER_WIDTH: f32 = 580.0;
 pub const LAUNCHER_MAX_HEIGHT: f32 = 440.0;
 
 /// The settings, an ordinary window. It is less high on a low monitor.
-pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (760.0, 540.0);
+pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (760.0, 648.0);
 pub const SETTINGS_SIDEBAR_WIDTH: f32 = 190.0;
 /// The corners that Windows 11 gives to every window.
 pub const WINDOW_RADIUS: f32 = 8.0;
@@ -498,6 +564,12 @@ pub const CONTROL_CARD_GAP: f32 = 8.0;
 /// The pill that shows what a key has changed.
 pub const OSD_WIDTH: f32 = 250.0;
 pub const OSD_HEIGHT: f32 = 44.0;
+/// How large the loupe of the eyedropper shows each pixel of the screen.
+pub const LOUPE_CELL: f32 = 10.0;
+/// The glass around the pixels.
+pub const LOUPE_BEZEL: f32 = 7.0;
+/// Between the pointer and the loupe.
+pub const LOUPE_DISTANCE: f32 = 8.0;
 pub const CONTROL_PILL_RADIUS: f32 = 18.0;
 
 pub const TOOLTIP_HEIGHT: f32 = 26.0;
@@ -518,6 +590,8 @@ pub const FONT_SIZE_CAPTION: f32 = 11.0;
 pub const FONT_SIZE_TITLE: f32 = 17.0;
 /// The clock in the calendar.
 pub const FONT_SIZE_HEADLINE: f32 = 28.0;
+/// A number on the cards of the flip clock.
+pub const FONT_SIZE_FLIP: f32 = 40.0;
 /// The name of a page of the Control Center.
 pub const FONT_SIZE_PAGE: f32 = 14.0;
 /// The clock on the island, which gets smaller together with the dock.
@@ -585,6 +659,7 @@ mod tests {
             tint: ColorRgba::hex(rgb, opacity),
             blur: BACKDROP_BLUR,
             ink,
+            adapts: false,
         }
     }
 
@@ -601,7 +676,8 @@ mod tests {
         };
         let of = |opacity| style(GLASS_TINT_RGB, opacity, TextColorMode::Auto);
         let default = GlassStyle::of(&Config::default());
-        assert_eq!(default, of(0.06));
+        let adapts = true;
+        assert_eq!(default, GlassStyle { adapts, ..of(0.06) });
         let elevated = GLASS_TINT_ELEVATED;
         near(default.tooltip(), 0x1A1A20, elevated.a);
         assert_eq!(elevated, ColorRgba::hex(0x1A1A20, 0.10));
@@ -639,7 +715,7 @@ mod tests {
 
     #[test]
     fn auto_ink_is_dark_only_on_a_bright_and_dense_tint() {
-        let auto = |rgb, opacity| style(rgb, opacity, TextColorMode::Auto).ink(true);
+        let auto = |rgb, opacity| style(rgb, opacity, TextColorMode::Auto).ink(true, 0.0);
         for (rgb, opacity, wanted) in [
             (GLASS_TINT_RGB, 0.10, Ink::LIGHT),
             (GLASS_TINT_RGB, 0.85, Ink::LIGHT),
@@ -663,10 +739,60 @@ mod tests {
     #[test]
     fn auto_ink_follows_the_tint_that_is_really_shown() {
         let frost = style(0xF4F6FA, 0.10, TextColorMode::Auto);
-        assert_eq!(frost.ink(true), Ink::LIGHT);
-        assert_eq!(frost.ink(false), Ink::DARK);
+        assert_eq!(frost.ink(true, 0.0), Ink::LIGHT);
+        assert_eq!(frost.ink(false, 0.0), Ink::DARK);
         let clear = GlassStyle::of(&Config::default());
-        assert_eq!(clear.ink(false), Ink::LIGHT);
+        assert_eq!(clear.ink(false, 0.0), Ink::LIGHT);
+    }
+
+    #[test]
+    fn auto_ink_follows_the_light_behind_the_glass() {
+        let clear = GlassStyle::of(&Config::default());
+        assert!(clear.follows_light(true), "that is the default");
+        assert_eq!(clear.ink(true, 0.0), Ink::LIGHT);
+        assert_eq!(clear.ink(true, 1.0), Ink::DARK);
+        // The light says more than the tint, which hardly covers a dark window.
+        let frost = GlassStyle {
+            adapts: true,
+            ..style(0xF4F6FA, 0.30, TextColorMode::Auto)
+        };
+        assert_eq!(frost.ink(true, 0.0), Ink::LIGHT);
+        // Opaque glass shows nothing of what is behind it.
+        assert!(!frost.follows_light(false));
+        assert_eq!(frost.ink(false, 0.0), Ink::DARK);
+        assert_eq!(clear.ink(false, 1.0), Ink::LIGHT);
+    }
+
+    #[test]
+    fn a_fixed_ink_ignores_the_light() {
+        for (mode, ink) in [
+            (TextColorMode::Dark, Ink::DARK),
+            (TextColorMode::Light, Ink::LIGHT),
+        ] {
+            let fixed = GlassStyle {
+                ink: mode,
+                ..GlassStyle::of(&Config::default())
+            };
+            assert!(!fixed.follows_light(true));
+            for dark in [0.0, 0.5, 1.0] {
+                assert_eq!(fixed.ink(true, dark), ink);
+            }
+        }
+        let still = style(GLASS_TINT_RGB, 0.06, TextColorMode::Auto);
+        assert_eq!(still.ink(true, 1.0), Ink::LIGHT, "switched off");
+    }
+
+    #[test]
+    fn one_ink_fades_into_the_other() {
+        let halfway = Ink::LIGHT.toward(&Ink::DARK, 0.5);
+        let between = |a: f32, b: f32, seen: f32| (seen - (a + b) / 2.0).abs() < 1e-6;
+        let (light, dark) = (Ink::LIGHT, Ink::DARK);
+        assert!(between(light.primary.r, dark.primary.r, halfway.primary.r));
+        assert!(between(light.primary.a, dark.primary.a, halfway.primary.a));
+        assert!(between(light.halo.g, dark.halo.g, halfway.halo.g));
+        assert!(between(light.film.a, dark.film.a, halfway.film.a));
+        assert_eq!(light.toward(&dark, 0.0), light);
+        assert_eq!(light.toward(&dark, 1.0), dark);
     }
 
     #[test]
@@ -674,7 +800,7 @@ mod tests {
         for rgb in [GLASS_TINT_RGB, 0xFFFFFF] {
             for opacity in [0.0, 0.5] {
                 for blurred in [true, false] {
-                    let ink = |mode| style(rgb, opacity, mode).ink(blurred);
+                    let ink = |mode| style(rgb, opacity, mode).ink(blurred, 0.0);
                     assert_eq!(ink(TextColorMode::Dark), Ink::DARK);
                     assert_eq!(ink(TextColorMode::Light), Ink::LIGHT);
                 }
@@ -811,6 +937,27 @@ mod tests {
     }
 
     /// The desktop breathes through the settings. They are no opaque slab.
+    #[test]
+    fn the_name_of_a_color_can_be_read_on_it() {
+        let is_dark = |rgb| ColorRgba::hex(rgb, 1.0).best_ink().luminance() < 0.5;
+        for rgb in [0xFFFFFF, 0xFFFF00, 0x30D158, 0x0A84FF] {
+            assert!(is_dark(rgb), "{rgb:06X}");
+        }
+        for rgb in [0x000000, 0x0000FF, 0x7A1F2B, 0x121218] {
+            assert!(!is_dark(rgb), "{rgb:06X}");
+        }
+        let steps = [0x00, 0x33, 0x66, 0x99, 0xCC, 0xFF];
+        for red in steps {
+            for green in steps {
+                for blue in steps {
+                    let color = ColorRgba::hex(red << 16 | green << 8 | blue, 1.0);
+                    let contrast = color.best_ink().contrast(color);
+                    assert!(contrast >= 4.0, "{color:?}: {contrast}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn dialogs_are_smoked_glass() {
         assert!((12.0..=14.0).contains(&DIALOG_BLUR));

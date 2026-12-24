@@ -12,9 +12,11 @@ pub enum Symbol {
     Volume(u8),
     VolumeMuted,
     Brightness,
-    /// The empty case. The caller fills it with `BATTERY_CELL`.
     Battery,
     Bolt,
+    Leaf,
+    /// The same without its vein, for a small badge.
+    LeafBadge,
     Sliders,
     Screenshot,
     Settings,
@@ -91,6 +93,9 @@ pub enum Symbol {
     /// A clock that runs backwards.
     History,
     Clipboard,
+    Eyedropper,
+    /// A needle that holds a note. It is filled as long as it does.
+    Pushpin(bool),
     Info,
     Update,
     List,

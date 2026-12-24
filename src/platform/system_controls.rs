@@ -35,8 +35,8 @@ use windows::Win32::System::Com::{
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Power::{
-    GetPwrCapabilities, GetSystemPowerStatus, SetSuspendState, SetThreadExecutionState,
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS,
+    GetPwrCapabilities, SetSuspendState, SetThreadExecutionState, ES_CONTINUOUS,
+    ES_DISPLAY_REQUIRED, SYSTEM_POWER_CAPABILITIES,
 };
 use windows::Win32::System::Shutdown::{
     ExitWindowsEx, LockWorkStation, EWX_HYBRID_SHUTDOWN, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT,
@@ -63,8 +63,7 @@ use super::window::window_rect;
 use super::worker::{latest_only, Board, Outbox, Requests, Signal, Worker};
 use super::{flyout, hwnd, window_class, OwnedHandle};
 use crate::core::control_state::{
-    signal_from_bars, Battery, Brightness, Change, Handled, Network, Radio, Subsystem,
-    SystemStatus, Volume,
+    signal_from_bars, Brightness, Change, Handled, Network, Radio, Subsystem, SystemStatus, Volume,
 };
 use crate::core::events::WindowId;
 use crate::core::geometry::RectPx;
@@ -845,28 +844,6 @@ fn serve_radios(requests: &Requests<Message>, board: &Board<Report>) {
 
 // ----- power --------------------------------------------------------------
 
-fn battery_from(status: &SYSTEM_POWER_STATUS) -> Option<Battery> {
-    const NO_BATTERY: u8 = 128;
-    const UNKNOWN: u8 = 255;
-    // "Unknown" also has the bit of "no battery".
-    if status.BatteryFlag & NO_BATTERY != 0 || status.BatteryLifePercent == UNKNOWN {
-        return None;
-    }
-    Some(Battery {
-        percent: status.BatteryLifePercent.min(100),
-        plugged_in: status.ACLineStatus == 1,
-    })
-}
-
-/// `None` on a PC without a battery. Windows keeps the answer ready, so this may
-/// run on any thread.
-pub fn battery() -> Option<Battery> {
-    let mut status = SYSTEM_POWER_STATUS::default();
-    // SAFETY: valid out pointer.
-    unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
-    battery_from(&status)
-}
-
 /// Keeps the display on, and the PC awake with it, for as long as it exists.
 /// Windows keeps the request for the thread that made it, so it cannot move to
 /// another one.
@@ -1445,31 +1422,6 @@ mod tests {
         ] {
             assert_eq!(radio_from(state), radio);
         }
-    }
-
-    #[test]
-    fn a_battery_is_reported_only_when_there_is_one() {
-        let read = |ac: u8, flag: u8, percent: u8| {
-            battery_from(&SYSTEM_POWER_STATUS {
-                ACLineStatus: ac,
-                BatteryFlag: flag,
-                BatteryLifePercent: percent,
-                ..Default::default()
-            })
-        };
-        let battery = |percent, plugged_in| {
-            Some(Battery {
-                percent,
-                plugged_in,
-            })
-        };
-        assert_eq!(read(0, 1, 87), battery(87, false));
-        assert_eq!(read(1, 8, 12), battery(12, true));
-        assert_eq!(read(255, 0, 50), battery(50, false), "unknown power source");
-        assert_eq!(read(1, 128, 255), None, "a desktop PC");
-        assert_eq!(read(1, 255, 255), None, "no information");
-        assert_eq!(read(1, 1, 255), None, "no information about the charge");
-        assert_eq!(read(0, 1, 104), battery(100, false), "never above 100 %");
     }
 
     /// Asks this PC, and changes nothing that anyone could notice: the sound is

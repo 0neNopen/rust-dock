@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::config::{Config, VisibilityMode};
 use crate::core::dock_state::Popover;
+use crate::core::drop_map::DropIntent;
 
 /// An `HWND` value, kept as an integer so that core code stays platform-free.
 pub type WindowId = isize;
@@ -18,6 +19,9 @@ pub enum Surface {
     Menu,
     Project,
     Launcher,
+    Clipboard,
+    /// All of the screen, while a color is picked from it.
+    Eyedropper,
     Settings,
 }
 
@@ -31,6 +35,13 @@ pub enum Key {
     Left,
     Right,
     Backspace,
+    Delete,
+}
+
+impl Key {
+    pub fn is_arrow(self) -> bool {
+        matches!(self, Self::Up | Self::Down | Self::Left | Self::Right)
+    }
 }
 
 /// A key that went down in a window of ours that has the focus.
@@ -52,10 +63,16 @@ pub enum Shortcut {
     PowerMenu,
     Launcher,
     Project,
+    Clipboard,
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 3] = [Self::PowerMenu, Self::Launcher, Self::Project];
+    pub const ALL: [Self; 4] = [
+        Self::PowerMenu,
+        Self::Launcher,
+        Self::Project,
+        Self::Clipboard,
+    ];
 }
 
 /// What the Windows key opens while the dock replaces it: alone, or with a letter.
@@ -69,14 +86,17 @@ pub enum WinKey {
     Project,
     /// With A.
     ControlCenter,
+    /// With V.
+    Clipboard,
 }
 
 impl WinKey {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Launcher,
         Self::PowerMenu,
         Self::Project,
         Self::ControlCenter,
+        Self::Clipboard,
     ];
 }
 
@@ -98,6 +118,8 @@ pub enum TimerId {
     SaveConfig,
     /// The pill that shows what a key has changed was there for long enough.
     HideOsd,
+    /// It is quiet behind the glass, so its light can be measured.
+    Backdrop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,9 +145,10 @@ pub enum AppEvent {
     CaptureLost,
     /// A mouse button went down anywhere (raw input, popover open only).
     GlobalMouseDown,
-    DropHover(i32),
+    /// Files from another app are held above the dock, and this is what a drop would do.
+    DropHover(Option<DropIntent>),
     DropLeave,
-    Dropped(Vec<PathBuf>, i32),
+    Dropped(Vec<PathBuf>, Option<DropIntent>),
     WindowsChanged,
     ForegroundChanged,
     ForegroundMoved,
@@ -145,6 +168,10 @@ pub enum AppEvent {
     DisplayPower(bool),
     /// There is another shape for the wave on the dock.
     WaveMoved,
+    /// Something was copied in any app (only while the dock keeps a history of it).
+    ClipboardChanged,
+    /// The pixels around the pointer look different (only while a color is picked).
+    PixelsSeen,
     /// The clock was set, or the time zone changed.
     TimeChanged,
     /// A key went down anywhere (only while something above the dock needs it).
@@ -192,4 +219,6 @@ pub enum UiAction {
     OpenTray,
     /// Opens what a button stands for, or closes it again.
     Toggle(Popover),
+    /// The same for the page about the battery, which is a part of the Control Center.
+    ToggleBattery,
 }

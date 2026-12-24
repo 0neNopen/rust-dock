@@ -8,7 +8,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
 
-**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), and Phase 3A+ (`3ae1a66`, 616/616 tests, `1.39 MiB` binary) are complete and shipped on `main`.** Current focus is **Phase 3B (Tasks 17–20)**: Dock Live Battery Indicator, 1-Click Native `Energy Saver`, Customizable Big Calendar Clock (`Clean` · `Pixel Matrix` · `Flip Glass`), Real-Time Screen-Edge Adaptive Auto-Contrast, Drag-File-Onto-App-Icon, In-Place `← Battery & Power` Vitals Micro-Card, and Clear Glass Clipboard History (`Alt+V`/`Win+V`) + Screen Color Eyedropper — **zero Windhawk, zero WebView2**.
+**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), and Phase 3B (Tasks 17–20: `742/742` tests, `1.53 MiB` binary) are complete and shipped on `main`.** Future optional work is **Task 21** (optional Sparse MSIX notifications, passive BLE AirPods battery, optional liquid refraction) — **zero Windhawk, zero WebView2**.
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
@@ -35,15 +35,15 @@ Read these project specs **before writing any code**:
 
 1. **Coexist with Nusa (`nusa.exe`) — No Top Notch, No Top Menu Bar:**
    - NEVER build a top-center notch, File Shelf, or Top Menu Bar.
-   - Top-center (`y = 0..240 DIP`) belongs exclusively to `nusa.exe`. Every popover (Previews, Control Center, App Launcher) MUST clamp strictly to `y >= 240 DIP`.
+   - Top-center (`y = 0..240 DIP`) belongs exclusively to `nusa.exe`. Every popover (Previews, Control Center, Calendar, Project, Clipboard, App Launcher) MUST clamp strictly to `y >= 240 DIP` (only the temporary click-through Eyedropper loupe follows the cursor freely while picking a color).
    - Exclude `nusa.exe` from dock running-window lists and fullscreen detection.
 2. **Zero WebView2 / Chromium / Electron / Windhawk:**
    - Pure native Rust + Windows SDK only — **including the Phase 2C Visual Settings GUI**.
    - Idle Working Set MUST stay `< 30 MB` (use throttled `SetProcessWorkingSetSize(-1, -1)` after idle settle and after closing popovers/Settings), idle CPU `0.0%`, zero child browser processes.
-   - Popovers (`Preview`, `ControlCenter`, `Launcher`) MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
+   - Popovers (`Preview`, `ControlCenter`, `Calendar`, `Project`, `Clipboard`, `Launcher`, `HudOsd`) and `Eyedropper` MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
 3. **Never Repeat Known Win32 Bugs (See `ARCHITECTURE.md` Section 2):**
    - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return, never passing null/invalid `HRGN`).
-   - Never install `WH_MOUSE_LL` or global keyboard Raw Input. Never install `WH_KEYBOARD_LL` by default — ONLY when the user explicitly opts into `intercept_win_key = true`, running on a dedicated non-blocking hook thread that inspects strictly `Win` chords (`Win`, `Win+S/X/P/A`), never records typed text, and unhooks immediately on disable/exit. Otherwise use bottom edge-peek region + popover-only mouse `RIDEV_INPUTSINK` + `RegisterHotKey` (`Alt+Space`, `Alt+X`, `Alt+P`).
+   - Never install `WH_MOUSE_LL` or global keyboard Raw Input. Never install `WH_KEYBOARD_LL` by default — ONLY when the user explicitly opts into `intercept_win_key = true`, running on a dedicated non-blocking hook thread that inspects strictly `Win` chords (`Win`, `Win+S/X/P/A/V`), never records typed text, and unhooks immediately on disable/exit/fullscreen. Otherwise use bottom edge-peek region + popover-only mouse `RIDEV_INPUTSINK` + `RegisterHotKey` (`Alt+Space`, `Alt+X`, `Alt+P`, `Alt+V`).
    - Never block the UI thread on WinRT `IAsyncOperation` or WMI brightness calls — run on a worker thread with bounded timeouts and cancellation on stop.
    - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first.
    - Never hide `Shell_TrayWnd` without spawning the detached `--taskbar-watchdog` trampoline process first.
@@ -78,6 +78,6 @@ Read these project specs **before writing any code**:
 
 ---
 
-## 5. Recommended Prompt When Handing Phase 2 to Another AI Agent
+## 5. Recommended Prompt When Handing a Future Wave to Another AI Agent
 
-> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create branch `feat/phase3b-vitals-contrast-clipboard` from `main` and execute Phase 3B Tasks 17–20 sequentially using TDD, respecting every Win32 safety rule, zero-idle-overhead lifecycle, Nusa `y >= 240 DIP` coexistence rule, and Anti-AI-Slop Clear Liquid Glass constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."
+> "Read `AGENTS.md`, `PRD.md`, `ARCHITECTURE.md`, `DESIGN_SYSTEM.md`, and `IMPLEMENTATION_PLAN.md` in `D:\rust-dock`. Create a local feature branch from `main` and implement the requested tasks sequentially using TDD, respecting every Win32 safety rule, zero-idle-overhead lifecycle, Nusa `y >= 240 DIP` coexistence rule, and Anti-AI-Slop Clear Liquid Glass constraint. Run `cargo fmt --check`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` (plus live verification & screenshots). Do NOT run `git commit` or `git push` — leave your verified changes uncommitted on the feature branch and return a concise handoff summary for the lead reviewer."

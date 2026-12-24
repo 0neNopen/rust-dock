@@ -42,7 +42,7 @@
 ### Task 12 (Phase 2B): Built-in On-Demand Visual Settings Control Panel (Pure Native, 0 MB Closed)
 - **Files:** `src/ui/settings_window.rs`, `src/config.rs` (multi-key comment-preserving atomic persist), `src/core/events.rs`, `src/main.rs`
 - **Requirements:**
-  - Pure-native Win32 + Direct2D/DirectWrite window (`760 × 540 DIP`, DPI-aware, dark/light chrome, **zero WebView2**).
+  - Pure-native Win32 + Direct2D/DirectWrite window (`760 × 540 DIP`, `760 × 648 DIP` since Phase 3B, DPI-aware, dark/light chrome, **zero WebView2**).
   - **Strict On-Demand Lifecycle:** Instantiated ONLY when opened (`Control Center → Settings/Customize`, `Glass Power Menu → Settings` optional or `Tray → Settings...`) and **completely destroyed (`DestroyWindow` + drop struct = `None`)** on close, scheduling fast post-close trim so RAM returns to `< 30 MB` baseline immediately (`0 MB` idle overhead).
   - **Sidebar Navigation:** `General`, `Dock`, `Appearance`, `Control Center & Clock`, `Launcher & Hotkeys`.
   - **Interactive Native Controls (all drawn cleanly with Direct2D vector UI, zero emoji):**
@@ -104,7 +104,20 @@
 
 ---
 
-### Phase 3B — Custom Clock, Dock Battery, Energy Saver & Anti-Mainstream Daily-Driver Polish *(Next Active Wave — branch `feat/phase3b-vitals-contrast-clipboard`)*
+### Phase 3B — Custom Clock, Dock Battery, Energy Saver & Anti-Mainstream Daily-Driver Polish *(Completed on the branch `feat/phase3b-vitals-contrast-clipboard`)*
+
+**Phase 3B status (Tasks 17–20): Completed on the feature branch (`742/742` tests, `1.53 MiB` binary).** New config keys: `show_dock_battery = true`, `dock_battery_percent = false`, `calendar_clock_style = "clean"`, `adaptive_auto_contrast = true`, `enable_clipboard_history = true`, `clipboard_hotkey = "Alt+V"`. What was built differently from the text below, and why:
+- **17, Energy Saver:** On the test PC (build 26300), Windows takes the threshold for AC without an error, but starts Energy Saver only on battery. While plugged in, the tile therefore goes back within about `2 s`, and the Control Center turns to `← Battery & Power`, which says why and links to the settings of Windows. The switch of Windows itself for AC is not documented and is not used.
+  - Switched on by the user, it lasts until the PC is plugged in. Then the user's own thresholds come back. They are kept in `energy-saver.toml` beside `config.toml` meanwhile, not in the config itself.
+  - If the user switches it off while the charge is below their own threshold, the threshold is `0` until the PC is plugged in. Otherwise Windows would start it again at once.
+- **17, battery:** Below `20%`, the whole symbol has the color, not only its charge. The tile for Energy Saver is hidden together with the battery on a PC that has none. The dock in the preview of the Settings does not show a battery.
+- **17, clock:** The calendar is `390 DIP` high, and the Settings window `648 DIP`, so that the new rows fit without scrolling.
+- **18:** The light is measured on strips beside the dock and above it, not behind it, and `WDA_EXCLUDEFROMCAPTURE` is not used (`ARCHITECTURE.md`, Rule 6). The dock also looks when the pointer reaches it, and a second and third time after each change. A window that ends exactly at the edge of the dock can therefore be judged wrongly, and another tab in the same browser window counts only when the pointer reaches the dock.
+- **19.1:** It is in `platform/drag_drop.rs` (there is no `drop_target.rs`). Documents and folders have the whole width of an icon and not only its middle, because documents cannot be pinned, so the gaps have no use for them.
+- **20, clipboard:** `Clipboard Viewer Ignore` with spaces, as KeePass writes it, counts as well as the name without them. A text above `256 KB` is not kept at all. Only what is marked can be left out: many password managers that run as an extension of a browser cannot mark what they copy. The scrolling list of the pages moved to `ui/list.rs` and is used by both.
+- **20, eyedropper:** The loupe stands beside the pointer and is hidden for the last look, instead of `WDA_EXCLUDEFROMCAPTURE`. So it can be seen in recordings. The picked color also gets into the clipboard history, like every other text. The pill `Copied #0A84FF` also comes when `show_hardware_osd = false`.
+
+Not tried on the real thing: everything that needs the battery to be in use (Energy Saver that really starts, amber, red, the time that is left), because the test PC was plugged in all the time; this has unit tests and pictures drawn with made-up values. The same goes for a second display and for `125%` and `150%`.
 
 - **Task 17 — Dock Live Battery, 1-Click `Energy Saver` & Customizable Calendar Clock (`Clean` · `Pixel Matrix` · `Flip Glass`):**
   - Dockbar live battery icon (`show_dock_battery = true`, `dock_battery_percent = false` optional `%`): `#30D158` green + bolt `⚡` when charging, leaf badge on Energy Saver, `#FF9F0A` amber `<= 20%`, `#FF453A` red `<= 10%` (`WM_POWERBROADCAST`, `0%` idle CPU).

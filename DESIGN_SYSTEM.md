@@ -18,7 +18,8 @@
 3. **Adaptive Text & Icon Contrast (`Auto | Dark | Light`):**
    - **Light mode (default on Clear/Dark glass):** Light ink (`#F5F5F7`) + thin dark outline shadow (`TEXT_SHADOW`) keeps labels sharp even when clear glass floats over pure white windows.
    - **Dark mode (for bright/frost glass tints):** Crisp dark ink (`#141418`) without heavy dark halos.
-   - **Auto mode:** Switches cleanly between Dark and Light ink based on the configured tint luminance and opacity.
+   - **Auto mode (default, `adaptive_auto_contrast = true`):** The ink follows what is behind the glass: Dark above a white window, Light above a dark one, and it fades over in about a fifth of a second. Something in between keeps the ink that is there, so nothing ever flickers. The dock, an open popover and the OSD pill decide for themselves. Without the adaptive contrast, only the luminance and opacity of the tint count.
+   - **White text on a colored field** (today in the calendar, a chosen power mode) never gets an outline: the one of Dark ink is light and would make the letters thick (`Painter::label_on_accent`).
 4. **Calm Motion (Critically Damped Springs):**
    - Hover magnification, dock slide-in/out, and popover reveal settle crisply with zero cartoon overshoot; zero animations tick at idle (`0.0%` CPU).
 5. **Color Earned Through Function:**
@@ -62,9 +63,11 @@
 | `TEXT_ON_GLASS` | `#F5F5F7` @ `0.92` | Inactive labels directly on clear glass |
 | `DOT_ACTIVE` / `DOT_RUNNING` | `#F5F5F7` @ `0.95` / `0.50` | Active (`4 DIP`) / background (`3.5 DIP`) running dots |
 | `ACCENT_BLUE` | `#0A84FF` @ `1.00` | Functional states only: active Wi-Fi / Bluetooth badge, switches that are on, active slider fill, text caret, keyboard `Tab` focus ring, active display arrangement. Never the resting edge of a tab, card, swatch or field |
-| `ACCENT_GREEN` | `#30D158` @ `1.00` | Charging battery, Screenshot badge, healthy AirPods ring |
-| `ACCENT_AMBER` | `#FF9F0A` @ `1.00` | Battery `< 30%` warning |
-| `ACCENT_RED` | `#FF453A` @ `1.00` | Close hover / critical battery `< 15%` / armed `Restart` & `Shut down` |
+| `ACCENT_GREEN` | `#30D158` @ `1.00` | Charging battery, leaf of Energy Saver on the battery, Screenshot badge, healthy AirPods ring |
+| `ACCENT_AMBER` | `#FF9F0A` @ `1.00` | Battery `<= 20%` that is in use |
+| `ACCENT_RED` | `#FF453A` @ `1.00` | Close hover / critical battery `<= 10%` / memory `>= 88%` full / armed `Restart` & `Shut down` |
+| `DROP_RING` | Ink @ `1.00` / `0.42` / `0.72` (top / middle / bottom), `2 DIP` | Ring around the app that would open the files above it, `3 DIP` outside of the icon with `14 DIP` corners and a breath of glass inside. Light at its top like the rim of a lens, never blue |
+| `LOUPE_GRID` / `LOUPE_TARGET` | `#808080` @ `0.24` / `#FFFFFF` @ `0.96` inside of `#000000` @ `0.55` | Lines between the pixels in the loupe, and the ring around the one that would be picked. Nothing else lies on the pixels, and none of it changes their color |
 
 **Default Backdrop Effect:** `BACKDROP_BLUR = 3.5 DIP` (user-tunable `2.0..=8.0 DIP`, multiplied by DPI scale) and `BACKDROP_SATURATION = 1.25`.
 
@@ -92,6 +95,8 @@
                 compact 8 DIP gaps)                  Control Center, Clock/Calendar)
 ```
 
+Since Phase 3B, the island has a fourth zone between the Control Center and the clock: the battery, on a PC that has one.
+
 | Dimension | Default Value (DIPs) | Notes |
 | :--- | :--- | :--- |
 | `scale` (default) | `0.88` *(configurable `0.70..=1.40`)* | Sleek, balanced proportions on 14" 1920×1200 (~`54.5 DIP` rendered pill height) |
@@ -106,18 +111,27 @@
 | Control Center page | `348.0` × height of the cards | Header pill (`←`, name in `FONT_SIZE_PAGE = 14.0`, buttons), scrollable list, footer pill. Same footprint as the cards, never a second panel |
 | Row that is open on a page | `44.0` + `68.0` | A network that asks for its password: the row grows by a field (`30.0`, `•`, vector eye) and the pills `Cancel` and `Connect` (`84.0 × 26.0`). Only one row is open, and the list is not sorted again until it closes |
 | Launcher result row | `44.0` | Icon or symbol in a badge, name, and right after it a caption that says where it is (`Settings`, `Documents › Thesis`). The name is shortened first. Titles between the rows (`Files & Folders`, `Web`) only where a new kind begins |
-| `OSD_WIDTH × OSD_HEIGHT` | `250.0 × 44.0` | One full pill, `10 DIP` above the dock or above an open popover. Its level bar is white: the pill tells, and nothing on it can be used |
+| `OSD_WIDTH × OSD_HEIGHT` | `250.0 × 44.0` | One full pill, `10 DIP` above the dock or above an open popover. Its level bar is white: the pill tells, and nothing on it can be used. A picked color shows up on the same pill (`Copied #0A84FF`), with a round swatch in place of the symbol |
+| `BATTERY_WIDTH × BATTERY_HEIGHT` | `26.0 × 13.0` | Battery on the dock and in the Control Center. The optional percentage stands `6.0` beside it, in the room of `100%`, so the dock never changes its width while the battery empties |
 | `WAVE_HEIGHT` | `15.0` *(at `scale = 1.0`)* | The highest that the liquid music wave ever rises from the bottom rim |
-| `CALENDAR_WIDTH` | `312.0` | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`) |
+| `CALENDAR_WIDTH` | `312.0` (`390.0` high) | Compact Clear Liquid-Glass monthly calendar centered `10 DIP` above Dock pill (`y >= 240 DIP`). Its header is `80.0` high in all clock styles, with the button that turns to the next style in the upper right corner |
+| Clock faces (`ui/clock_face.rs`) | `146.0 × 56.0` | `Pixel Matrix`: `5 × 7` dots per digit, `5.0` apart and on whole pixels, in a recess with `14.0` corners; dots that are off have `8%` of the ink. `Flip Glass`: two cards (`HH`, `MM`) with `13.0` corners, a hairline across the middle with a notch at both ends, and light on the upper leaf. `Clean` is text (`Segoe UI Variable`) |
 | `GLASS_MENU_WIDTH` | `236.0` | Clear Liquid-Glass Power Menu (`Win+X` style, 2-click `Restart`/`Shut down` confirm) & App Context Menu |
 | `PROJECT_POPOVER_WIDTH` | `276.0` | Clear Liquid-Glass Display Projection popover (`PC screen only`, `Duplicate`, `Extend`, `Second screen only`, `More Display settings`) |
+| `CLIPBOARD_POPOVER_WIDTH` | `360.0` (`202.0`–`402.0` high) | Clear Liquid-Glass clipboard history (`y >= 240 DIP`): header (`46.0`) with the capsules `Pick color` and `Clear`, and `3`–`7` rows (`50.0`) with one or two lines each. At the end of a row stands how old it is, or on the chosen row a pin and a cross |
+| Loupe | `124.0` lens, `96.0 × 32.0` label `8.0` below it | `11 × 11` pixels of the screen as `10.0` squares, a glass bezel of `7.0`, `8.0` beside the pointer. The label is filled with the color and names it (`#0A84FF`) in the ink that can be read best on it (contrast of at least `4:1`) |
 | `CONTROL_PILL_RADIUS` | `18.0` (sliders: full pill `h/2`) | Crisp Liquid Glass capsules matching Simple Island aesthetic |
 | `LAUNCHER_WIDTH × MAX_H` | `580.0 × 440.0` | Centered Liquid Glass search + app grid (`y >= 240 DIP`, clamped cleanly above Dock) |
-| `SETTINGS_WINDOW_SIZE` | `760.0 × 540.0` | Smoked Liquid Glass Control Panel window (floating inset sidebar that ends at `190 DIP` + page title with a one-line subtitle + scrollable cards + 1-click theme presets + live preview) |
+| `SETTINGS_WINDOW_SIZE` | `760.0 × 648.0` | Smoked Liquid Glass Control Panel window (floating inset sidebar that ends at `190 DIP` + page title with a one-line subtitle + scrollable cards + 1-click theme presets + live preview) |
 
 ### Symbols for What Is Off
 - A radio or microphone that is off keeps its full lines, with a gap around the slash (`WifiOff`, `BluetoothOff`, `MicrophoneMuted`). A dim symbol below the slash would be lost on white.
 - The track of a muted slider keeps its dark edge around the filled part for the same reason.
+
+### The Battery
+- One symbol everywhere: a case with its contact, filled as far as the battery is charged. A sliver always stays, so that also an almost empty one shows its color.
+- Neutral ink above `20%`. Below that, the case has the color as well (amber, then red), because a little of a color is easy to miss. Plugged in, the charge is green and a vector bolt stands in a gap of the case, however full the battery is.
+- Energy Saver adds a small green leaf at the lower right corner, also with a gap around it.
 
 ### Symbols for Settings, Files and Devices
 - Everything without a picture of its own gets a monochrome vector symbol in the same round badge as in the Control Center (`src/core/symbol.rs`, drawn by `src/ui/icons_vec.rs`): settings and tools of Windows, kinds of files, and Bluetooth devices. No colored tiles and no pictures of Windows' own icons.
@@ -137,4 +151,5 @@ Every UI milestone MUST capture cropped desktop screenshots over **white**, **da
 1. Clear frosted glass with recognizable blurred silhouettes, crisp `1px` specular rims, zero gray mud, zero grain, zero AI-slop.
 2. Grounded bottom spacing (`bottom_margin_dip = 6.0` with taskbar hidden) + zero wobble on Detached Mini Control Island during dock wave hover.
 3. Modular Control Center pills, Glass Calendar, Glass Power Menu (including armed red 2-click state), Glass Display Projection (`Alt+P`), App Launcher grid/search (with unplated UWP icons, settings, files, and its own armed red row), and Settings GUI render crisply at 100%, 125%, and 150% DPI with zero clipping and strict `y >= 240 DIP` Nusa clearance.
-4. `← Wi-Fi` (also with its password row), `← Bluetooth` and `← Sound` stay in the footprint of the Control Center, the OSD pill is the only one on the screen (no dark pop-up of Windows below it) and never covers an open popover while there is room above it, and the music wave stays neutral, below the icons and off the text.
+4. `← Wi-Fi` (also with its password row), `← Bluetooth`, `← Sound` and `← Battery & Power` stay in the footprint of the Control Center, the OSD pill is the only one on the screen (no dark pop-up of Windows below it) and never covers an open popover while there is room above it, and the music wave stays neutral, below the icons and off the text.
+5. The ink of the dock and of everything above it is dark on white and light on dark, changes once per window switch and never flickers. All three clocks of the calendar, the battery in each of its states, the ring around an app that would open a file, the clipboard history and the loupe are sharp on all three backgrounds.

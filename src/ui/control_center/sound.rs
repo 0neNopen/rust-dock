@@ -17,7 +17,7 @@ const HINT: f32 = 34.0;
 /// What stands above the rows of a kind.
 struct Title(&'static str);
 
-impl Row for Title {
+impl Row<Control> for Title {
     fn height(&self, _: f32) -> f32 {
         TITLE
     }
@@ -35,7 +35,7 @@ impl Row for Title {
 /// Stands where a row would be.
 struct Hint(&'static str);
 
-impl Row for Hint {
+impl Row<Control> for Hint {
     fn height(&self, _: f32) -> f32 {
         HINT
     }
@@ -52,7 +52,7 @@ impl Row for Hint {
 
 struct OutputRow<'a>(&'a Output);
 
-impl Row for OutputRow<'_> {
+impl Row<Control> for OutputRow<'_> {
     fn height(&self, _: f32) -> f32 {
         OUTPUT
     }
@@ -122,7 +122,7 @@ fn app_parts(row: &RectF, s: f32) -> AppParts {
     }
 }
 
-impl Row for AppRow<'_> {
+impl Row<Control> for AppRow<'_> {
     fn height(&self, _: f32) -> f32 {
         APP
     }

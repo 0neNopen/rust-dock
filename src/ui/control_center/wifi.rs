@@ -95,7 +95,7 @@ impl<'a> NetworkRow<'a> {
     }
 }
 
-impl Row for NetworkRow<'_> {
+impl Row<Control> for NetworkRow<'_> {
     fn height(&self, _: f32) -> f32 {
         ROW + self.prompt.map_or(0.0, Prompt::height)
     }
@@ -208,7 +208,7 @@ pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report, prompt: &'a Pr
         };
         return note(Note::new(Symbol::Wifi(0), text));
     }
-    let row = |network: &'a Nearby| -> Box<dyn Row + 'a> {
+    let row = |network: &'a Nearby| -> Box<dyn Row<Control> + 'a> {
         Box::new(NetworkRow {
             network,
             state: State::of(network, &report.activity),

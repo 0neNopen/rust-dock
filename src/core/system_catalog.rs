@@ -10,6 +10,8 @@ pub enum Action {
     Page(&'static str),
     /// Starts a tool of Windows, with these arguments.
     Tool(&'static str, &'static str),
+    /// Copies the color of a pixel on the screen.
+    PickColor,
     Lock,
     Sleep,
     SignOut,
@@ -25,7 +27,7 @@ impl Action {
 
     /// Whether it takes the user away from what they are doing.
     pub fn ends_session(self) -> bool {
-        !matches!(self, Self::Page(_) | Self::Tool(..))
+        !matches!(self, Self::Page(_) | Self::Tool(..) | Self::PickColor)
     }
 
     /// The name of its file, which many people type: `devmgmt` for the Device Manager.
@@ -242,6 +244,7 @@ pub static CATALOG: &[SystemEntry] = &[
     tool("File Explorer", "this pc, my computer", Symbol::Folder, "explorer.exe"),
     entry("Recycle Bin", "trash, deleted files", Symbol::Bin, Action::Tool("explorer.exe", "shell:RecycleBinFolder")),
     entry("Run", "run dialog, run command", Symbol::Terminal, Action::Tool("explorer.exe", RUN_DIALOG)),
+    entry("Pick color", "eyedropper, color picker, colour picker, hex color, screen color, pipette", Symbol::Eyedropper, Action::PickColor),
     // The session
     entry("Lock", "lock pc, lock computer", Symbol::Lock, Action::Lock),
     entry("Sleep", "suspend, standby", Symbol::Sleep, Action::Sleep),
@@ -302,6 +305,20 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    #[test]
+    fn the_eyedropper_has_many_names() {
+        let entry = CATALOG
+            .iter()
+            .find(|entry| entry.action == Action::PickColor);
+        let entry = entry.expect("it is there");
+        assert_eq!((entry.name, entry.place()), ("Pick color", ""));
+        assert_eq!(entry.symbol, Symbol::Eyedropper);
+        let words: Vec<_> = entry.words().collect();
+        for word in ["eyedropper", "color picker"] {
+            assert!(words.contains(&word), "{word}");
         }
     }
 

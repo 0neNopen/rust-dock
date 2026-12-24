@@ -2,6 +2,7 @@
 
 use crate::config::VisibilityMode;
 use crate::core::animation::Spring1D;
+use crate::core::drop_map::{gap_at, DropIntent};
 use crate::core::events::{UiAction, WindowId};
 use crate::dock_store::{app_key, is_aumid_key, PinnedApp};
 
@@ -41,6 +42,8 @@ pub struct DockItem {
     /// The program or shortcut that a launch opens.
     pub launch_path: String,
     pub aumid: Option<String>,
+    /// Whether it is a program at all. A shortcut can also be one to a document.
+    pub opens_files: bool,
     pub pinned: bool,
     /// Most recently used window first.
     pub windows: Vec<ItemWindow>,
@@ -57,6 +60,7 @@ pub enum DockTarget {
     /// The zones of the Mini Control & Status Island.
     Tray,
     Controls,
+    Battery,
     Clock,
 }
 
@@ -67,6 +71,7 @@ enum Anchor {
     Launcher,
     Tray,
     Controls,
+    Battery,
     Clock,
 }
 
@@ -85,6 +90,8 @@ pub enum Popover {
     AppMenu(String),
     /// What a second display shows.
     Project,
+    /// The texts that were copied last.
+    Clipboard,
 }
 
 impl Popover {
@@ -94,12 +101,12 @@ impl Popover {
     }
 
     /// The button that belongs to it. Icons of apps are no buttons.
-    pub fn button(&self) -> Option<DockTarget> {
+    fn button(&self) -> Option<DockTarget> {
         match self {
             Self::ControlCenter | Self::Project => Some(DockTarget::Controls),
             Self::Calendar => Some(DockTarget::Clock),
             Self::Launcher | Self::PowerMenu => Some(DockTarget::Launcher),
-            Self::Preview(_) | Self::AppMenu(_) => None,
+            Self::Preview(_) | Self::AppMenu(_) | Self::Clipboard => None,
         }
     }
 }
@@ -136,11 +143,19 @@ pub struct DockState {
     label_width: f32,
     /// Its button was clicked. The name would only cover what opens above it.
     label_done: bool,
+    /// What the battery has instead of a name.
+    battery_label: String,
     popover: Option<Popover>,
+    /// The Control Center shows its page about the battery.
+    shows_battery: bool,
     menu_open: bool,
     held: bool,
     press: Option<Press>,
     drop_slot: Option<usize>,
+    /// Files from another app are held above the dock.
+    holds_files: bool,
+    /// The key of the app that would open them, and what its label says for as long.
+    opens_with: Option<(String, String)>,
     slide: Spring1D,
 }
 
@@ -156,11 +171,15 @@ impl DockState {
             hovered: None,
             label_width: 0.0,
             label_done: false,
+            battery_label: String::new(),
             popover: None,
+            shows_battery: false,
             menu_open: false,
             held: false,
             press: None,
             drop_slot: None,
+            holds_files: false,
+            opens_with: None,
             slide: Spring1D::new(0.0, SLIDE_OMEGA, 0.002),
         }
     }
@@ -202,6 +221,7 @@ impl DockState {
                 name: app.display_name.clone(),
                 launch_path: app.launch_target().to_owned(),
                 aumid: app.aumid.clone(),
+                opens_files: app.is_program(),
                 pinned: true,
                 windows: Vec::new(),
                 focused: false,
@@ -225,6 +245,7 @@ impl DockState {
                     name: window.app_name.clone(),
                     launch_path: window.exe_path.clone(),
                     aumid: window.aumid.clone(),
+                    opens_files: true,
                     pinned: false,
                     windows: Vec::new(),
                     focused: false,
@@ -286,6 +307,7 @@ impl DockState {
             DockTarget::Launcher => Anchor::Launcher,
             DockTarget::Tray => Anchor::Tray,
             DockTarget::Controls => Anchor::Controls,
+            DockTarget::Battery => Anchor::Battery,
             DockTarget::Clock => Anchor::Clock,
         })
     }
@@ -296,6 +318,7 @@ impl DockState {
             Anchor::Launcher => DockTarget::Launcher,
             Anchor::Tray => DockTarget::Tray,
             Anchor::Controls => DockTarget::Controls,
+            Anchor::Battery => DockTarget::Battery,
             Anchor::Clock => DockTarget::Clock,
         })
     }
@@ -316,15 +339,29 @@ impl DockState {
         true
     }
 
-    /// The name shown above a target.
+    /// The name shown above a target, or what it would do with the files that are held
+    /// above it.
     pub fn label(&self, target: DockTarget) -> &str {
+        if let (Some((_, label)), DockTarget::App(index)) = (&self.opens_with, target) {
+            if self.opens_with() == Some(index) {
+                return label;
+            }
+        }
         match target {
             DockTarget::App(index) => self.items.get(index).map_or("", |item| &item.name),
             DockTarget::Launcher => "Launcher",
             DockTarget::Tray => "Hidden Icons",
             DockTarget::Controls => "Control Center",
+            DockTarget::Battery => &self.battery_label,
             DockTarget::Clock => "Calendar",
         }
+    }
+
+    /// Returns whether it is another one.
+    pub fn set_battery_label(&mut self, label: String) -> bool {
+        let is_new = label != self.battery_label;
+        self.battery_label = label;
+        is_new
     }
 
     pub fn label_width(&self) -> f32 {
@@ -335,13 +372,23 @@ impl DockState {
         self.label_width = width;
     }
 
+    /// What a label is about: the app that would open the files that are held above the
+    /// dock, or else what the pointer is on.
+    pub fn named(&self) -> Option<DockTarget> {
+        if self.holds_files {
+            self.opens_with().map(DockTarget::App)
+        } else {
+            self.hovered().filter(|_| !self.label_done)
+        }
+    }
+
     /// The target whose name is shown. An open popover speaks for itself.
     pub fn tooltip(&self) -> Option<DockTarget> {
-        let is_covered = self.popover.is_some() || self.menu_open || self.label_done;
+        let is_covered = self.popover.is_some() || self.menu_open;
         if self.phase() != DockPhase::Visible || is_covered {
             return None;
         }
-        self.hovered()
+        self.named()
     }
 
     pub fn click_action(&self, index: usize) -> Option<UiAction> {
@@ -364,7 +411,9 @@ impl DockState {
                 Some(Popover::AppMenu(item.key.clone()))
             }
             DockTarget::Launcher => Some(Popover::PowerMenu),
-            DockTarget::Tray | DockTarget::Controls | DockTarget::Clock => None,
+            DockTarget::Tray | DockTarget::Controls | DockTarget::Battery | DockTarget::Clock => {
+                None
+            }
         }
     }
 
@@ -418,6 +467,7 @@ impl DockState {
                 DockTarget::Launcher => Some(UiAction::Toggle(Popover::Launcher)),
                 DockTarget::Tray => Some(UiAction::OpenTray),
                 DockTarget::Controls => Some(UiAction::Toggle(Popover::ControlCenter)),
+                DockTarget::Battery => Some(UiAction::ToggleBattery),
                 DockTarget::Clock => Some(UiAction::Toggle(Popover::Calendar)),
             },
         }
@@ -444,22 +494,66 @@ impl DockState {
     }
 
     fn slot_at(&self, x: f32, rest_centers: &[f32]) -> usize {
-        rest_centers
-            .iter()
-            .take(self.pinned_count())
-            .filter(|center| x > **center)
-            .count()
+        let pinned = rest_centers.iter().take(self.pinned_count());
+        gap_at(x, pinned.copied())
     }
 
-    /// Tracks a file dragged in from Explorer. `None` ends it.
-    pub fn set_external_drop(&mut self, x: Option<f32>, rest_centers: &[f32]) -> Option<usize> {
-        self.drop_slot = x.map(|x| self.slot_at(x, rest_centers));
+    /// Follows files from another app that are held above the dock. Returns whether a
+    /// drop would do something else now.
+    pub fn hold_files(&mut self, intent: Option<DropIntent>) -> bool {
+        let app = match intent {
+            Some(DropIntent::OpenWith(index)) => self.items.get(index),
+            _ => None,
+        };
+        let opens_with = app.map(|app| (app.key.clone(), format!("Open with {}", app.name)));
+        let slot = match intent {
+            Some(DropIntent::Pin(slot)) => Some(slot),
+            _ => None,
+        };
+        self.set_files(true, opens_with, slot)
+    }
+
+    /// The files were dropped, or went away again. Returns whether there were any.
+    pub fn forget_files(&mut self) -> bool {
+        self.set_files(false, None, None)
+    }
+
+    fn set_files(
+        &mut self,
+        holds_files: bool,
+        opens_with: Option<(String, String)>,
+        slot: Option<usize>,
+    ) -> bool {
+        let is_new = (self.holds_files, self.drop_slot) != (holds_files, slot)
+            || self.opens_with != opens_with;
+        (self.holds_files, self.drop_slot) = (holds_files, slot);
+        self.opens_with = opens_with;
         self.sync_slide();
-        self.drop_slot
+        is_new
+    }
+
+    /// The app that would open the files that are held above the dock.
+    pub fn opens_with(&self) -> Option<usize> {
+        let (key, _) = self.opens_with.as_ref()?;
+        self.index_of(key)
     }
 
     pub fn popover(&self) -> Option<&Popover> {
         self.popover.as_ref()
+    }
+
+    /// The button that belongs to what is open. It is lit for as long.
+    pub fn opener(&self) -> Option<DockTarget> {
+        match self.popover.as_ref()?.button()? {
+            DockTarget::Controls if self.shows_battery => Some(DockTarget::Battery),
+            button => Some(button),
+        }
+    }
+
+    /// Whether the Control Center shows its page about the battery, which has a button of
+    /// its own on the dock. Returns whether that is new.
+    pub fn set_shows_battery(&mut self, shows_battery: bool) -> bool {
+        std::mem::replace(&mut self.shows_battery, shows_battery) != shows_battery
     }
 
     /// Key of the app whose live preview is open.
@@ -478,7 +572,8 @@ impl DockState {
             | Popover::Calendar
             | Popover::Launcher
             | Popover::PowerMenu
-            | Popover::Project => true,
+            | Popover::Project
+            | Popover::Clipboard => true,
         }
     }
 
@@ -514,10 +609,14 @@ impl DockState {
     pub fn is_dismissed_by(&self, target: Option<DockTarget>) -> bool {
         match &self.popover {
             None | Some(Popover::Preview(_)) => false,
-            Some(Popover::ControlCenter) => target != Some(DockTarget::Controls),
+            Some(Popover::ControlCenter) => {
+                !matches!(target, Some(DockTarget::Controls | DockTarget::Battery))
+            }
             Some(Popover::Calendar) => target != Some(DockTarget::Clock),
             Some(Popover::Launcher) => target != Some(DockTarget::Launcher),
-            Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => true,
+            Some(
+                Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project | Popover::Clipboard,
+            ) => true,
         }
     }
 
@@ -576,7 +675,7 @@ impl DockState {
         self.hovered = None;
         self.popover = None;
         self.press = None;
-        self.drop_slot = None;
+        self.forget_files();
     }
 
     pub fn pointer_entered(&mut self) {
@@ -606,7 +705,7 @@ impl DockState {
             || self.held
             || self.popover.is_some()
             || self.menu_open
-            || self.drop_slot.is_some()
+            || self.holds_files
             || self.dragging().is_some()
     }
 
@@ -680,7 +779,7 @@ fn same_key(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DockTarget::{App, Clock, Controls, Launcher, Tray};
+    use super::DockTarget::{App, Battery, Clock, Controls, Launcher, Tray};
     use super::*;
 
     fn pin(key: &str) -> PinnedApp {
@@ -883,7 +982,7 @@ mod tests {
         state.reconcile(&[pin("a")], &[], None);
         assert_eq!(state.hovered(), None);
         // The buttons are always there.
-        for target in [Launcher, Tray, Controls, Clock] {
+        for target in [Launcher, Tray, Controls, Battery, Clock] {
             assert!(state.set_hovered(Some(target)));
             state.reconcile(&[], &[], None);
             assert_eq!(state.hovered(), Some(target));
@@ -924,6 +1023,41 @@ mod tests {
     }
 
     #[test]
+    fn the_label_of_the_battery_says_how_it_is() {
+        let mut state = state(&["a"], &[], None);
+        assert!(state.set_battery_label("84% \u{b7} Charging".into()));
+        assert!(!state.set_battery_label("84% \u{b7} Charging".into()));
+        assert_eq!(state.label(Battery), "84% \u{b7} Charging");
+        assert_eq!(state.label(Controls), "Control Center");
+    }
+
+    /// The page about the battery has its own button on the dock.
+    #[test]
+    fn the_button_of_what_is_open_is_lit() {
+        let mut state = state(&["a"], &[window(1, "a")], None);
+        assert_eq!(state.opener(), None);
+        for (popover, button) in [
+            (preview("a"), None),
+            (Popover::Calendar, Some(Clock)),
+            (Popover::PowerMenu, Some(Launcher)),
+            (Popover::ControlCenter, Some(Controls)),
+        ] {
+            state.open(popover);
+            assert_eq!(state.opener(), button);
+        }
+        assert!(state.set_shows_battery(true));
+        assert!(!state.set_shows_battery(true), "that is not new");
+        assert_eq!(state.opener(), Some(Battery));
+        state.open(Popover::Calendar);
+        assert_eq!(state.opener(), Some(Clock));
+        state.open(Popover::ControlCenter);
+        assert!(state.set_shows_battery(false));
+        assert_eq!(state.opener(), Some(Controls));
+        state.close_popover();
+        assert_eq!(state.opener(), None);
+    }
+
+    #[test]
     fn the_preview_needs_windows_and_replaces_the_tooltip() {
         let mut state = state(&["a"], &[window(1, "b")], None);
         assert!(!state.open(preview("a")));
@@ -952,6 +1086,7 @@ mod tests {
             Popover::PowerMenu,
             Popover::AppMenu("a".into()),
             Popover::Project,
+            Popover::Clipboard,
         ] {
             assert!(state.open(next.clone()));
             assert_eq!(state.popover(), Some(&next));
@@ -970,6 +1105,7 @@ mod tests {
             (Popover::PowerMenu, Launcher),
             (Popover::AppMenu("a".into()), App(0)),
             (Popover::Project, Controls),
+            (Popover::Clipboard, App(0)), // It has no button at all.
         ] {
             let mut state = state(&["a"], &[], None);
             state.set_environment(false, true);
@@ -1008,7 +1144,7 @@ mod tests {
         assert_eq!(state.menu_of(Launcher), Some(Popover::PowerMenu));
         assert_eq!(state.menu_of(App(0)), Some(Popover::AppMenu("a".into())));
         assert_eq!(state.menu_of(App(1)), Some(Popover::AppMenu("b".into())));
-        for target in [Tray, Controls, Clock, App(2)] {
+        for target in [Tray, Controls, Battery, Clock, App(2)] {
             assert_eq!(state.menu_of(target), None);
         }
     }
@@ -1028,20 +1164,22 @@ mod tests {
     /// ends there. A press anywhere else on the dock closes it at once.
     #[test]
     fn a_press_closes_what_belongs_to_another_button() {
-        let all = [App(0), Launcher, Tray, Controls, Clock];
-        for (popover, button) in [
-            (Popover::ControlCenter, Some(Controls)),
-            (Popover::Calendar, Some(Clock)),
-            (Popover::Launcher, Some(Launcher)),
+        let all = [App(0), Launcher, Tray, Controls, Battery, Clock];
+        for (popover, buttons) in [
+            // The battery leads to one of its pages.
+            (Popover::ControlCenter, &[Controls, Battery] as &[_]),
+            (Popover::Calendar, &[Clock]),
+            (Popover::Launcher, &[Launcher]),
             // A left click on their icon means something else.
-            (Popover::PowerMenu, None),
-            (Popover::AppMenu("a".into()), None),
-            (Popover::Project, None),
+            (Popover::PowerMenu, &[]),
+            (Popover::AppMenu("a".into()), &[]),
+            (Popover::Project, &[]),
+            (Popover::Clipboard, &[]),
         ] {
             let mut state = state(&["a"], &[window(1, "a")], None);
             assert!(state.open(popover));
             for target in all.map(Some).into_iter().chain([None]) {
-                let stays = button.is_some() && target == button;
+                let stays = target.is_some_and(|target| buttons.contains(&target));
                 assert_eq!(state.is_dismissed_by(target), !stays, "{target:?}");
             }
         }
@@ -1107,6 +1245,7 @@ mod tests {
             (Launcher, UiAction::Toggle(Popover::Launcher)),
             (Tray, UiAction::OpenTray),
             (Controls, UiAction::Toggle(Popover::ControlCenter)),
+            (Battery, UiAction::ToggleBattery),
             (Clock, UiAction::Toggle(Popover::Calendar)),
         ] {
             state.press(target, 10.0);
@@ -1162,14 +1301,90 @@ mod tests {
     }
 
     #[test]
-    fn external_drops_choose_a_slot_among_pinned_icons() {
+    fn files_are_either_pinned_at_a_gap_or_opened_with_an_app() {
         let mut state = state(&["a", "b"], &[window(1, "c")], None);
-        let centers = &CENTERS[..3];
-        assert_eq!(state.set_external_drop(Some(0.0), centers), Some(0));
-        assert_eq!(state.set_external_drop(Some(60.0), centers), Some(1));
-        assert_eq!(state.set_external_drop(Some(900.0), centers), Some(2));
-        assert_eq!(state.drop_slot(), Some(2));
-        assert_eq!(state.set_external_drop(None, centers), None);
+        assert!(state.hold_files(Some(DropIntent::Pin(1))));
+        assert_eq!((state.drop_slot(), state.opens_with()), (Some(1), None));
+        assert_eq!(state.tooltip(), None);
+        assert!(!state.hold_files(Some(DropIntent::Pin(1))), "nothing new");
+
+        // An app that is only running opens files as well.
+        assert!(state.hold_files(Some(DropIntent::OpenWith(2))));
+        assert_eq!((state.drop_slot(), state.opens_with()), (None, Some(2)));
+        assert_eq!(state.tooltip(), Some(App(2)));
+        assert_eq!(state.label(App(2)), "Open with C");
+        assert_eq!(state.label(App(0)), "A");
+        assert!(!state.hold_files(Some(DropIntent::OpenWith(2))));
+
+        assert!(state.hold_files(None), "a document above a gap");
+        assert_eq!((state.drop_slot(), state.opens_with()), (None, None));
+        state.hold_files(Some(DropIntent::OpenWith(0)));
+        assert!(state.forget_files());
+        assert_eq!((state.opens_with(), state.tooltip()), (None, None));
+        assert_eq!(state.label(App(0)), "A");
+        assert!(!state.forget_files());
+    }
+
+    #[test]
+    fn the_app_that_would_open_the_files_stays_the_same_when_the_row_changes() {
+        let mut state = state(&["a"], &[window(1, "b"), window(2, "c")], None);
+        state.hold_files(Some(DropIntent::OpenWith(2)));
+        state.reconcile(&[pin("a")], &[window(2, "c")], None);
+        assert_eq!(state.opens_with(), Some(1));
+        assert_eq!(state.label(App(1)), "Open with C");
+        // It was closed, and nothing else takes the files instead.
+        state.reconcile(&[pin("a")], &[], None);
+        assert_eq!((state.opens_with(), state.tooltip()), (None, None));
+        state.hold_files(Some(DropIntent::OpenWith(7)));
+        assert_eq!(state.opens_with(), None);
+    }
+
+    #[test]
+    fn files_say_what_they_do_whatever_was_under_the_pointer_before() {
+        let mut state = state(&["a", "b"], &[], None);
+        state.set_hovered(Some(App(0)));
+        state.hold_files(None);
+        assert_eq!(state.tooltip(), None, "a name would only be in the way");
+        // The name of a button that was just clicked is hidden, but not this.
+        state.press(App(1), 74.0);
+        state.cancel_drag();
+        state.hold_files(Some(DropIntent::OpenWith(1)));
+        assert_eq!(state.tooltip(), Some(App(1)));
+    }
+
+    #[test]
+    fn a_hidden_dock_comes_up_for_files_that_it_cannot_take_yet() {
+        let mut state = state(&["a"], &[], None);
+        state.set_mode(VisibilityMode::AutoHide);
+        assert_eq!(state.phase(), DockPhase::AutoHidden);
+        state.hold_files(None);
+        assert_eq!(state.phase(), DockPhase::Visible);
+        state.forget_files();
+        assert_eq!(state.phase(), DockPhase::AutoHidden);
+        // Nothing comes up above a film.
+        state.hold_files(Some(DropIntent::OpenWith(0)));
+        state.set_environment(true, false);
+        assert_eq!(state.phase(), DockPhase::FullscreenHidden);
+        assert_eq!(state.opens_with(), None);
+    }
+
+    #[test]
+    fn only_programs_open_files() {
+        let document = PinnedApp {
+            exe_path: "C:\\links\\plan.lnk".into(),
+            ..shortcut("plan", "")
+        };
+        let packaged = PinnedApp {
+            exe_path: String::new(),
+            aumid: Some("Family_x!App".into()),
+            ..pin("store")
+        };
+        let mut state = DockState::new(VisibilityMode::AlwaysVisible);
+        let profile = shortcut("profile", "C:\\Browser.EXE");
+        let pins = [document, packaged, profile, pin("a")];
+        state.reconcile(&pins, &[window(1, "b")], None);
+        let opens: Vec<_> = state.items().iter().map(|item| item.opens_files).collect();
+        assert_eq!(opens, [false, true, true, true, true]);
     }
 
     #[test]

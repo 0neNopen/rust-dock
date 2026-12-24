@@ -7,14 +7,15 @@ use std::rc::Rc;
 use std::sync::Once;
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    SetWindowRgn, HRGN, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, RGN_DIFF, RGN_OR,
+    SetWindowRgn, HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    RGN_DIFF, RGN_OR,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -28,17 +29,19 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindow, KillTimer, LoadCursorW, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
-    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
-    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE,
-    WHEEL_DELTA, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, KillTimer, LoadCursorW, RegisterClassExW,
+    RegisterWindowMessageW, RemovePropW, SetCursor, SetForegroundWindow, SetPropW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE, RI_MOUSE_BUTTON_4_DOWN,
+    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE, WHEEL_DELTA, WM_ACTIVATE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMECHANGE,
     WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -59,6 +62,8 @@ pub const WM_SYSTEM_CHANGED: u32 = WM_APP + 4;
 pub const WM_WAVE_MOVED: u32 = WM_APP + 5;
 /// The Windows key was pressed while the dock replaces it.
 pub const WM_WIN_KEY: u32 = WM_APP + 6;
+/// `PixelProbe` has seen something new.
+pub const WM_PIXELS_SEEN: u32 = WM_APP + 7;
 
 pub const WIN_EVENT_WINDOWS: u32 = 1;
 pub const WIN_EVENT_FOREGROUND: u32 = 2;
@@ -67,6 +72,8 @@ pub const WIN_EVENT_TASKBAR: u32 = 8;
 pub const WIN_EVENT_FLYOUT: u32 = 16;
 
 const CLASS_NAME: PCWSTR = w!("RustDockOverlay");
+/// The shell looks for this property, see `ITaskbarList2::MarkFullscreenWindow`.
+const NOT_FULL_SCREEN: PCWSTR = w!("NonRudeHWND");
 
 /// Events from window procedures, drained by the app loop after each message.
 /// Queueing keeps window procedures free of re-entrant application state.
@@ -136,6 +143,17 @@ pub fn window_rect(window: HWND) -> Option<RectPx> {
 }
 
 pub fn primary_monitor() -> MonitorInfo {
+    // SAFETY: no preconditions. The origin is always on the primary monitor.
+    monitor_info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) })
+}
+
+/// The monitor that shows a pixel, or the one that is nearest to it.
+pub fn monitor_at((x, y): (i32, i32)) -> MonitorInfo {
+    // SAFETY: no preconditions.
+    monitor_info(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_info(monitor: HMONITOR) -> MonitorInfo {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -143,7 +161,6 @@ pub fn primary_monitor() -> MonitorInfo {
     let (mut dpi, mut dpi_y) = (96, 96);
     // SAFETY: all out pointers are valid. On failure the defaults remain.
     unsafe {
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let _ = GetMonitorInfoW(monitor, &mut info);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
     }
@@ -152,6 +169,19 @@ pub fn primary_monitor() -> MonitorInfo {
         work: rect_px(&info.rcWork),
         dpi,
     }
+}
+
+/// The smallest rectangle around all monitors.
+pub fn whole_screen() -> RectPx {
+    // SAFETY: no preconditions.
+    let [left, top, width, height] = [
+        SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+        SM_CXVIRTUALSCREEN,
+        SM_CYVIRTUALSCREEN,
+    ]
+    .map(|metric| unsafe { GetSystemMetrics(metric) });
+    RectPx::new(left, top, left + width, top + height)
 }
 
 /// Work area insets smaller than this are not a visible taskbar.
@@ -434,6 +464,16 @@ impl OverlayWindow {
         }
     }
 
+    /// Tells the shell that this is no app in full screen, whatever its size. Otherwise,
+    /// Windows would hold back notifications and lower the taskbar. Call it before the
+    /// window is shown.
+    pub fn is_no_full_screen_app(&self) {
+        // SAFETY: the window is alive while `self` is, which removes the property again.
+        unsafe {
+            let _ = SetPropW(self.hwnd, NOT_FULL_SCREEN, Some(HANDLE(1 as *mut c_void)));
+        }
+    }
+
     /// Puts the window back above other topmost windows, such as a taskbar that
     /// was just clicked.
     pub fn raise(&self) {
@@ -532,13 +572,14 @@ impl Drop for OverlayWindow {
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = RemovePropW(self.hwnd, NOT_FULL_SCREEN);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
     }
 }
 
-const TIMERS: [TimerId; 8] = [
+const TIMERS: [TimerId; 9] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
@@ -547,6 +588,7 @@ const TIMERS: [TimerId; 8] = [
     TimerId::Clock,
     TimerId::SaveConfig,
     TimerId::HideOsd,
+    TimerId::Backdrop,
 ];
 
 fn timer_code(timer: TimerId) -> usize {
@@ -809,6 +851,10 @@ unsafe extern "system" fn window_proc(
             push(AppEvent::ContextMenu(surface, x, y));
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR if surface == Surface::Eyedropper => {
+            SetCursor(LoadCursorW(None, IDC_CROSS).ok());
+            return LRESULT(1);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_INPUT => {
             if is_button_press(lparam) {
@@ -825,6 +871,8 @@ unsafe extern "system" fn window_proc(
         WM_ICONS_READY => push(AppEvent::IconsReady),
         WM_SYSTEM_CHANGED => push(AppEvent::SystemChanged),
         WM_WAVE_MOVED => push(AppEvent::WaveMoved),
+        WM_CLIPBOARDUPDATE => push(AppEvent::ClipboardChanged),
+        WM_PIXELS_SEEN => push(AppEvent::PixelsSeen),
         WM_HOTKEY => {
             if let Some(event) = hotkeys::event_of(wparam.0) {
                 push(event);

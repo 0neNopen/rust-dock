@@ -83,7 +83,7 @@ impl DeviceRow<'_> {
     }
 }
 
-impl Row for DeviceRow<'_> {
+impl Row<Control> for DeviceRow<'_> {
     fn height(&self, _: f32) -> f32 {
         ROW
     }
@@ -138,7 +138,7 @@ pub(super) fn rows<'a>(status: &SystemStatus, report: &'a Report) -> Rows<'a> {
             ..note(Symbol::Bluetooth, "No paired devices")
         },
         (Radio::On, Devices::Found(devices)) => {
-            let row = |device: &'a Device| -> Box<dyn Row + 'a> {
+            let row = |device: &'a Device| -> Box<dyn Row<Control> + 'a> {
                 let state = State::of(device, &report.activity);
                 Box::new(DeviceRow { device, state })
             };

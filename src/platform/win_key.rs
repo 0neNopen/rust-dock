@@ -2,7 +2,7 @@
 //!
 //! Windows has no other way for it than a hook that sees every key. So there is one only
 //! while the setting is on and nothing covers the screen, and it looks at nothing but the
-//! Windows key and the four letters that go with it. It stores no key and writes none down.
+//! Windows key and the five letters that go with it. It stores no key and writes none down.
 
 use std::cell::Cell;
 
@@ -11,7 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU, VK_P, VK_RWIN, VK_S,
-    VK_SHIFT, VK_X,
+    VK_SHIFT, VK_V, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
@@ -24,19 +24,36 @@ use super::window::WM_WIN_KEY;
 use super::worker::MessageThread;
 use crate::core::events::{AppEvent, WinKey, WindowId};
 
-/// What the dock has for a letter. The last one needs a Control Center.
-const LETTERS: [(VIRTUAL_KEY, WinKey); 4] = [
+/// What the dock has for a letter.
+const LETTERS: [(VIRTUAL_KEY, WinKey); 5] = [
     (VK_S, WinKey::Launcher),
     (VK_X, WinKey::PowerMenu),
     (VK_P, WinKey::Project),
     (VK_A, WinKey::ControlCenter),
+    (VK_V, WinKey::Clipboard),
 ];
 
-type Letters = &'static [(VIRTUAL_KEY, WinKey)];
+/// What the user can switch off in the dock. Its letter stays with Windows then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub control_center: bool,
+    pub clipboard: bool,
+}
 
-fn letters(has_center: bool) -> Letters {
-    let count = LETTERS.len() - usize::from(!has_center);
-    &LETTERS[..count]
+impl Offer {
+    fn has(self, opened: WinKey) -> bool {
+        match opened {
+            WinKey::ControlCenter => self.control_center,
+            WinKey::Clipboard => self.clipboard,
+            WinKey::Launcher | WinKey::PowerMenu | WinKey::Project => true,
+        }
+    }
+
+    /// The place of a letter in `LETTERS`.
+    fn letter(self, key: VIRTUAL_KEY) -> Option<usize> {
+        let mut letters = LETTERS.iter();
+        letters.position(|(letter, opened)| *letter == key && self.has(*opened))
+    }
 }
 
 /// A key that is held repeats itself more often than this, in milliseconds.
@@ -79,7 +96,7 @@ impl Watch {
     fn judge(
         &mut self,
         stroke: Stroke,
-        letters: Letters,
+        offer: Offer,
         is_held: impl Fn(VIRTUAL_KEY) -> bool,
     ) -> Verdict {
         let Stroke { key, is_down, time } = stroke;
@@ -99,7 +116,7 @@ impl Watch {
             }
             return Verdict::Pass;
         }
-        let index = letters.iter().position(|(letter, _)| *letter == key);
+        let index = offer.letter(key);
         if !is_down {
             let taken = index.and_then(|index| self.taken[index].take());
             return taken.map_or(Verdict::Pass, |_| Verdict::Swallow);
@@ -120,7 +137,7 @@ impl Watch {
             return Verdict::Pass;
         }
         self.taken[index] = Some(time);
-        Verdict::Open(letters[index].1)
+        Verdict::Open(LETTERS[index].1)
     }
 }
 
@@ -151,7 +168,7 @@ fn stroke_of(message: u32, key: &KBDLLHOOKSTRUCT) -> Option<Stroke> {
 struct Hooked {
     /// The dock.
     window: WindowId,
-    letters: Letters,
+    offer: Offer,
     watch: Watch,
 }
 
@@ -164,27 +181,27 @@ thread_local! {
 ///
 /// The hook has a thread of its own, because every key of the PC waits for it.
 pub struct WinKeyHook {
-    has_center: bool,
+    offer: Offer,
     _thread: MessageThread,
 }
 
 impl WinKeyHook {
-    /// `window` gets `WM_WIN_KEY`. Without a Control Center, Win+A stays with Windows.
-    pub fn start(window: WindowId, has_center: bool) -> Self {
+    /// `window` gets `WM_WIN_KEY`.
+    pub fn start(window: WindowId, offer: Offer) -> Self {
         let hooked = Hooked {
             window,
-            letters: letters(has_center),
+            offer,
             watch: Watch::default(),
         };
         let serve = move || serve(hooked);
         Self {
-            has_center,
+            offer,
             _thread: MessageThread::start("win-key", THREAD_PRIORITY_TIME_CRITICAL, serve),
         }
     }
 
-    pub fn has_center(&self) -> bool {
-        self.has_center
+    pub fn offer(&self) -> Offer {
+        self.offer
     }
 }
 
@@ -229,7 +246,7 @@ fn is_taken(stroke: Stroke) -> bool {
     };
     // SAFETY: no preconditions. The highest bit tells whether the key is down.
     let is_held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
-    let verdict = hooked.watch.judge(stroke, hooked.letters, is_held);
+    let verdict = hooked.watch.judge(stroke, hooked.offer, is_held);
     HOOKED.set(Some(hooked));
     let (opened, is_taken) = match verdict {
         Verdict::Pass => return false,
@@ -283,10 +300,15 @@ mod tests {
         }
     }
 
+    const EVERYTHING: Offer = Offer {
+        control_center: true,
+        clipboard: true,
+    };
+
     /// A keyboard, and behind the hook Windows with an app that somebody types into.
     struct Desk {
         watch: Watch,
-        letters: &'static [(VIRTUAL_KEY, WinKey)],
+        offer: Offer,
         time: u32,
         /// What Windows believes to be down. It does not know of a key that was taken.
         held: HashSet<u16>,
@@ -303,7 +325,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 watch: Watch::default(),
-                letters: &LETTERS,
+                offer: EVERYTHING,
                 time: u32::MAX - 100, // It starts again every 49 days.
                 held: HashSet::new(),
                 is_alone: false,
@@ -338,7 +360,7 @@ mod tests {
                 key => self.held.contains(&key.0),
             };
             let stroke = Stroke { key, is_down, time };
-            match self.watch.judge(stroke, self.letters, is_held) {
+            match self.watch.judge(stroke, self.offer, is_held) {
                 Verdict::Pass => {}
                 Verdict::Swallow => return,
                 Verdict::Open(opened) => {
@@ -403,12 +425,13 @@ mod tests {
     }
 
     #[test]
-    fn four_letters_open_what_the_dock_has_for_them() {
+    fn five_letters_open_what_the_dock_has_for_them() {
         for (letter, opened) in [
             ("S", WinKey::Launcher),
             ("X", WinKey::PowerMenu),
             ("P", WinKey::Project),
             ("A", WinKey::ControlCenter),
+            ("V", WinKey::Clipboard),
         ] {
             for strokes in [
                 "+Win +S -S -Win",
@@ -433,7 +456,7 @@ mod tests {
     fn every_other_shortcut_stays_with_windows() {
         let digits = ('0'..='9').map(String::from);
         let letters = ('B'..='Z')
-            .filter(|c| !"SXP".contains(*c))
+            .filter(|c| !"SXPV".contains(*c))
             .map(String::from);
         let others = ["Tab", "Left", "Space"].map(String::from);
         for key in digits.chain(letters).chain(others) {
@@ -453,7 +476,7 @@ mod tests {
     #[test]
     fn a_second_modifier_makes_it_a_shortcut_of_windows() {
         for modifier in ["Shift", "Ctrl", "Alt"] {
-            for letter in ["S", "X", "P", "A"] {
+            for letter in ["S", "X", "P", "A", "V"] {
                 let chord = format!("Win+{letter}");
                 for strokes in [
                     format!("+Win +{modifier} +{letter} -{letter} -{modifier} -Win"),
@@ -508,13 +531,34 @@ mod tests {
     }
 
     #[test]
-    fn without_a_control_center_win_a_stays_with_windows() {
-        let mut desk = Desk::new();
-        desk.letters = letters(false);
-        desk.play("+Win +A -A -Win +Win +S -S -Win");
-        assert_eq!(desk.did, ["Win+A"]);
-        assert_eq!(desk.opened, [WinKey::Launcher]);
-        assert_eq!(letters(true).len(), 4);
+    fn a_letter_stays_with_windows_if_the_dock_has_nothing_for_it() {
+        for (offer, letter) in [
+            (
+                Offer {
+                    control_center: false,
+                    ..EVERYTHING
+                },
+                'A',
+            ),
+            (
+                Offer {
+                    clipboard: false,
+                    ..EVERYTHING
+                },
+                'V',
+            ),
+        ] {
+            let mut desk = Desk::new();
+            desk.offer = offer;
+            desk.play(&format!(
+                "+Win +{letter} +{letter} -{letter} -Win +Win +S -S -Win"
+            ));
+            assert_eq!(desk.did, [format!("Win+{letter}"), format!("Win+{letter}")]);
+            assert_eq!(desk.opened, [WinKey::Launcher]);
+        }
+        for (letter, _) in LETTERS {
+            assert!(EVERYTHING.letter(letter).is_some());
+        }
     }
 
     #[test]
@@ -587,9 +631,13 @@ mod tests {
         let window = OverlayWindow::new(Surface::Dock, queue.clone()).unwrap();
         let (soon, moment) = (Duration::from_secs(5), Duration::from_millis(60));
         assert!(!is_seen_within(moment), "nobody has asked for one");
-        for has_center in [true, false] {
-            let hook = WinKeyHook::start(window_id(window.hwnd()), has_center);
-            assert_eq!(hook.has_center(), has_center);
+        let less = Offer {
+            clipboard: false,
+            ..EVERYTHING
+        };
+        for offer in [EVERYTHING, less] {
+            let hook = WinKeyHook::start(window_id(window.hwnd()), offer);
+            assert_eq!(hook.offer(), offer);
             assert!(is_seen_within(soon));
             let start = Instant::now();
             drop(hook);
@@ -597,7 +645,7 @@ mod tests {
             assert!(!is_seen_within(moment), "it is gone");
         }
         // Also if it goes before it was there.
-        drop(WinKeyHook::start(window_id(window.hwnd()), true));
+        drop(WinKeyHook::start(window_id(window.hwnd()), EVERYTHING));
         assert!(!is_seen_within(moment));
         // No key but the Windows key opens anything.
         let mut message = MSG::default();

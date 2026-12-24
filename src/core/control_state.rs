@@ -130,31 +130,6 @@ impl Handled {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Battery {
-    pub percent: u8,
-    pub plugged_in: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health {
-    Charging,
-    Good,
-    Low,
-    Critical,
-}
-
-impl Battery {
-    pub fn health(&self) -> Health {
-        match self.percent {
-            _ if self.plugged_in => Health::Charging,
-            0..15 => Health::Critical,
-            15..30 => Health::Low,
-            _ => Health::Good,
-        }
-    }
-}
-
 /// The state behind the Control Center and its island on the dock.
 ///
 /// A change is visible at once, long before Windows has carried it out. It stays
@@ -166,7 +141,6 @@ pub struct ControlState {
     /// Unfinished changes with their numbers, in order.
     pending: Vec<(u64, Change)>,
     shown: SystemStatus,
-    battery: Option<Battery>,
 }
 
 impl ControlState {
@@ -174,16 +148,8 @@ impl ControlState {
         &self.shown
     }
 
-    pub fn battery(&self) -> Option<Battery> {
-        self.battery
-    }
-
-    /// Returns whether something looks different now, like all functions below.
-    pub fn set_battery(&mut self, battery: Option<Battery>) -> bool {
-        std::mem::replace(&mut self.battery, battery) != battery
-    }
-
-    /// Shows a change that was sent with the given number.
+    /// Shows a change that was sent with the given number. Returns whether something looks
+    /// different now, like the function below.
     pub fn request(&mut self, number: u64, change: Change) -> bool {
         // It replaces an older one of its kind.
         self.pending
@@ -393,34 +359,10 @@ mod tests {
     }
 
     #[test]
-    fn the_battery_warns_before_it_is_empty() {
-        let battery = |percent, plugged_in| Battery {
-            percent,
-            plugged_in,
-        };
-        let health = |percent| battery(percent, false).health();
-        assert_eq!(health(100), Health::Good);
-        assert_eq!(health(30), Health::Good);
-        assert_eq!(health(29), Health::Low);
-        assert_eq!(health(15), Health::Low);
-        assert_eq!(health(14), Health::Critical);
-        for percent in [0, 14, 29, 100] {
-            assert_eq!(battery(percent, true).health(), Health::Charging);
-        }
-    }
-
-    #[test]
     fn only_visible_differences_cause_a_redraw() {
         let mut state = state();
         assert!(!state.update(system(), Handled::default()));
         assert!(!state.request(1, Change::Volume(0.4)), "already there");
         assert!(state.request(2, Change::Volume(0.41)));
-        let battery = Battery {
-            percent: 50,
-            plugged_in: false,
-        };
-        assert!(state.set_battery(Some(battery)));
-        assert!(!state.set_battery(Some(battery)));
-        assert!(state.set_battery(None));
     }
 }

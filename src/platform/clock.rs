@@ -13,6 +13,8 @@ use crate::core::calendar::{Date, LocalTime};
 /// in the language of the user's region.
 pub const SHORT_DATE: &str = "d MMM";
 pub const FULL_DATE: &str = "dddd, d MMM yyyy";
+/// The same in two lines.
+pub const FULL_DATE_PARTS: [&str; 2] = ["dddd", "d MMM yyyy"];
 pub const MONTH: &str = "MMMM yyyy";
 
 pub fn now() -> LocalTime {

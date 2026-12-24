@@ -28,9 +28,6 @@ pub const GRID: f32 = 24.0;
 
 pub use crate::core::symbol::Symbol;
 
-/// The inside of `Symbol::Battery` on the grid: left, top, width and height.
-pub const BATTERY_CELL: [f32; 4] = [4.5, 9.5, 12.5, 5.0];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pen {
     Line,
@@ -127,6 +124,15 @@ impl Symbol {
             )],
             Self::Battery => vec![(Line, "R 2.5 7.5 16.5 9 2.8 M 21.6 10.8 V 13.2")],
             Self::Bolt => vec![(Fill, "M 13.2 3 L 6.4 13.2 H 11.2 L 10.4 21 L 17.6 10.4 H 12.6 Z")],
+            Self::Leaf => vec![(
+                Line,
+                "M 6.4 17.6 V 12 A 7.6 7.6 0 0 1 14 4.4 H 19.6 V 10 A 7.6 7.6 0 0 1 12 17.6 Z \
+                 M 3.6 20.4 L 13.2 10.8",
+            )],
+            Self::LeafBadge => vec![
+                (Fill, "M 6.4 17.6 V 12 A 7.6 7.6 0 0 1 14 4.4 H 19.6 V 10 A 7.6 7.6 0 0 1 12 17.6 Z"),
+                (Line, "M 3.6 20.4 L 8 16"),
+            ],
             Self::Sliders => vec![(
                 Line,
                 "M 3.2 7.4 H 12.6 O 15.4 7.4 2.8 M 18.2 7.4 H 20.8 \
@@ -389,6 +395,19 @@ impl Symbol {
                 "M 4.4 8.3 A 8.4 8.4 0 1 1 3.7 13.2 M 3.6 4 V 8.4 H 8 M 12 7.6 \
                  V 12.4 L 15.2 14.2",
             )],
+            Self::Eyedropper => vec![(
+                Line,
+                "M 11.31 9.36 L 5.34 15.34 A 2.35 2.35 0 0 0 8.66 18.66 L 14.64 12.69 \
+                 M 5.34 18.66 L 3.78 20.22 M 9.3 7.35 L 16.65 14.7 \
+                 M 10.85 8.9 L 15.66 4.1 A 3 3 0 0 1 19.9 8.34 L 15.1 13.15",
+            )],
+            Self::Pushpin(is_set) => vec![
+                (
+                    if is_set { Fill } else { Line },
+                    "M 8.6 3.4 H 15.4 V 9.6 L 18.2 14 H 5.8 L 8.6 9.6 Z",
+                ),
+                (Line, "M 7.4 3.4 H 16.6 M 5.8 14 H 18.2 M 12 14 V 20.8"),
+            ],
             Self::Clipboard => vec![(
                 Line,
                 "M 8.8 4.6 H 7.6 A 2.6 2.6 0 0 0 5 7.2 V 18.4 \
@@ -700,7 +719,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 98] = [
+    pub(crate) const ALL: [Symbol; 103] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -717,6 +736,8 @@ pub(crate) mod tests {
         Symbol::Brightness,
         Symbol::Battery,
         Symbol::Bolt,
+        Symbol::Leaf,
+        Symbol::LeafBadge,
         Symbol::Sliders,
         Symbol::Screenshot,
         Symbol::Settings,
@@ -778,6 +799,9 @@ pub(crate) mod tests {
         Symbol::Wrench,
         Symbol::History,
         Symbol::Clipboard,
+        Symbol::Eyedropper,
+        Symbol::Pushpin(false),
+        Symbol::Pushpin(true),
         Symbol::Info,
         Symbol::Update,
         Symbol::List,

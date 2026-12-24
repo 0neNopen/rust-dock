@@ -1,6 +1,7 @@
-//! Pinning apps by dropping `.exe` and `.lnk` files from Explorer.
+//! Files from Explorer that are dropped on the dock: on an app, which opens them, or
+//! beside one, where `.exe` and `.lnk` files are pinned.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -24,10 +25,11 @@ use windows::Win32::UI::Shell::{DragQueryFileW, IShellLinkW, ShellLink, HDROP};
 use super::from_wide;
 use super::win_tracker::{lookup_app_name, take_shell_string};
 use super::window::EventQueue;
+use crate::core::drop_map::{DropIntent, DropMap, Payload};
 use crate::core::events::AppEvent;
 use crate::dock_store::{app_key, PinnedApp};
 
-fn has_extension(path: &Path, extension: &str) -> bool {
+pub(super) fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(extension))
 }
@@ -38,11 +40,22 @@ pub fn is_pinnable(path: &Path) -> bool {
 
 /// The effect to report, limited to what the source allows. Never a move: the
 /// source would delete the user's file.
-pub fn choose_effect(allowed: DROPEFFECT, pinnable: bool) -> DROPEFFECT {
+pub fn choose_effect(allowed: DROPEFFECT) -> DROPEFFECT {
     [DROPEFFECT_LINK, DROPEFFECT_COPY]
         .into_iter()
-        .find(|effect| pinnable && allowed.contains(*effect))
+        .find(|effect| allowed.contains(*effect))
         .unwrap_or(DROPEFFECT_NONE)
+}
+
+/// What can be done with these files.
+pub fn payload_of(files: &[PathBuf]) -> Payload {
+    if files.is_empty() {
+        Payload::Nothing
+    } else if files.iter().any(|file| is_pinnable(file)) {
+        Payload::Apps
+    } else {
+        Payload::Documents
+    }
 }
 
 /// Turns a dropped file into a pinned app. Requires COM on this thread.
@@ -159,7 +172,7 @@ pub(super) fn read_shortcut(path: &Path) -> Result<Shortcut> {
     }
 }
 
-/// The pinnable files in a drag operation.
+/// The files and folders in a drag operation.
 fn dropped_files(data: &IDataObject) -> Vec<PathBuf> {
     let format = FORMATETC {
         cfFormat: CF_HDROP.0,
@@ -188,7 +201,6 @@ fn dropped_files(data: &IDataObject) -> Vec<PathBuf> {
                 (DragQueryFileW(drop, index, Some(&mut buffer)) != 0)
                     .then(|| PathBuf::from(from_wide(&buffer)))
             })
-            .filter(|path| is_pinnable(path))
             .collect();
         ReleaseStgMedium(&mut medium);
         files
@@ -199,11 +211,13 @@ fn dropped_files(data: &IDataObject) -> Vec<PathBuf> {
 struct DropTarget {
     window: HWND,
     queue: Rc<EventQueue>,
-    pinnable: Cell<bool>,
+    /// OLE wants an answer at once, so the dock says beforehand where its apps are.
+    map: Rc<RefCell<DropMap>>,
+    payload: Cell<Payload>,
 }
 
 impl DropTarget_Impl {
-    fn client_x(&self, point: &POINTL) -> i32 {
+    fn client_point(&self, point: &POINTL) -> POINT {
         let mut point = POINT {
             x: point.x,
             y: point.y,
@@ -212,29 +226,35 @@ impl DropTarget_Impl {
         unsafe {
             let _ = ScreenToClient(self.window, &mut point);
         }
-        point.x
+        point
     }
 
-    /// Reports the drag position and the resulting effect.
+    /// What a drop would do at this point. Replaces the effects that the source allows
+    /// with the one that applies.
+    ///
+    /// # Safety
+    /// `effect` must be null or valid.
+    unsafe fn answer(&self, point: &POINTL, effect: *mut DROPEFFECT) -> Option<DropIntent> {
+        let effect = effect.as_mut()?;
+        let POINT { x, y } = self.client_point(point);
+        let intent = self.map.borrow().intent(x, y, self.payload.get());
+        *effect = match intent {
+            Some(_) => choose_effect(*effect),
+            None => DROPEFFECT_NONE,
+        };
+        intent.filter(|_| *effect != DROPEFFECT_NONE)
+    }
+
+    /// Also tells the dock. It has to come up for files that it cannot take where they
+    /// are, or the way to its icons would be closed.
     ///
     /// # Safety
     /// `effect` must be null or valid.
     unsafe fn hover(&self, point: &POINTL, effect: *mut DROPEFFECT) {
-        if self.answer(effect) != DROPEFFECT_NONE {
-            self.queue.push(AppEvent::DropHover(self.client_x(point)));
+        let intent = self.answer(point, effect);
+        if self.payload.get() != Payload::Nothing {
+            self.queue.push(AppEvent::DropHover(intent));
         }
-    }
-
-    /// Replaces the effects that the source allows with the one that applies.
-    ///
-    /// # Safety
-    /// `effect` must be null or valid.
-    unsafe fn answer(&self, effect: *mut DROPEFFECT) -> DROPEFFECT {
-        let Some(effect) = effect.as_mut() else {
-            return DROPEFFECT_NONE;
-        };
-        *effect = choose_effect(*effect, self.pinnable.get());
-        *effect
     }
 }
 
@@ -246,8 +266,8 @@ impl IDropTarget_Impl for DropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let pinnable = data.as_ref().is_some_and(|d| !dropped_files(d).is_empty());
-        self.pinnable.set(pinnable);
+        let files = data.as_ref().map(dropped_files).unwrap_or_default();
+        self.payload.set(payload_of(&files));
         // SAFETY: OLE passes a valid effect pointer.
         unsafe { self.hover(point, effect) };
         Ok(())
@@ -277,10 +297,9 @@ impl IDropTarget_Impl for DropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         // SAFETY: OLE passes a valid effect pointer.
-        unsafe { self.answer(effect) };
+        let intent = unsafe { self.answer(point, effect) };
         let files = data.as_ref().map(dropped_files).unwrap_or_default();
-        self.queue
-            .push(AppEvent::Dropped(files, self.client_x(point)));
+        self.queue.push(AppEvent::Dropped(files, intent));
         Ok(())
     }
 }
@@ -293,11 +312,12 @@ pub struct DropRegistration {
 impl DropRegistration {
     /// Requires `OleInitialize` on this thread. The window must outlive the
     /// registration.
-    pub fn new(window: HWND, queue: Rc<EventQueue>) -> Result<Self> {
+    pub fn new(window: HWND, queue: Rc<EventQueue>, map: Rc<RefCell<DropMap>>) -> Result<Self> {
         let target: IDropTarget = DropTarget {
             window,
             queue,
-            pinnable: Cell::new(false),
+            map,
+            payload: Cell::default(),
         }
         .into();
         // SAFETY: OLE holds its own reference to the target until it is revoked.
@@ -316,7 +336,7 @@ impl Drop for DropRegistration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows::Win32::System::Ole::DROPEFFECT_MOVE;
 
@@ -344,13 +364,74 @@ mod tests {
     #[test]
     fn the_effect_respects_the_source_mask_and_never_moves() {
         let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        assert_eq!(choose_effect(all, true), DROPEFFECT_LINK);
-        assert_eq!(
-            choose_effect(DROPEFFECT_COPY | DROPEFFECT_MOVE, true),
-            DROPEFFECT_COPY
-        );
-        assert_eq!(choose_effect(DROPEFFECT_MOVE, true), DROPEFFECT_NONE);
-        assert_eq!(choose_effect(all, false), DROPEFFECT_NONE);
+        assert_eq!(choose_effect(all), DROPEFFECT_LINK);
+        let without_link = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        assert_eq!(choose_effect(without_link), DROPEFFECT_COPY);
+        assert_eq!(choose_effect(DROPEFFECT_MOVE), DROPEFFECT_NONE);
+    }
+
+    #[test]
+    fn one_program_among_the_files_is_enough_to_pin_something() {
+        let payload = |files: &[&str]| {
+            let files: Vec<_> = files.iter().map(PathBuf::from).collect();
+            payload_of(&files)
+        };
+        assert_eq!(payload(&[]), Payload::Nothing);
+        assert_eq!(payload(&["C:\\a.pdf", "C:\\folder"]), Payload::Documents);
+        assert_eq!(payload(&["C:\\a.pdf", "C:\\b.LNK"]), Payload::Apps);
+    }
+
+    /// The real drop target, without a mouse.
+    #[test]
+    fn the_source_learns_at_once_what_a_drop_would_do() {
+        use crate::core::drop_map::DropApp;
+        use crate::core::events::Surface;
+        use crate::core::geometry::RectPx;
+        use crate::platform::window::OverlayWindow;
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let queue = Rc::<EventQueue>::default();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let app = DropApp {
+            area: RectPx::new(100, 0, 140, 50),
+            opens_files: true,
+        };
+        let map = DropMap {
+            apps: vec![app],
+            pinned: 1,
+        };
+        let target: windows::core::ComObject<DropTarget> = DropTarget {
+            window: window.hwnd(),
+            queue: queue.clone(),
+            map: Rc::new(RefCell::new(map)),
+            payload: Cell::new(Payload::Documents),
+        }
+        .into();
+        let mut origin = POINT::default();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(window.hwnd(), &mut origin);
+        }
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let hover = |x: i32, allowed: DROPEFFECT| {
+            let point = POINTL {
+                x: origin.x + x,
+                y: origin.y + 20,
+            };
+            let mut effect = allowed;
+            unsafe { target.hover(&point, &mut effect) };
+            (effect, queue.pop())
+        };
+        let opens = Some(DropIntent::OpenWith(0));
+        let told = |intent| Some(AppEvent::DropHover(intent));
+        assert_eq!(hover(120, all), (DROPEFFECT_LINK, told(opens)));
+        assert_eq!(hover(80, all), (DROPEFFECT_NONE, told(None)), "beside it");
+        assert_eq!(hover(120, DROPEFFECT_MOVE), (DROPEFFECT_NONE, told(None)));
+        target.payload.set(Payload::Apps);
+        let pins = Some(DropIntent::Pin(0));
+        assert_eq!(hover(80, all), (DROPEFFECT_LINK, told(pins)));
+        // Text is none of our business, and brings up no dock.
+        target.payload.set(Payload::Nothing);
+        assert_eq!(hover(120, all), (DROPEFFECT_NONE, None));
     }
 
     #[test]
@@ -454,7 +535,11 @@ mod tests {
         assert_eq!(app.id, "c:\\links\\app.lnk");
     }
 
-    fn create_shortcut(path: &Path, target: &str, args: &str) -> windows::core::Result<()> {
+    pub(in crate::platform) fn create_shortcut(
+        path: &Path,
+        target: &str,
+        args: &str,
+    ) -> windows::core::Result<()> {
         use windows::core::{Interface, HSTRING};
         use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};

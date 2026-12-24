@@ -20,13 +20,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
     ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY,
+    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -70,14 +72,16 @@ use windows::UI::Composition::{
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::config::Config;
-use crate::core::dock_state::{DockState, DockTarget, Popover};
+use crate::core::dock_state::{DockState, DockTarget};
 use crate::core::geometry::RectF;
+use crate::core::power_state::Power;
 use crate::core::spectrum::Ripple;
 use crate::platform::icons::IconImage;
 use crate::platform::window::EventQueue;
 use crate::ui::dock_layout::DockLayoutSnapshot;
 use crate::ui::glass_effect::{Frost, FrostBrush};
 use crate::ui::icons_vec::{Glyphs, Symbol, DIM, GRID};
+use crate::ui::painter::Painter;
 use crate::ui::shadow::PaneShadow;
 use crate::ui::theme::{self, ColorRgba, GlassStyle, Ink, Layer};
 use crate::ui::wave;
@@ -567,6 +571,8 @@ pub enum TextStyle {
     /// The same, in a small popover.
     Page,
     Headline,
+    /// A number on the cards of the flip clock.
+    Flip,
     /// The two lines of the clock on the dock.
     Time,
     Date,
@@ -584,6 +590,7 @@ impl TextStyle {
             Self::Title => theme::FONT_SIZE_TITLE,
             Self::Page => theme::FONT_SIZE_PAGE,
             Self::Headline => theme::FONT_SIZE_HEADLINE,
+            Self::Flip => theme::FONT_SIZE_FLIP,
             Self::Time => theme::FONT_SIZE_TIME,
             Self::Date => theme::FONT_SIZE_DATE,
             Self::Input => theme::FONT_SIZE_INPUT,
@@ -597,6 +604,9 @@ impl TextStyle {
 pub struct IslandContent {
     /// Wi-Fi, volume and the Control Center.
     pub controls: [Symbol; 3],
+    pub power: Power,
+    /// The battery has its percentage beside it.
+    pub shows_percent: bool,
     pub time: String,
     pub date: String,
 }
@@ -742,6 +752,8 @@ pub struct Renderer {
     fonts: Fonts,
     gpu: Gpu,
     style: GlassStyle,
+    /// See `set_dark_ink`.
+    dark: f32,
     /// See `set_waiting`.
     waits: bool,
     transparency: bool,
@@ -770,6 +782,7 @@ impl Renderer {
             fonts: Fonts::new()?,
             gpu: Gpu::new()?,
             style: GlassStyle::of(&Config::default()),
+            dark: 0.0,
             waits: true,
             transparency: transparency_enabled(),
             frost: Frost::new(&compositor)
@@ -790,9 +803,25 @@ impl Renderer {
         &self.style
     }
 
+    /// How dark the light behind the glass wants the ink of what is drawn next, from 0
+    /// to 1. Each window has its own light.
+    pub fn set_dark_ink(&mut self, dark: f32) {
+        self.dark = dark;
+    }
+
+    /// Whether the ink depends on the light behind the glass.
+    pub fn follows_light(&self) -> bool {
+        self.style.follows_light(self.is_clear())
+    }
+
     /// The ink on everything that shows the desktop.
     pub fn ink(&self) -> Ink {
-        self.style.ink(self.transparency && self.frost.is_some())
+        self.style.ink(self.is_clear(), self.dark)
+    }
+
+    /// Whether glass shows the desktop at all.
+    fn is_clear(&self) -> bool {
+        self.transparency && self.frost.is_some()
     }
 
     /// Every window that is drawn waits for the display. Where several are drawn for
@@ -999,7 +1028,7 @@ impl Renderer {
         paint: impl FnOnce(&mut Canvas),
     ) -> Result<()> {
         self.place_glass(surface, glass)?;
-        let ink = self.style.ink(self.is_blurred(surface));
+        let ink = self.style.ink(self.is_blurred(surface), self.dark);
         let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
         self.paint(swap, surface.dpi, ink, scale, paint)?;
         swap.present(self.waits)
@@ -1235,7 +1264,7 @@ impl Renderer {
         glass.extend(tooltip);
         let hovered = state.hovered().filter(|_| state.dragging().is_none());
         // A button is lit as long as what it opened.
-        let opener = state.popover().and_then(Popover::button);
+        let opener = state.opener();
         let is_lit = |target| hovered == Some(target) || opener == Some(target);
         self.render(surface, &glass, s, |canvas| {
             let ink = canvas.ink();
@@ -1274,12 +1303,19 @@ impl Renderer {
                         canvas.text(&island.time, &time, TextStyle::Time, center, ink.primary);
                         canvas.text(&island.date, &date, TextStyle::Date, center, ink.quiet);
                     }
+                    (DockTarget::Battery, [room]) => {
+                        let mut painter = Painter::new(canvas);
+                        painter.battery_with_text(room, &island.power, island.shows_percent);
+                    }
                     (_, icons) => {
                         for (icon, control) in icons.iter().zip(island.controls) {
                             symbol(canvas, control, icon);
                         }
                     }
                 }
+            }
+            if let Some(ring) = &layout.drop_ring {
+                canvas.ring(&place_icon(ring));
             }
             for (index, item) in state.items().iter().enumerate() {
                 let being_dragged = layout.drag_icon.is_some_and(|(i, _)| i == index);
@@ -1481,13 +1517,18 @@ impl Canvas<'_> {
 
     /// The optics of a glass pane: its sheen and its rim.
     pub fn glass(&self, glass: &Glass) {
-        let (rect, sheen) = (&glass.rect, &self.gpu.sheen);
-        let shape = inset_shape(rect, glass.radius, 0.0);
+        self.sheen(&glass.rect, glass.radius);
+        self.rim(&glass.rect, glass.radius, glass.rim);
+    }
+
+    /// Only the light that falls on glass, without its rim.
+    pub fn sheen(&self, rect: &RectF, radius: f32) {
+        let sheen = &self.gpu.sheen;
+        let shape = inset_shape(rect, radius, 0.0);
         unsafe {
             stretch(sheen, rect);
             self.gpu.context.FillRoundedRectangle(&shape, sheen);
         }
-        self.rim(rect, glass.radius, glass.rim);
     }
 
     /// The edge of glass. It is dark outside. Inside of that it catches light at the
@@ -1581,6 +1622,81 @@ impl Canvas<'_> {
         self.fill(rect, radius, color);
     }
 
+    /// The ring around an app that would open the files above it, like the rim of a lens.
+    pub fn ring(&self, rect: &RectF) {
+        let (radius, width) = (theme::DROP_RING_RADIUS, theme::DROP_RING_WIDTH);
+        let (radius, width) = (radius * self.scale, width * self.scale);
+        let film = self.ink.film;
+        self.fill(
+            rect,
+            radius,
+            film.with_alpha(film.a * theme::DROP_RING_FILM),
+        );
+        let spread = theme::MARK_SHADOW_SPREAD;
+        let below = self.ink.shadow(theme::MARK_SHADOW);
+        let shadow = rect.inset(-spread, -spread);
+        self.outline(&shadow, radius + spread, width + 2.0 * spread, below);
+        let ink = self.ink.primary;
+        // Light shines, but a dark line of the same strength would be a thick outline.
+        let strength = ink.a * (0.6 + 0.4 * ink.luminance());
+        let light = theme::DROP_RING.map(|share| ink.with_alpha(strength * share));
+        // It is seen so rarely that nobody keeps a brush for it.
+        let Ok(light) = (unsafe { Gpu::vertical_gradient(&self.gpu.context, light) }) else {
+            return;
+        };
+        let shape = inset_shape(rect, radius, width / 2.0);
+        unsafe {
+            stretch(&light, rect);
+            let context = &self.gpu.context;
+            context.DrawRoundedRectangle(&shape, &light, width, None);
+        }
+    }
+
+    /// A few pixels as large squares in a round window, `side` of them in each row. What
+    /// is transparent there stays open.
+    pub fn magnified(&self, pixels: &[[u8; 4]], side: u32, disc: &RectF) {
+        let zoom = disc.w / side as f32;
+        let is_square = pixels.len() == side as usize * side as usize;
+        if !is_square || zoom <= 0.0 {
+            return;
+        }
+        let size = D2D_SIZE_U {
+            width: side,
+            height: side,
+        };
+        let look = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+        };
+        let place = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0,
+            transform: Matrix3x2 {
+                M11: zoom,
+                M12: 0.0,
+                M21: 0.0,
+                M22: zoom,
+                M31: disc.x,
+                M32: disc.y,
+            },
+        };
+        let (context, properties) = (
+            &self.gpu.context,
+            bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_NONE),
+        );
+        // The rows are as long as the bitmap needs them.
+        let brush = unsafe {
+            context
+                .CreateBitmap(size, Some(pixels.as_ptr().cast()), side * 4, &properties)
+                .and_then(|bitmap| context.CreateBitmapBrush(&bitmap, Some(&look), Some(&place)))
+        };
+        // Without memory for a few pixels, there is nothing to see in the window.
+        if let Ok(brush) = brush {
+            let shape = inset_shape(disc, disc.w / 2.0, 0.0);
+            unsafe { context.FillRoundedRectangle(&shape, &brush) };
+        }
+    }
+
     /// A shallow recess in the glass, for something that is off or empty.
     pub fn recess(&self, rect: &RectF, radius: f32) {
         self.fill(rect, radius, self.ink.film);
@@ -1640,6 +1756,16 @@ impl Canvas<'_> {
                 .context
                 .DrawRoundedRectangle(&shape, self.solid(color), width, None);
         }
+    }
+
+    /// The same line on the glass, above its shadow.
+    pub fn case(&self, rect: &RectF, radius: f32, width: f32, color: ColorRgba) {
+        let spread = theme::MARK_SHADOW_SPREAD;
+        let shadow = RectF::new(rect.x, rect.y + spread / 2.0, rect.w, rect.h);
+        let shadow = shadow.inset(-spread, -spread);
+        let below = self.ink.shadow(theme::SYMBOL_SHADOW * color.a);
+        self.outline(&shadow, radius + spread, width + 2.0 * spread, below);
+        self.outline(rect, radius, width, color);
     }
 
     /// A close cross with round caps, above its shadow.
@@ -1731,6 +1857,49 @@ impl Canvas<'_> {
             draw(fill, pen / 2.0, color); // rounds the corners
         }
         unsafe { context.SetTransform(&self.place) };
+    }
+
+    /// Takes away what was drawn where a symbol goes, and a margin around it. The glass
+    /// shows there again.
+    pub fn cut_out(&self, symbol: Symbol, rect: &RectF, margin: f32) {
+        let Ok(glyph) = self.gpu.glyphs.get(symbol) else {
+            return;
+        };
+        let context = &self.gpu.context;
+        let unit = rect.w / GRID;
+        let on_grid = Matrix3x2 {
+            M11: unit,
+            M12: 0.0,
+            M21: 0.0,
+            M22: unit,
+            M31: rect.x,
+            M32: rect.y,
+        };
+        let pen = (theme::SYMBOL_STROKE * self.scale + 2.0 * margin) / unit;
+        self.take_away(|nothing| unsafe {
+            context.SetTransform(&(on_grid * self.place));
+            context.DrawGeometry(&glyph.lit, nothing, pen, &self.gpu.round_stroke);
+            if let Some(fill) = &glyph.fill {
+                context.FillGeometry(fill, nothing, None);
+            }
+            context.SetTransform(&self.place);
+        });
+    }
+
+    /// The same for a rectangle.
+    pub fn erase(&self, rect: &RectF, radius: f32) {
+        let shape = inset_shape(rect, radius, 0.0);
+        self.take_away(|nothing| unsafe {
+            self.gpu.context.FillRoundedRectangle(&shape, nothing);
+        });
+    }
+
+    /// What is drawn with this brush leaves nothing behind.
+    fn take_away(&self, draw: impl FnOnce(&ID2D1SolidColorBrush)) {
+        let context = &self.gpu.context;
+        unsafe { context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY) };
+        draw(self.solid(ColorRgba::hex(0x000000, 0.0)));
+        unsafe { context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER) };
     }
 
     /// One line of text above its shadow, which fades with it.
@@ -1879,9 +2048,10 @@ pub(crate) mod tests {
     use crate::core::dock_state::RunningWindow;
     use crate::core::events::Surface;
     use crate::core::geometry::RectPx;
+    use crate::core::power_state::Battery;
     use crate::platform::window::{EventQueue, OverlayWindow};
     use crate::platform::{live_test_lock, OleGuard};
-    use crate::ui::dock_layout::{compute_dock_layout, DockFrame};
+    use crate::ui::dock_layout::{compute_dock_layout, DockFrame, IslandRoom};
     use crate::ui::theme::Layers;
     use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_MAP_OPTIONS_READ};
     use windows::Win32::Graphics::Dxgi::{
@@ -1940,7 +2110,7 @@ pub(crate) mod tests {
             scale: f32,
             paint: impl FnOnce(&mut Canvas),
         ) -> Result<()> {
-            let ink = self.style.ink(self.is_blurred(surface));
+            let ink = self.style.ink(self.is_blurred(surface), self.dark);
             let swap = surface.swap.as_ref().unwrap();
             self.paint(swap, surface.dpi, ink, scale, paint)
         }
@@ -2030,12 +2200,26 @@ pub(crate) mod tests {
         assert!(renderer.has_icon("app1") && renderer.has_icon("app2"));
         assert!(!renderer.has_icon("app3"));
 
+        let room = IslandRoom {
+            clock: 40.0,
+            battery: Some(64.0),
+        };
         let dock = DockFrame {
             scale: 1.0,
-            ..DockFrame::of(&Config::default(), false, 40.0)
+            ..DockFrame::of(&Config::default(), false, room)
         };
         let content = IslandContent {
             controls: [Symbol::Wifi(3), Symbol::Volume(2), Symbol::Sliders],
+            power: Power {
+                battery: Some(Battery {
+                    percent: 84,
+                    plugged_in: true,
+                    is_charging: true,
+                    seconds_left: None,
+                }),
+                is_saving: true,
+            },
+            shows_percent: true,
             time: "20:42".into(),
             date: "23 Dec".into(),
         };
@@ -2052,9 +2236,10 @@ pub(crate) mod tests {
                 None,
                 Some(DockTarget::App(0)),
                 Some(DockTarget::Launcher),
+                Some(DockTarget::Battery),
                 Some(DockTarget::Clock),
             ];
-            for (hovered, opacity) in hovered.into_iter().zip([0.0, 0.0, 0.06, 0.06]) {
+            for (hovered, opacity) in hovered.into_iter().zip([0.0, 0.0, 0.06, 0.06, 0.06]) {
                 renderer.set_style(GlassStyle {
                     tint: theme::GLASS_TINT_DARK.with_alpha(opacity),
                     ..*renderer.style()
@@ -2111,6 +2296,40 @@ pub(crate) mod tests {
             .render_dock(&mut surface, &state, &layout, &content)
             .unwrap();
         renderer.trim();
+    }
+
+    /// The ring around an app that would open the files above it.
+    #[test]
+    fn the_ring_can_be_seen_on_every_glass_but_is_no_thick_outline() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        for dpi in [96, 120, 144] {
+            renderer
+                .resize_surface(&mut surface, 200, 200, dpi)
+                .unwrap();
+            let scale = dpi as f32 / 96.0;
+            let ring = RectF::new(20.0, 20.0, 50.0, 50.0);
+            // How much light is left, from 0 to 1, where the glass has `below`.
+            let mut light = |ink: Ink, below: f32, x: f32, y: f32| {
+                let frame = renderer.pixels(&surface, ink, |canvas| canvas.ring(&ring));
+                let [_, green, _, alpha] = frame.at(x * scale, y * scale).map(f32::from);
+                green / 255.0 + below * (1.0 - alpha / 255.0)
+            };
+            let (middle, top, bottom) = (ring.center_x(), 21.0, 69.0);
+            for (ink, below) in [(Ink::LIGHT, 0.1), (Ink::DARK, 0.93)] {
+                let mut away = |x: f32, y: f32| (light(ink, below, x, y) - below).abs();
+                let (upper, lower) = (away(middle, top), away(middle, bottom));
+                assert!(upper > 0.35 && lower > 0.25, "{ink:?}: {upper} {lower}");
+                assert!(upper > lower, "it catches the light at its top");
+                assert!(away(middle, middle) < 0.2, "clear inside");
+                assert_eq!(away(5.0, 5.0), 0.0);
+            }
+            let dark = light(Ink::DARK, 0.93, middle, top);
+            assert!(dark > 0.3, "no black line on bright glass: {dark}");
+        }
     }
 
     /// A dock without music has nothing of it on the GPU.
@@ -2387,6 +2606,7 @@ pub(crate) mod tests {
                 tint: ColorRgba::hex(rgb, opacity),
                 blur,
                 ink: TextColorMode::Auto,
+                adapts: false,
             };
             renderer.set_style(style);
             let mut seen = None;

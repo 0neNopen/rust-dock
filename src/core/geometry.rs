@@ -110,6 +110,30 @@ impl RectPx {
         }
     }
 
+    /// The part that both have. It is empty, or even inside out, if there is none.
+    pub fn intersection(&self, other: &Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
+
+    /// Larger on every side.
+    pub fn grown(&self, by: i32) -> Self {
+        Self {
+            left: self.left - by,
+            top: self.top - by,
+            right: self.right + by,
+            bottom: self.bottom + by,
+        }
+    }
+
     pub fn offset(self, dx: i32, dy: i32) -> Self {
         Self {
             left: self.left + dx,
