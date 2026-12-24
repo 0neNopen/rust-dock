@@ -82,7 +82,7 @@
 
 **Phase 3A status (Tasks 14–16): Completed & Shipped on `main` @ `3fd333f` (`502/502` tests, `1.25 MiB` binary, default `Attached` dock).** New config keys: `dock_audio_wave = false`, `show_hardware_osd = true`, `control_pill_style = "attached"`.
 
-### Phase 3A+ — Shell & Connectivity Polish *(Completed on branch `feat/phase3a-polish-shell`)*
+### Phase 3A+ — Shell & Connectivity Polish *(Completed & Shipped on `main` @ `3ae1a66` — `616/616` tests, `1.39 MiB` binary)*
 
 **Phase 3A+ status (Tasks 16.1–16.5): Completed on the feature branch (`616/616` tests, `1.39 MiB` binary).** New config keys: `launcher_search_files = true`, `intercept_win_key = false`. What was built differently from the text below, and why:
 - **16.2:** `System.Devices.Aep.BatteryLevel` does not exist, so the battery comes from the PnP property of the device. Windows lets a program connect and disconnect audio devices only; all others open `ms-settings:bluetooth`.
@@ -104,8 +104,16 @@
 
 ---
 
-### Phase 3B — Anti-Mainstream Daily-Driver Polish (Tasks 17–20)
-- **Task 17 — Real-Time Screen-Edge Adaptive Auto-Contrast:** Event-driven (`EVENT_SYSTEM_FOREGROUND` / window changes, `0%` idle CPU) behind-dock luminance probe so `Auto` ink flips cleanly between dark ink over bright windows and light ink over dark desktops without heavy halos.
-- **Task 18 — Drag-File-Onto-App-Icon & Battery Vitals / Power Mode Micro-Card:** Dropping a file onto an existing dock app icon launches/opens that file in the target app (complementing Nusa's File Shelf); clicking Control Center's `Battery` pill opens an inline Clear Glass RAM + Battery + 1-click Windows Power Mode switcher (`PowerSetActiveOverlayScheme`, `0%` CPU closed).
-- **Task 19 — Opt-In Clear Glass Clipboard History (`Alt+V`) + Quick Color Eyedropper (`Pick Color`):** Event-driven `AddClipboardFormatListener` (`0.0%` idle CPU, `< 2 MB` ring buffer) + Clear Glass history popover & 1-click pixel `#RRGGBB` eyedropper.
-- **Task 20 — Optional Hardware & Packaging Extensions:** Optional Sparse MSIX Package Identity for native `UserNotificationListener` Glass Notifications, passive AirPods Pro/Max BLE Battery Card (`0x004C` type `0x07`), and optional `glass_style = "liquid"` D3D11/D2D subtle optical edge refraction (`0%` idle GPU).
+### Phase 3B — Custom Clock, Dock Battery, Energy Saver & Anti-Mainstream Daily-Driver Polish *(Next Active Wave — branch `feat/phase3b-vitals-contrast-clipboard`)*
+
+- **Task 17 — Dock Live Battery, 1-Click `Energy Saver` & Customizable Calendar Clock (`Clean` · `Pixel Matrix` · `Flip Glass`):**
+  - Dockbar live battery icon (`show_dock_battery = true`, `dock_battery_percent = false` optional `%`): `#30D158` green + bolt `⚡` when charging, leaf badge on Energy Saver, `#FF9F0A` amber `<= 20%`, `#FF453A` red `<= 10%` (`WM_POWERBROADCAST`, `0%` idle CPU).
+  - Native 1-click **`Energy Saver`** quick-toggle in Control Center (`[ Keep Awake | Energy Saver | Lock | Sleep ]`) via `PowerWriteDCValueIndex` / `PowerWriteACValueIndex` (`ESBATTTHRESHOLD` = `100` ON, restoring saved original threshold on OFF, fallback `ms-settings:powersleep`).
+  - Customizable Big Calendar Clock (`calendar_clock_style = "clean" | "pixel" | "flip"`) in `ui/calendar_popover.rs` + Settings → Control Center & Clock + subtle header cycle button: pure Direct2D `5×7` rounded dot-matrix **`Pixel Matrix`** digits, split-card **`Flip Glass`** digits, and **`Clean`**.
+- **Task 18 — Real-Time Screen-Edge Adaptive Auto-Contrast:** Event-driven (`EVENT_SYSTEM_FOREGROUND` / window move/display change, `0.0%` idle CPU) behind-dock desktop luminance probe with hysteresis so `text_color_mode = "auto"` flips cleanly between crisp dark ink over bright white windows and light ink over dark desktops without heavy halos (`adaptive_auto_contrast = true`).
+- **Task 19 — Drag-File-Onto-App-Icon & In-Place `← Battery & Power` Vitals Micro-Card:**
+  - Dragging a file/folder onto an existing dock app icon highlights it with a glass ring and opens that file directly in the target app (dropping between icons / empty space still pins!).
+  - Clicking Control Center's `Battery` pill transitions in-place (`ControlView::Battery`) to show live RAM usage (`GlobalMemoryStatusEx`), battery time estimate, Energy Saver status, and 1-click **Windows Power Mode switcher** (`Best Power Efficiency / Balanced / Best Performance` via `PowerSetActiveOverlayScheme`, `0%` idle CPU).
+- **Task 20 — Opt-In Clear Glass Clipboard History (`Alt+V` / `Win+V`) + Quick Color Eyedropper (`Pick Color`):**
+  - Event-driven `AddClipboardFormatListener` (`0.0%` idle CPU, `< 2 MB` capped ring buffer, strictly honoring `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory` to ignore password managers!) + Clear Glass history popover (`Alt+V`, or `Win+V` when `intercept_win_key = true`) + 1-click **Screen Color Eyedropper** (`Pick Color`, circular glass loupe copying `#RRGGBB` to clipboard).
+- **Task 21 (Future Optional) — Hardware & Packaging Extensions:** Optional Sparse MSIX Package Identity for native `UserNotificationListener` Glass Notifications, passive AirPods Pro/Max BLE Battery Card (`0x004C` type `0x07`), and optional `glass_style = "liquid"` D3D11/D2D subtle optical edge refraction (`0%` idle GPU).
