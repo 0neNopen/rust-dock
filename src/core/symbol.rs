@@ -93,6 +93,13 @@ pub enum Symbol {
     /// A clock that runs backwards.
     History,
     Clipboard,
+    Smiley,
+    /// A face that is made of letters.
+    Kaomoji,
+    /// The Greek letter, for all signs that no keyboard has.
+    Omega,
+    /// It leads out of the dock.
+    ArrowOut,
     Eyedropper,
     /// A needle that holds a note. It is filled as long as it does.
     Pushpin(bool),

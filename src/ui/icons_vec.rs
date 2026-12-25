@@ -415,6 +415,21 @@ impl Symbol {
                  A 2.6 2.6 0 0 0 16.4 4.6 H 15.2 R 8.8 2.8 6.4 3.6 1.2 \
                  M 8.6 11.6 H 15.4 M 8.6 15.6 H 13",
             )],
+            Self::Smiley => vec![
+                (Line, "O 12 12 9 M 7.9 13.9 A 4.7 4.7 0 0 0 16.1 13.9"),
+                (Fill, "O 9 9.7 1.15 O 15 9.7 1.15"),
+            ],
+            Self::Kaomoji => vec![(
+                Line,
+                "M 6 4.6 A 11.6 11.6 0 0 0 6 19.4 M 18 4.6 A 11.6 11.6 0 0 1 18 19.4 \
+                 M 7.5 11.4 L 9.2 9.4 L 10.9 11.4 M 13.1 11.4 L 14.8 9.4 L 16.5 11.4 \
+                 M 10 14.6 A 2.9 2.9 0 0 0 14 14.6",
+            )],
+            Self::Omega => vec![(
+                Line,
+                "M 4.4 19.8 H 9.4 V 17.5 A 7.3 7.3 0 1 1 14.6 17.5 V 19.8 H 19.6",
+            )],
+            Self::ArrowOut => vec![(Line, "M 6.6 17.4 L 17.4 6.6 M 8.6 6.6 H 17.4 V 15.4")],
             Self::Info => vec![
                 (Line, "O 12 12 9 M 12 11.2 V 16.4"),
                 (Fill, "O 12 7.9 1.15"),
@@ -719,7 +734,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 103] = [
+    pub(crate) const ALL: [Symbol; 107] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -799,6 +814,10 @@ pub(crate) mod tests {
         Symbol::Wrench,
         Symbol::History,
         Symbol::Clipboard,
+        Symbol::Smiley,
+        Symbol::Kaomoji,
+        Symbol::Omega,
+        Symbol::ArrowOut,
         Symbol::Eyedropper,
         Symbol::Pushpin(false),
         Symbol::Pushpin(true),

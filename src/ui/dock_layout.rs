@@ -97,6 +97,18 @@ impl DockFrame {
         }
     }
 
+    /// Whether the other one differs at most in the width of its clock. Then only the pills
+    /// have to move, and what is open above them can stay.
+    pub fn differs_only_in_the_clock(&self, other: &Self) -> bool {
+        let without_width = |mut frame: Self| {
+            if let Some(clock) = frame.island.as_mut().and_then(|x| x.clock.as_mut()) {
+                *clock = 0.0;
+            }
+            frame
+        };
+        without_width(*self) == without_width(*other)
+    }
+
     /// Space between the dock and the bottom of the canvas.
     fn margin(&self) -> f32 {
         if self.above_taskbar {
@@ -704,6 +716,12 @@ impl DockLayoutSnapshot {
         detached.map(|island| island.area)
     }
 
+    /// All pills of the dock from left to right.
+    pub fn pills(&self) -> Vec<RectF> {
+        let first = std::iter::once(self.pill);
+        first.chain(self.island_pill()).collect()
+    }
+
     /// What is at a point. Gaps belong to the nearest icon, and everything
     /// extends down to the screen edge, which is easy to hit.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<DockTarget> {
@@ -908,6 +926,35 @@ mod tests {
         DockFrame {
             scale: 1.0,
             ..DockFrame::of(&Config::default(), false, ROOM)
+        }
+    }
+
+    #[test]
+    fn a_popover_only_stays_while_nothing_but_the_clock_gets_wider() {
+        let before = frame();
+        let with = |change: &dyn Fn(&mut Config, &mut IslandRoom)| {
+            let (mut config, mut room) = (Config::default(), ROOM);
+            change(&mut config, &mut room);
+            DockFrame {
+                scale: 1.0,
+                ..DockFrame::of(&config, false, room)
+            }
+        };
+        assert!(before.differs_only_in_the_clock(&before));
+        let wider = with(&|_, room| room.clock = 74.0);
+        assert!(wider != before && wider.differs_only_in_the_clock(&before));
+        for other in [
+            with(&|_, room| room.battery = Some(30.0)),
+            with(&|config, _| config.bottom_margin_dip += 1.0),
+            with(&|config, _| config.show_clock = false),
+            with(&|config, _| config.enable_launcher = false),
+            // Not even together with the clock.
+            with(&|config, room| {
+                room.clock = 74.0;
+                config.bottom_margin_dip += 1.0;
+            }),
+        ] {
+            assert!(!other.differs_only_in_the_clock(&before), "{other:?}");
         }
     }
 

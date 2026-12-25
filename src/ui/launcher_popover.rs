@@ -487,7 +487,7 @@ impl Page {
             self.hint(),
             &room,
             TextStyle::Input,
-            18.0,
+            Some(18.0),
         );
     }
 

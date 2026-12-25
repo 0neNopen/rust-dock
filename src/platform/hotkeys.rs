@@ -7,21 +7,29 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
 
+const ALONE: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
+const CTRL_SHIFT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0);
+
 /// The keys of everything above the dock. Their identifiers begin at 1.
-const KEYS: [(Key, VIRTUAL_KEY); 8] = [
-    (Key::Escape, VK_ESCAPE),
-    (Key::Enter, VK_RETURN),
-    (Key::Up, VK_UP),
-    (Key::Down, VK_DOWN),
-    (Key::Left, VK_LEFT),
-    (Key::Right, VK_RIGHT),
-    (Key::Backspace, VK_BACK),
-    (Key::Delete, VK_DELETE),
+const KEYS: [(Key, VIRTUAL_KEY, HOT_KEY_MODIFIERS); 12] = [
+    (Key::Escape, VK_ESCAPE, ALONE),
+    (Key::Enter, VK_RETURN, ALONE),
+    (Key::Up, VK_UP, ALONE),
+    (Key::Down, VK_DOWN, ALONE),
+    (Key::Left, VK_LEFT, ALONE),
+    (Key::Right, VK_RIGHT, ALONE),
+    (Key::Backspace, VK_BACK, ALONE),
+    (Key::Delete, VK_DELETE, ALONE),
+    (Key::Tab, VK_TAB, ALONE),
+    (Key::BackTab, VK_TAB, MOD_SHIFT),
+    // The same for whoever knows them from a browser.
+    (Key::Tab, VK_TAB, MOD_CONTROL),
+    (Key::BackTab, VK_TAB, CTRL_SHIFT),
 ];
 
 /// The identifier of the first hotkey from the settings.
@@ -33,7 +41,7 @@ pub fn event_of(id: usize) -> Option<AppEvent> {
         let shortcut = Shortcut::ALL.get(index)?;
         return Some(AppEvent::Shortcut(*shortcut));
     }
-    let (key, _) = KEYS.get(id.checked_sub(1)?)?;
+    let (key, ..) = KEYS.get(id.checked_sub(1)?)?;
     Some(AppEvent::Key(*key))
 }
 
@@ -47,8 +55,8 @@ pub enum Watched {
     Page,
     /// Escape, Enter and the arrow keys.
     Menu,
-    /// Up and down, Enter, Escape, and Delete for a single line.
-    List,
+    /// The same, Tab for another page, and Delete for a single line.
+    Hub,
 }
 
 impl Watched {
@@ -57,8 +65,8 @@ impl Watched {
             Self::Nothing => false,
             Self::Escape => key == Key::Escape,
             Self::Page => matches!(key, Key::Escape | Key::Backspace),
-            Self::Menu => !matches!(key, Key::Backspace | Key::Delete),
-            Self::List => !matches!(key, Key::Backspace | Key::Left | Key::Right),
+            Self::Menu => key.is_arrow() || matches!(key, Key::Escape | Key::Enter),
+            Self::Hub => key != Key::Backspace,
         }
     }
 }
@@ -86,11 +94,12 @@ impl KeyWatch {
             }
             self.window = window;
             let keys = (1..).zip(&KEYS);
-            for (id, (key, code)) in keys.filter(|(_, (key, _))| watched.includes(*key)) {
-                let modifiers = match key {
-                    Key::Escape | Key::Enter | Key::Backspace | Key::Delete => MOD_NOREPEAT,
-                    // Held down, they run through the menu.
-                    _ => HOT_KEY_MODIFIERS(0),
+            for (id, (key, code, held)) in keys.filter(|(_, (key, ..))| watched.includes(*key)) {
+                // Held down, only the arrows run through the menu.
+                let modifiers = if key.is_arrow() {
+                    *held
+                } else {
+                    *held | MOD_NOREPEAT
                 };
                 match RegisterHotKey(Some(window), id, modifiers, u32::from(code.0)) {
                     Ok(()) => self.taken.push(id),
@@ -372,9 +381,13 @@ mod tests {
     }
 
     fn is_free(key: VIRTUAL_KEY) -> bool {
+        is_free_with(key, ALONE)
+    }
+
+    fn is_free_with(key: VIRTUAL_KEY, modifiers: HOT_KEY_MODIFIERS) -> bool {
         // SAFETY: plain calls. The key is given back at once.
         unsafe {
-            let mine = RegisterHotKey(None, 99, HOT_KEY_MODIFIERS(0), u32::from(key.0));
+            let mine = RegisterHotKey(None, 99, modifiers, u32::from(key.0));
             mine.is_ok() && UnregisterHotKey(None, 99).is_ok()
         }
     }
@@ -384,11 +397,11 @@ mod tests {
     fn keys_are_taken_only_while_they_are_watched() {
         let _live = live_test_lock();
         let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
-        let keys: Vec<VIRTUAL_KEY> = KEYS.map(|(_, key)| key).into();
-        if !keys.iter().all(|key| is_free(*key)) {
+        let is_all_free = |(_, key, modifiers)| is_free_with(key, modifiers);
+        if !KEYS.into_iter().all(is_all_free) {
             return; // Another app watches one of them right now.
         }
-        let taken = || keys.iter().filter(|key| !is_free(**key)).count();
+        let taken = || KEYS.into_iter().filter(|key| !is_all_free(*key)).count();
         let mut watch = KeyWatch::default();
         watch.sync(window.hwnd(), Watched::Nothing);
         assert_eq!(taken(), 0);
@@ -400,9 +413,10 @@ mod tests {
         assert_eq!(taken(), 6);
         assert!(is_free(VK_BACK), "it corrects what is typed elsewhere");
         assert!(is_free(VK_DELETE));
-        watch.sync(window.hwnd(), Watched::List);
-        assert_eq!(taken(), 5);
-        assert!(!is_free(VK_DELETE) && is_free(VK_LEFT) && is_free(VK_RIGHT));
+        assert!(is_free(VK_TAB));
+        watch.sync(window.hwnd(), Watched::Hub);
+        assert_eq!(taken(), 11);
+        assert!(!is_free(VK_DELETE) && !is_free(VK_TAB) && is_free(VK_BACK));
         watch.sync(window.hwnd(), Watched::Escape);
         assert_eq!(taken(), 1);
         watch.sync(window.hwnd(), Watched::Page);
@@ -464,11 +478,11 @@ mod tests {
     fn every_key_has_its_event() {
         assert_eq!(event_of(1), Some(AppEvent::Key(Key::Escape)));
         assert_eq!(event_of(8), Some(AppEvent::Key(Key::Delete)));
-        let keys: Vec<_> = (1..=8).filter_map(event_of).collect();
-        assert_eq!(keys, KEYS.map(|(key, _)| AppEvent::Key(key)));
+        let keys: Vec<_> = (1..=12).filter_map(event_of).collect();
+        assert_eq!(keys, KEYS.map(|(key, ..)| AppEvent::Key(key)));
         let shortcuts: Vec<_> = (16..=19).filter_map(event_of).collect();
         assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
-        for unknown in [0, 9, 15, 20, 99] {
+        for unknown in [0, 13, 15, 20, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

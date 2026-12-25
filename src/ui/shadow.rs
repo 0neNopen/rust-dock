@@ -7,6 +7,10 @@
 //! The panes of a window share one mask, which has a shape for each of them. So
 //! every card of a panel casts its own shadow, and nothing gets darker where two
 //! shadows meet.
+//!
+//! While music bends the glass of the dock, the shadow has the same shape. The region of
+//! the window is too coarse for that and changes too late, so the part of the shadow that
+//! is behind the bent glass is cut out by the composition, together with the glass.
 
 use std::rc::Rc;
 
@@ -15,13 +19,15 @@ use windows::Win32::Foundation::HWND;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionStretch, CompositionVisualSurface, Compositor, DropShadow, ShapeVisual, SpriteVisual,
+    CompositionClip, CompositionGeometricClip, CompositionSpriteShape, CompositionStretch,
+    CompositionVisualSurface, Compositor, ContainerVisual, DropShadow, ShapeVisual, SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
 use crate::core::geometry::RectPx;
 use crate::platform::window::{EventQueue, Hole, OverlayWindow};
 use crate::ui::compositor::create_window_target;
+use crate::ui::glass_shape::GlassShape;
 use crate::ui::theme;
 
 const BLACK: Color = Color {
@@ -59,11 +65,21 @@ impl Depth {
     }
 }
 
+/// Glass whose upper edge is bent, and where its canvas begins on the screen.
+#[derive(Clone, Copy)]
+pub struct Bent<'a> {
+    pub shape: &'a GlassShape,
+    pub canvas: (i32, i32),
+}
+
 /// Where a shadow goes, in screen pixels.
 #[derive(Debug, Clone)]
 pub struct Shade {
     /// Each pane with the radius of its corners.
     pub panes: Vec<(RectPx, f32)>,
+    /// How far the glass may rise above its panes at times. The window always has the room
+    /// for that, because it cannot grow in the same frame as the glass.
+    pub rise: i32,
     pub depth: Depth,
     /// Pixels per unscaled design DIP.
     pub scale: f32,
@@ -74,9 +90,12 @@ pub struct Shade {
 }
 
 impl Shade {
-    /// The rectangle around all panes. Empty without any.
+    /// The rectangle around all panes, with the room above them. Empty without any.
     fn extent(&self) -> RectPx {
-        let panes = self.panes.iter().map(|(pane, _)| *pane);
+        let panes = self.panes.iter().map(|(pane, _)| RectPx {
+            top: pane.top - self.rise,
+            ..*pane
+        });
         panes.reduce(RectPx::union).unwrap_or_default()
     }
 
@@ -115,15 +134,26 @@ impl Shade {
     }
 }
 
+/// What makes the shadow bend together with the glass.
+struct Bend {
+    /// Belongs to the mask.
+    shape: CompositionSpriteShape,
+    /// Leaves out what is behind the glass.
+    clip: CompositionGeometricClip,
+}
+
 pub struct PaneShadow {
     compositor: Compositor,
     bounds: RectPx,
+    root: ContainerVisual,
     visual: SpriteVisual,
     shadow: DropShadow,
     /// Never shown, only used as a mask: one opaque shape for each pane.
     shapes: ShapeVisual,
     /// The panes that `shapes` stands for, relative to their extent.
     outline: Vec<(RectPx, f32)>,
+    /// Only while the glass is bent.
+    bend: Option<Bend>,
     mask: CompositionVisualSurface,
     _target: DesktopWindowTarget,
     window: OverlayWindow,
@@ -146,14 +176,18 @@ impl PaneShadow {
         // The visual has no brush of its own, so only its shadow is drawn.
         let visual = compositor.CreateSpriteVisual()?;
         visual.SetShadow(&shadow)?;
-        target.SetRoot(&visual)?;
+        let root = compositor.CreateContainerVisual()?;
+        root.Children()?.InsertAtTop(&visual)?;
+        target.SetRoot(&root)?;
         Ok(Self {
             compositor: compositor.clone(),
             bounds: RectPx::default(),
+            root,
             visual,
             shadow,
             shapes,
             outline: Vec::new(),
+            bend: None,
             mask,
             _target: target,
             window,
@@ -175,6 +209,7 @@ impl PaneShadow {
         }
         // A failure below must not leave an outline that seems to be finished.
         self.outline.clear();
+        self.straighten()?;
         let shapes = self.shapes.Shapes()?;
         shapes.Clear()?;
         let opaque = self.compositor.CreateColorBrushWithColor(BLACK)?;
@@ -203,8 +238,46 @@ impl PaneShadow {
         Ok(())
     }
 
+    /// Gives the shadow the shape of bent glass. It follows every change of it by itself.
+    /// `extent` is where the mask is on the screen.
+    fn bend(&mut self, glass: Bent, extent: &RectPx) -> Result<()> {
+        let bend = match self.bend.take() {
+            Some(bend) => bend,
+            None => {
+                let (new, shape) = (&self.compositor, glass.shape);
+                let bend = Bend {
+                    shape: new.CreateSpriteShapeWithGeometry(&shape.glass)?,
+                    clip: new.CreateGeometricClipWithGeometry(&shape.outside)?,
+                };
+                let opaque = new.CreateColorBrushWithColor(BLACK)?;
+                bend.shape.SetFillBrush(&opaque)?;
+                self.shapes.Shapes()?.Append(&bend.shape)?;
+                self.root.SetClip(&bend.clip)?;
+                bend
+            }
+        };
+        let from = |place: &RectPx| Vector2 {
+            X: (glass.canvas.0 - place.left) as f32,
+            Y: (glass.canvas.1 - place.top) as f32,
+        };
+        bend.shape.SetOffset(from(extent))?;
+        bend.clip.SetOffset(from(&self.bounds))?;
+        self.bend = Some(bend);
+        Ok(())
+    }
+
+    /// The glass is not bent any more.
+    fn straighten(&mut self) -> Result<()> {
+        if self.bend.take().is_some() {
+            self.root.SetClip(None::<&CompositionClip>)?;
+            // It was added after the panes.
+            self.shapes.Shapes()?.RemoveAtEnd()?;
+        }
+        Ok(())
+    }
+
     /// Moves the shadow behind the panes and shows it.
-    fn show(&mut self, shade: &Shade) -> Result<()> {
+    fn show(&mut self, shade: &Shade, glass: Option<Bent>) -> Result<()> {
         let (extent, bounds) = (shade.extent(), shade.window_bounds());
         let is_empty = |rect: &RectPx| rect.width() <= 0 || rect.height() <= 0;
         if is_empty(&extent) || is_empty(&bounds) {
@@ -234,6 +307,10 @@ impl PaneShadow {
             self.bounds = bounds;
             self.window.move_to(&bounds);
         }
+        match glass {
+            Some(glass) => self.bend(glass, &extent)?,
+            None => self.straighten()?,
+        }
         self.window
             .set_region_around((bounds.width(), bounds.height()), shade.holes());
         self.window.set_visible(true);
@@ -241,12 +318,15 @@ impl PaneShadow {
     }
 
     /// Shows the shadow, or none at all when that fails: a pane without a shadow
-    /// is still a pane, but an outdated shadow is a ghost.
-    pub fn show_or_hide(&mut self, shade: &Shade) {
-        if let Err(error) = self.show(shade) {
+    /// is still a pane, but an outdated shadow is a ghost. Returns whether its window has
+    /// another shape or place now.
+    pub fn show_or_hide(&mut self, shade: &Shade, glass: Option<Bent>) -> bool {
+        let is_new = (self.bounds, &self.outline) != (shade.window_bounds(), &shade.outline());
+        if let Err(error) = self.show(shade, glass) {
             tracing::warn!(%error, "cannot draw the shadow");
             self.hide();
         }
+        is_new
     }
 
     pub fn hide(&mut self) {
@@ -267,6 +347,7 @@ mod tests {
     fn shade(pane: RectPx, scale: f32) -> Shade {
         Shade {
             panes: vec![(pane, 20.0 * scale)],
+            rise: 0,
             depth: Depth::PANE,
             scale,
             opacity: 1.0,
@@ -321,6 +402,7 @@ mod tests {
         ];
         let panel = Shade {
             panes: cards.to_vec(),
+            rise: 0,
             depth: Depth::TILE,
             scale: 1.0,
             opacity: 1.0,
@@ -381,6 +463,68 @@ mod tests {
         }
     }
 
+    /// Otherwise the window would have to grow while the glass begins to move, and Windows
+    /// does that a moment later.
+    #[test]
+    fn there_is_always_room_for_the_shadow_of_a_wave() {
+        let dock = RectPx::new(600, 1087, 1208, 1142);
+        let flat = shade(dock, 0.88);
+        let wave = Shade {
+            rise: 26,
+            ..flat.clone()
+        };
+        let (before, after) = (flat.window_bounds(), wave.window_bounds());
+        assert_eq!(after.top, before.top - 26);
+        assert_eq!(RectPx { top: 0, ..after }, RectPx { top: 0, ..before });
+        // The pane keeps its place on the screen, and so does the hole for its glass.
+        assert_eq!(wave.outline(), [(RectPx::new(0, 26, 608, 81), 17.6)]);
+        let hole = |shade: &Shade| {
+            let bounds = shade.window_bounds();
+            shade.holes()[0].0.offset(bounds.left, bounds.top)
+        };
+        assert_eq!(hole(&wave), hole(&flat));
+    }
+
+    #[test]
+    fn the_shadow_bends_with_the_glass_and_becomes_straight_again() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let renderer = Renderer::new().unwrap();
+        let mut shadow = renderer.create_shadow(Rc::default()).unwrap();
+        let factory = renderer.factory().unwrap();
+        let shape = GlassShape::new(renderer.compositor(), factory).unwrap();
+        let canvas = (0, 980);
+        let bent = Some(Bent {
+            shape: &shape,
+            canvas,
+        });
+        let mut dock = shade(RectPx::new(600, 1087, 1208, 1142), 0.88);
+        dock.rise = 26;
+        let shapes = |shadow: &PaneShadow| shadow.shapes.Shapes().unwrap().Size().unwrap();
+        for _ in 0..2 {
+            shadow.show_or_hide(&dock, bent);
+            assert_eq!(shapes(&shadow), 2, "the pane and the wave");
+            // Both have the coordinates of the canvas, wherever the mask and the window are.
+            let bend = shadow.bend.as_ref().unwrap();
+            let (extent, bounds) = (dock.extent(), dock.window_bounds());
+            for (offset, place) in [
+                (bend.shape.Offset().unwrap(), extent),
+                (bend.clip.Offset().unwrap(), bounds),
+            ] {
+                let origin = (place.left as f32 + offset.X, place.top as f32 + offset.Y);
+                assert_eq!(origin, (canvas.0 as f32, canvas.1 as f32));
+            }
+            assert!(shadow.root.Clip().is_ok());
+            // An app starts while the music plays.
+            dock.panes[0].0.left -= 26;
+            assert!(shadow.show_or_hide(&dock, bent), "it has another shape");
+            assert_eq!(shapes(&shadow), 2);
+            shadow.show_or_hide(&dock, None);
+            assert_eq!(shapes(&shadow), 1);
+            assert!(shadow.root.Clip().is_err() && shadow.bend.is_none());
+        }
+    }
+
     #[test]
     fn clicks_pass_through_the_shadow() {
         let _live = live_test_lock();
@@ -390,18 +534,18 @@ mod tests {
         let mut pair = shade(RectPx::new(300, 300, 500, 362), 1.0);
         pair.panes.push((RectPx::new(510, 300, 600, 362), 20.0));
         let hit = |x, y| unsafe { WindowFromPoint(POINT { x, y }) };
-        shadow.show(&pair).unwrap();
+        shadow.show(&pair, None).unwrap();
         assert!(shadow.window.is_visible());
         assert_eq!(shadow.outline, pair.outline());
         for (x, y) in [(400, 370), (290, 330), (400, 330), (505, 330)] {
             assert_ne!(hit(x, y), shadow.hwnd(), "{x},{y}");
         }
         pair.panes.pop();
-        shadow.show(&pair).unwrap();
+        shadow.show(&pair, None).unwrap();
         assert_eq!(shadow.outline, [(RectPx::new(0, 0, 200, 62), 20.0)]);
         shadow.hide();
         assert!(!shadow.window.is_visible());
-        shadow.show(&shade(RectPx::default(), 1.0)).unwrap();
+        shadow.show(&shade(RectPx::default(), 1.0), None).unwrap();
         assert!(!shadow.window.is_visible(), "no pane, no shadow");
     }
 }

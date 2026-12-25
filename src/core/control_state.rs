@@ -26,6 +26,13 @@ pub struct Volume {
     pub muted: bool,
 }
 
+impl Volume {
+    /// Nobody can hear anything. The lower end of the slider is as quiet as the mute button.
+    pub fn is_silent(self) -> bool {
+        self.muted || self.level <= 0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Brightness {
     /// Windows has not answered yet.
@@ -195,6 +202,13 @@ pub fn signal_from_bars(bars: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lower_end_of_the_slider_is_as_quiet_as_the_mute_button() {
+        let is_silent = |level, muted| Volume { level, muted }.is_silent();
+        assert!(is_silent(0.0, false) && is_silent(0.0, true) && is_silent(0.8, true));
+        assert!(!is_silent(0.01, false) && !is_silent(1.0, false));
+    }
 
     fn system() -> SystemStatus {
         SystemStatus {

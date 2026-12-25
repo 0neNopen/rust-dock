@@ -69,11 +69,18 @@ impl Meter {
 }
 
 /// The parts of the screen beside a pane and above it, without everything that covers
-/// them. What is there goes on behind the pane.
+/// them. What is there goes on behind the pane. Music may lift the glass of the pane by up
+/// to `rise` pixels, and that is not to be measured either.
 ///
 /// A pane cannot be looked at itself. A copy of the screen often shows blurred glass as it
 /// was before the last window came to the front.
-pub fn surroundings(pane: &RectPx, screen: &RectPx, scale: f32, covers: &[RectPx]) -> Vec<RectPx> {
+pub fn surroundings(
+    pane: &RectPx,
+    rise: i32,
+    screen: &RectPx,
+    scale: f32,
+    covers: &[RectPx],
+) -> Vec<RectPx> {
     /// Beyond the shadow of the pane, and above the largest icon of the dock.
     const GAP: f32 = 20.0;
     /// Together, both sides of the dock are about as large as the strip above it.
@@ -86,10 +93,11 @@ pub fn surroundings(pane: &RectPx, screen: &RectPx, scale: f32, covers: &[RectPx
         right,
         bottom,
     } = *pane;
+    let lowest = top - gap.max(rise + 1);
     let mut parts = vec![
         RectPx::new(left - gap - side, top, left - gap, bottom),
         RectPx::new(right + gap, top, right + gap + side, bottom),
-        RectPx::new(left, top - gap - above, right, top - gap),
+        RectPx::new(left, lowest - above, right, lowest),
     ];
     for part in &mut parts {
         *part = part.intersection(screen);
@@ -244,7 +252,7 @@ mod tests {
 
     #[test]
     fn the_surroundings_of_a_pane_are_beside_it_and_above_it() {
-        let parts = surroundings(&DOCK, &SCREEN, 1.0, &[]);
+        let parts = surroundings(&DOCK, 0, &SCREEN, 1.0, &[]);
         let expected = [
             RectPx::new(554, 1087, 614, 1142),
             RectPx::new(1306, 1087, 1366, 1142),
@@ -257,8 +265,14 @@ mod tests {
         let (sides, above) = (area(&parts[0]) + area(&parts[1]), area(&parts[2]));
         assert!((0.7..1.3).contains(&(sides as f32 / above as f32)));
         for scale in [1.25, 1.5] {
-            let parts = surroundings(&DOCK, &SCREEN, scale, &[]);
+            let parts = surroundings(&DOCK, 0, &SCREEN, scale, &[]);
             assert!(parts.iter().all(|part| !part.intersects(&DOCK.grown(24))));
+        }
+        // The wave stands on the dock, and would be brighter than what is behind it.
+        for (rise, bottom) in [(12, 1067), (19, 1067), (27, 1059), (44, 1042)] {
+            let parts = surroundings(&DOCK, rise, &SCREEN, 1.0, &[]);
+            assert_eq!(parts[2], RectPx::new(634, bottom - 12, 1286, bottom));
+            assert_eq!(parts[..2], expected[..2]);
         }
     }
 
@@ -269,14 +283,14 @@ mod tests {
             right: 1890,
             ..DOCK
         };
-        let parts = surroundings(&wide, &SCREEN, 1.0, &[]);
+        let parts = surroundings(&wide, 0, &SCREEN, 1.0, &[]);
         assert_eq!(parts[0], RectPx::new(0, 1087, 10, 1142));
         let full = RectPx {
             left: 0,
             right: 1920,
             ..DOCK
         };
-        let parts = surroundings(&full, &SCREEN, 1.0, &[]);
+        let parts = surroundings(&full, 0, &SCREEN, 1.0, &[]);
         assert_eq!(parts, [RectPx::new(0, 1055, 1920, 1067)]);
     }
 
@@ -284,7 +298,7 @@ mod tests {
     fn the_surroundings_have_nothing_of_our_other_windows() {
         let popover = RectPx::new(786, 769, 1134, 1077);
         let tooltip = RectPx::new(1200, 1050, 1300, 1075);
-        let parts = surroundings(&DOCK, &SCREEN, 1.0, &[popover, tooltip]);
+        let parts = surroundings(&DOCK, 0, &SCREEN, 1.0, &[popover, tooltip]);
         assert_eq!(parts.len(), 4, "{parts:?}");
         for part in &parts {
             assert!(!part.intersects(&popover.grown(19)), "{part:?}");
@@ -294,9 +308,9 @@ mod tests {
         assert!(parts.contains(&RectPx::new(634, 1055, 766, 1067)));
         // The settings may cover everything above the dock.
         let settings = RectPx::new(500, 400, 1400, 1060);
-        let parts = surroundings(&DOCK, &SCREEN, 1.0, &[settings]);
+        let parts = surroundings(&DOCK, 0, &SCREEN, 1.0, &[settings]);
         assert!(parts.is_empty() || parts.iter().all(|part| part.top >= 1080));
-        let all = surroundings(&DOCK, &SCREEN, 1.0, &[SCREEN]);
+        let all = surroundings(&DOCK, 0, &SCREEN, 1.0, &[SCREEN]);
         assert!(all.is_empty());
     }
 

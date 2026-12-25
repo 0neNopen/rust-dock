@@ -100,12 +100,16 @@ pub enum Switch {
     BatteryPercent,
     Clock,
     Clock24h,
+    /// The date below the time.
+    DockDate,
     Media,
     Launcher,
     /// Files and folders among the results of the launcher.
     FileSearch,
     /// What was copied last.
     Clipboard,
+    /// What is chosen there goes into the app in front.
+    AutoPaste,
     /// The launcher instead of Start.
     WinKey,
     /// The wave that music makes on the dock.
@@ -115,7 +119,7 @@ pub enum Switch {
 }
 
 impl Switch {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Autostart,
         Self::HideTaskbar,
         Self::DebugLog,
@@ -127,10 +131,12 @@ impl Switch {
         Self::BatteryPercent,
         Self::Clock,
         Self::Clock24h,
+        Self::DockDate,
         Self::Media,
         Self::Launcher,
         Self::FileSearch,
         Self::Clipboard,
+        Self::AutoPaste,
         Self::WinKey,
         Self::AudioWave,
         Self::HardwareOsd,
@@ -149,10 +155,12 @@ impl Switch {
             Self::BatteryPercent => &mut config.dock_battery_percent,
             Self::Clock => &mut config.show_clock,
             Self::Clock24h => &mut config.clock_24h,
+            Self::DockDate => &mut config.show_dock_date,
             Self::Media => &mut config.control_center_media,
             Self::Launcher => &mut config.enable_launcher,
             Self::FileSearch => &mut config.launcher_search_files,
             Self::Clipboard => &mut config.enable_clipboard_history,
+            Self::AutoPaste => &mut config.clipboard_auto_paste,
             Self::WinKey => &mut config.intercept_win_key,
             Self::AudioWave => &mut config.dock_audio_wave,
             Self::HardwareOsd => &mut config.show_hardware_osd,
@@ -183,10 +191,12 @@ impl Switch {
             Self::BatteryPercent => "Battery percentage",
             Self::Clock => "Clock and calendar",
             Self::Clock24h => "24-hour clock",
+            Self::DockDate => "Show date on the dock",
             Self::Media => "Media card",
             Self::Launcher => "Launcher button on the dock",
             Self::FileSearch => "Find files and folders",
             Self::Clipboard => "Clipboard history",
+            Self::AutoPaste => "Paste on click",
             Self::WinKey => "Replace Windows key shortcuts",
             Self::AudioWave => "Liquid music wave",
             Self::HardwareOsd => "Show what the Fn keys change",
@@ -208,7 +218,12 @@ impl Switch {
             Self::Battery => Some("Opens Battery & Power. Hidden on a PC without a battery."),
             Self::Media => Some("Off by default, because Nusa has media controls."),
             Self::FileSearch => Some("On the desktop, in Downloads and in Documents."),
-            Self::Clipboard => Some("25 texts, only in memory. Skips what apps mark as private."),
+            Self::Clipboard => {
+                Some("25 texts and 5 pictures, only in memory. Skips what is marked as private.")
+            }
+            Self::AutoPaste => {
+                Some("Pastes into the app in front. Off, what you choose is only copied.")
+            }
             Self::WinKey => Some(
                 "Replaces Win, Win+S, Win+X, Win+P, Win+A and Win+V.\n\
                  Uses a keyboard hook; turn off if a game anti-cheat objects.",
@@ -370,7 +385,7 @@ impl Pick {
             Self::Island => "Control island",
             Self::Ink => "Text and icons",
             Self::WebSearch => "Search the web with",
-            Self::ClockStyle => "Calendar clock style",
+            Self::ClockStyle => "Clock style",
         }
     }
 
@@ -414,7 +429,8 @@ impl Pick {
                 VisibilityMode::AutoHide => "Hides until the pointer touches the edge.",
                 VisibilityMode::AlwaysVisible => "Hides only in full screen.",
             },
-            Self::Island | Self::Ink | Self::WebSearch | Self::ClockStyle => return None,
+            Self::ClockStyle => "Shown on the dock and in the calendar.",
+            Self::Island | Self::Ink | Self::WebSearch => return None,
         })
     }
 }
@@ -443,7 +459,7 @@ pub fn hotkey_title(shortcut: Shortcut) -> &'static str {
         Shortcut::PowerMenu => "Power menu",
         Shortcut::Launcher => "Launcher",
         Shortcut::Project => "Project to a display",
-        Shortcut::Clipboard => "Show the clipboard",
+        Shortcut::Clipboard => "Show clipboard, emoji and symbols",
     }
 }
 
@@ -569,9 +585,13 @@ impl Row {
             Self::Slider(Slider::Peak) => config.magnification_enabled,
             Self::Switch(Switch::AdaptiveContrast) => config.text_color_mode == TextColorMode::Auto,
             Self::Switch(Switch::BatteryPercent) => config.show_dock_battery,
-            Self::Switch(Switch::Clock24h) | Self::Pick(Pick::ClockStyle) => config.show_clock,
+            Self::Switch(Switch::Clock24h | Switch::DockDate) | Self::Pick(Pick::ClockStyle) => {
+                config.show_clock
+            }
             Self::Switch(Switch::Media) => config.enable_control_center,
-            Self::Hotkey(Shortcut::Clipboard) => config.enable_clipboard_history,
+            Self::Hotkey(Shortcut::Clipboard) | Self::Switch(Switch::AutoPaste) => {
+                config.enable_clipboard_history
+            }
             Self::Reset => *config != Config::default(),
             _ => true,
         }
@@ -663,6 +683,7 @@ impl Tab {
                     Row::Switch(Switch::Clock),
                     Row::Switch(Switch::Clock24h),
                     Row::Pick(Pick::ClockStyle),
+                    Row::Switch(Switch::DockDate),
                 ],
             ],
             Self::Launcher => &[
@@ -679,6 +700,7 @@ impl Tab {
                 &[
                     Row::Switch(Switch::Clipboard),
                     Row::Hotkey(Shortcut::Clipboard),
+                    Row::Switch(Switch::AutoPaste),
                 ],
                 &[Row::Switch(Switch::WinKey)],
             ],
@@ -870,6 +892,10 @@ mod tests {
         assert_eq!(Pick::Island.labels(), ["Attached", "Detached"]);
         let clocks = ["Clean", "Pixel Matrix", "Flip Glass"];
         assert_eq!(Pick::ClockStyle.labels(), clocks);
+        // It is not only in the calendar any more.
+        assert_eq!(Pick::ClockStyle.title(), "Clock style");
+        let note = Pick::ClockStyle.note(&Config::default());
+        assert_eq!(note, Some("Shown on the dock and in the calendar."));
     }
 
     /// A setting that has no control can only be found by reading the file.
@@ -907,10 +933,14 @@ mod tests {
         let media = Row::Switch(Switch::Media);
         let format = Row::Switch(Switch::Clock24h);
         let style = Row::Pick(Pick::ClockStyle);
+        let date = Row::Switch(Switch::DockDate);
         let percent = Row::Switch(Switch::BatteryPercent);
         let contrast = Row::Switch(Switch::AdaptiveContrast);
         let clipboard = Row::Hotkey(Shortcut::Clipboard);
-        let depending = [peak, media, format, style, percent, contrast, clipboard];
+        let paste = Row::Switch(Switch::AutoPaste);
+        let depending = [
+            peak, media, format, style, date, percent, contrast, clipboard, paste,
+        ];
         for row in depending {
             assert!(is_enabled(row, &default));
         }

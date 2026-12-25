@@ -109,24 +109,6 @@ pub const GLASS_SEPARATOR: [ColorRgba; 2] = [
     ColorRgba::hex(0x000000, 0.16),
     ColorRgba::hex(0xFFFFFF, 0.16),
 ];
-/// The wave that music makes in the dock. Its water is lightest at the surface.
-pub const WAVE_BODY: [ColorRgba; 3] = [
-    ColorRgba::hex(0xFFFFFF, 0.30),
-    ColorRgba::hex(0xFFFFFF, 0.14),
-    ColorRgba::hex(0xFFFFFF, 0.04),
-];
-/// The light on the surface: at the left end, in the middle and at the right end. The
-/// shade below makes it visible on a white window.
-pub const WAVE_CREST: [ColorRgba; 3] = [
-    ColorRgba::hex(0xFFFFFF, 0.0),
-    ColorRgba::hex(0xFFFFFF, 0.72),
-    ColorRgba::hex(0xFFFFFF, 0.0),
-];
-pub const WAVE_SHADE: [ColorRgba; 3] = [
-    ColorRgba::hex(0x000000, 0.0),
-    ColorRgba::hex(0x000000, 0.20),
-    ColorRgba::hex(0x000000, 0.0),
-];
 /// Between the pixels in the loupe. A gray that can be seen on black and on white.
 pub const LOUPE_GRID: ColorRgba = ColorRgba::hex(0x808080, 0.24);
 /// The ring around the pixel that would be picked, and the line around that.
@@ -495,8 +477,8 @@ pub const DOCK_BOTTOM_MARGIN: f32 = 6.0;
 /// The least space between the dock and a visible Windows taskbar.
 pub const TASKBAR_CLEARANCE: f32 = 10.0;
 pub const DOCK_CORNER_RADIUS: f32 = 20.0;
-/// How high the loudest music lifts the surface of the wave.
-pub const WAVE_HEIGHT: f32 = 15.0;
+/// How high the loudest music lifts the wave above the pill.
+pub const WAVE_HEIGHT: f32 = 28.0;
 pub const DOCK_PAD_X: f32 = 12.0;
 pub const ICON_BASE_SIZE: f32 = 44.0;
 /// Between resting icons. A short row has wider gaps, because they hold the room
@@ -542,7 +524,9 @@ pub const PANE_RADIUS: f32 = 20.0;
 pub const CALENDAR_WIDTH: f32 = 312.0;
 pub const GLASS_MENU_WIDTH: f32 = 236.0;
 pub const PROJECT_POPOVER_WIDTH: f32 = 276.0;
-pub const CLIPBOARD_POPOVER_WIDTH: f32 = 360.0;
+/// The clipboard with its emoji, faces and symbols. It is less high on a low monitor.
+pub const CLIPBOARD_POPOVER_WIDTH: f32 = 380.0;
+pub const CLIPBOARD_POPOVER_HEIGHT: f32 = 444.0;
 /// Between the dock and what a click opens above it. The scale does not change it.
 pub const POPOVER_GAP: f32 = 10.0;
 /// Between the largest icon and a live preview.
@@ -553,7 +537,7 @@ pub const LAUNCHER_WIDTH: f32 = 580.0;
 pub const LAUNCHER_MAX_HEIGHT: f32 = 440.0;
 
 /// The settings, an ordinary window. It is less high on a low monitor.
-pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (760.0, 648.0);
+pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (760.0, 708.0);
 pub const SETTINGS_SIDEBAR_WIDTH: f32 = 190.0;
 /// The corners that Windows 11 gives to every window.
 pub const WINDOW_RADIUS: f32 = 8.0;
@@ -584,6 +568,8 @@ pub const PREVIEW_CARD_HEIGHT: f32 = 132.0;
 
 pub const FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const FONT_FALLBACK: &str = "Segoe UI";
+/// The colored pictures of Windows 11.
+pub const FONT_EMOJI: &str = "Segoe UI Emoji";
 pub const FONT_SIZE_LABEL: f32 = 12.5;
 pub const FONT_SIZE_CAPTION: f32 = 11.0;
 /// The name of a page in the settings.
@@ -592,6 +578,8 @@ pub const FONT_SIZE_TITLE: f32 = 17.0;
 pub const FONT_SIZE_HEADLINE: f32 = 28.0;
 /// A number on the cards of the flip clock.
 pub const FONT_SIZE_FLIP: f32 = 40.0;
+/// The same on the dock, with the date below the cards and without it.
+pub const FONT_SIZE_FLIP_DOCK: [f32; 2] = [19.0, 26.0];
 /// The name of a page of the Control Center.
 pub const FONT_SIZE_PAGE: f32 = 14.0;
 /// The clock on the island, which gets smaller together with the dock.
@@ -599,6 +587,10 @@ pub const FONT_SIZE_TIME: f32 = 14.5;
 pub const FONT_SIZE_DATE: f32 = 12.0;
 /// What is typed, and the result of a sum.
 pub const FONT_SIZE_INPUT: f32 = 15.0;
+/// What the cells of the clipboard popover offer.
+pub const FONT_SIZE_EMOJI: f32 = 26.0;
+pub const FONT_SIZE_KAOMOJI: f32 = 14.0;
+pub const FONT_SIZE_SIGN: f32 = 19.0;
 /// The names below the icons of the launcher, in two lines at most.
 pub const FONT_SIZE_APP: f32 = 11.5;
 pub const LINE_HEIGHT_APP: f32 = 15.0;
@@ -636,9 +628,6 @@ mod tests {
         .chain(GLASS_RIM_PILL_CONTROL)
         .chain(GLASS_SEPARATOR)
         .chain(GLASS_SHEEN)
-        .chain(WAVE_BODY)
-        .chain(WAVE_CREST)
-        .chain(WAVE_SHADE)
         {
             let max = color.r.max(color.g).max(color.b);
             let min = color.r.min(color.g).min(color.b);

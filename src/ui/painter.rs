@@ -57,9 +57,16 @@ impl<'a, 'b> Painter<'a, 'b> {
             .text(text, rect, TextStyle::Caption, align, color);
     }
 
-    /// Text that is typed, with the caret behind it. If there is not enough room, its
-    /// end is what can be seen.
-    pub fn input(&mut self, text: &str, hint: &str, room: &RectF, style: TextStyle, caret: f32) {
+    /// Text that is typed, with the caret behind it, unless something else has the focus.
+    /// If there is not enough room, its end is what can be seen.
+    pub fn input(
+        &mut self,
+        text: &str,
+        hint: &str,
+        room: &RectF,
+        style: TextStyle,
+        caret: Option<f32>,
+    ) {
         let (ink, s) = (self.ink, self.s);
         let width = self.canvas.text_width(text, style);
         let shift = (width - room.w).max(0.0);
@@ -74,8 +81,10 @@ impl<'a, 'b> Painter<'a, 'b> {
                 canvas.text(text, &line, style, TextAlign::Leading, ink.primary);
             }
         });
-        let end = if text.is_empty() { 0.0 } else { width - shift };
-        self.caret(room.x + end, room.center_y(), caret);
+        if let Some(height) = caret {
+            let end = if text.is_empty() { 0.0 } else { width - shift };
+            self.caret(room.x + end, room.center_y(), height);
+        }
     }
 
     /// Where the next letter goes. It has sharp edges, and is always equally wide.

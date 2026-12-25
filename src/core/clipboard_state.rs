@@ -1,12 +1,13 @@
-//! The texts that were copied last, so that an older one can be copied again.
+//! The texts and pictures that were copied last, so that an older one can be copied again.
 //!
 //! They are in memory and nowhere else. Nothing here writes them to a file or a log, and
-//! their letters are overwritten as soon as they are forgotten. That is all that the dock
-//! can do: what Windows needs to hand them over and to draw them belongs to Windows.
+//! they are overwritten as soon as they are forgotten. That is all that the dock can do:
+//! what Windows needs to hand them over and to draw them belongs to Windows.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use super::dib::{Dib, Thumbnail};
 use super::password::wipe;
 
 /// The most texts that are kept.
@@ -15,6 +16,15 @@ pub const MOST_CLIPS: usize = 25;
 pub const LONGEST_CLIP: usize = 256 * 1024;
 /// The most bytes of all texts together. With everything around them, it is less than 2 MB.
 pub const MOST_BYTES: usize = 1_900_000;
+
+/// The most pictures that are kept, besides the texts.
+pub const MOST_IMAGES: usize = 5;
+/// The largest picture that is kept, in bytes.
+pub const LARGEST_IMAGE: usize = 8 * 1024 * 1024;
+/// The largest one that is looked at. It may get smaller, see `ClipImage::read`.
+pub const LARGEST_COPY: usize = LARGEST_IMAGE / 3 * 4 + 1024;
+/// The most bytes of all pictures together, with their thumbnails.
+pub const MOST_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 
 /// How much of a line is shown at most, in letters.
 const LINE: usize = 200;
@@ -61,22 +71,129 @@ impl fmt::Debug for PrivateText {
     }
 }
 
-/// Stays the same for as long as the text is kept.
+/// Bytes that nobody else has to know. They are overwritten as well.
+#[derive(Clone, PartialEq, Eq)]
+struct PrivateBytes(Vec<u8>);
+
+impl Drop for PrivateBytes {
+    fn drop(&mut self) {
+        // A picture has millions of them, so most of them go in groups of eight.
+        // SAFETY: every group of eight bytes is a number.
+        let (start, middle, end) = unsafe { self.0.align_to_mut::<u64>() };
+        wipe(start);
+        wipe(middle);
+        wipe(end);
+    }
+}
+
+/// A picture as an app has put it on the clipboard.
+#[derive(Clone)]
+pub struct ClipImage {
+    dib: PrivateBytes,
+    thumbnail: PrivateBytes,
+    thumbnail_size: (u32, u32),
+    /// In pixels.
+    pub size: (u32, u32),
+}
+
+impl ClipImage {
+    /// Makes a thumbnail of it that fits into `room`. `None` if it is broken, or too large.
+    ///
+    /// All of the screen in one picture often is, only because an app leaves room for a
+    /// transparency that is not there. Then it is kept without that.
+    pub fn read(bytes: Vec<u8>, room: (u32, u32)) -> Option<Self> {
+        let bytes = PrivateBytes(bytes);
+        let dib = Dib::parse(&bytes.0)?;
+        let smaller = if bytes.0.len() > LARGEST_IMAGE {
+            let without_alpha = dib.without_alpha().map(PrivateBytes);
+            Some(without_alpha.filter(|bytes| bytes.0.len() <= LARGEST_IMAGE)?)
+        } else {
+            None
+        };
+        let Thumbnail {
+            width,
+            height,
+            bgra,
+        } = dib.thumbnail(room);
+        Some(Self {
+            thumbnail: PrivateBytes(bgra),
+            thumbnail_size: (width, height),
+            size: (dib.width, dib.height),
+            dib: smaller.unwrap_or(bytes),
+        })
+    }
+
+    /// The picture with its header, as the clipboard wants it.
+    pub fn dib(&self) -> &[u8] {
+        &self.dib.0
+    }
+
+    /// Its size, and four bytes for each pixel: see `Thumbnail`.
+    pub fn thumbnail(&self) -> ((u32, u32), &[u8]) {
+        (self.thumbnail_size, &self.thumbnail.0)
+    }
+}
+
+impl PartialEq for ClipImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.dib == other.dib
+    }
+}
+
+impl fmt::Debug for ClipImage {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "ClipImage {}x{}", self.size.0, self.size.1)
+    }
+}
+
+/// What was copied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipKind {
+    Text(PrivateText),
+    Image(ClipImage),
+}
+
+impl ClipKind {
+    fn is_image(&self) -> bool {
+        matches!(self, Self::Image(_))
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.as_str().len(),
+            Self::Image(image) => image.dib.0.len() + image.thumbnail.0.len(),
+        }
+    }
+
+    /// How many of its kind are kept, how large each of them can be, and all together.
+    fn limits(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Text(_) => (MOST_CLIPS, LONGEST_CLIP, MOST_BYTES),
+            // The picture itself was measured when it was read.
+            Self::Image(_) => (MOST_IMAGES, MOST_IMAGE_BYTES, MOST_IMAGE_BYTES),
+        }
+    }
+}
+
+/// Stays the same for as long as it is kept.
 pub type ClipId = u32;
 
 #[derive(Debug)]
 pub struct Clip {
     pub id: ClipId,
-    pub text: PrivateText,
+    pub content: ClipKind,
     pub copied: Instant,
     /// The user wants to keep it until the dock ends.
     pub is_pinned: bool,
 }
 
 impl Clip {
-    /// What the list shows of it: its first two lines with anything in them.
+    /// What the list shows of a text: its first two lines with anything in them.
     pub fn lines(&self) -> Vec<PrivateText> {
-        let lines = self.text.as_str().lines().map(clean);
+        let ClipKind::Text(text) = &self.content else {
+            return Vec::new();
+        };
+        let lines = text.as_str().lines().map(clean);
         let mut lines = lines.filter(|line| !line.0.is_empty());
         let mut shown: Vec<_> = lines.by_ref().take(2).collect();
         if let (Some(last), Some(_)) = (shown.last_mut(), lines.next()) {
@@ -136,19 +253,26 @@ impl ClipboardState {
     }
 
     /// Something was copied. Returns whether the list is another one now.
-    pub fn copy(&mut self, text: PrivateText, now: Instant) -> bool {
-        if let Some(index) = self.clips.iter().position(|clip| clip.text == text) {
+    pub fn copy(&mut self, content: ClipKind, now: Instant) -> bool {
+        let mut clips = self.clips.iter();
+        if let Some(index) = clips.position(|clip| clip.content == content) {
             self.raise(index, now);
             return true;
         }
-        let is_empty = text.as_str().trim().is_empty();
-        if is_empty || !self.make_room(text.as_str().len()) {
+        let is_empty = match &content {
+            ClipKind::Text(text) => text.as_str().trim().is_empty(),
+            ClipKind::Image(_) => false,
+        };
+        if is_empty || !self.make_room(&content) {
             return false;
         }
         self.next_id = self.next_id.wrapping_add(1);
         let clip = Clip {
             id: self.next_id,
-            text: text.compact(),
+            content: match content {
+                ClipKind::Text(text) => ClipKind::Text(text.compact()),
+                image => image,
+            },
             copied: now,
             is_pinned: false,
         };
@@ -161,19 +285,28 @@ impl ClipboardState {
         self.clips[0].copied = now;
     }
 
-    /// Forgets the oldest texts until there is room for one of this size. Returns `false`
-    /// if the pins need too much of it, or if there will never be enough.
-    fn make_room(&mut self, size: usize) -> bool {
-        let bytes = |clips: &mut dyn Iterator<Item = &Clip>| -> usize {
-            clips.map(|clip| clip.text.as_str().len()).sum()
+    /// Forgets the oldest texts until there is room for one more, or the oldest pictures
+    /// for a picture. Returns `false` if the pins need too much of it, or if there will
+    /// never be enough.
+    fn make_room(&mut self, content: &ClipKind) -> bool {
+        let (most, largest, room) = content.limits();
+        let (size, is_image) = (content.bytes(), content.is_image());
+        let is_alike = |clip: &&Clip| clip.content.is_image() == is_image;
+        let has_room = |clips: &mut dyn Iterator<Item = &Clip>| {
+            let (mut count, mut used) = (0, 0);
+            for clip in clips.filter(is_alike) {
+                count += 1;
+                used += clip.content.bytes();
+            }
+            count < most && used + size <= room
         };
         let mut pins = self.clips.iter().filter(|clip| clip.is_pinned);
-        let is_full = pins.clone().count() >= MOST_CLIPS || bytes(&mut pins) + size > MOST_BYTES;
-        if is_full || size > LONGEST_CLIP {
+        if size > largest || !has_room(&mut pins) {
             return false;
         }
-        while self.clips.len() >= MOST_CLIPS || bytes(&mut self.clips.iter()) + size > MOST_BYTES {
-            let Some(oldest) = self.clips.iter().rposition(|clip| !clip.is_pinned) else {
+        while !has_room(&mut self.clips.iter()) {
+            let can_go = |clip: &Clip| !clip.is_pinned && is_alike(&clip);
+            let Some(oldest) = self.clips.iter().rposition(can_go) else {
                 return false;
             };
             self.clips.remove(oldest);
@@ -223,9 +356,23 @@ impl ClipboardState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::dib::tests::picture;
 
-    fn text(text: impl Into<String>) -> PrivateText {
-        PrivateText::new(text.into())
+    fn text(text: impl Into<String>) -> ClipKind {
+        ClipKind::Text(PrivateText::new(text.into()))
+    }
+
+    /// A picture in one color, with this many bytes in each pixel row of 250.
+    fn image(color: u32, height: u32) -> ClipKind {
+        let bytes = picture(250, height, |_, _| color);
+        ClipKind::Image(ClipImage::read(bytes, (180, 54)).unwrap())
+    }
+
+    fn letters(clip: &Clip) -> &str {
+        match &clip.content {
+            ClipKind::Text(text) => text.as_str(),
+            ClipKind::Image(_) => "a picture",
+        }
     }
 
     fn state(texts: &[&str]) -> ClipboardState {
@@ -237,18 +384,11 @@ mod tests {
     }
 
     fn texts(state: &ClipboardState) -> Vec<&str> {
-        state
-            .clips()
-            .iter()
-            .map(|clip| clip.text.as_str())
-            .collect()
+        state.clips().iter().map(letters).collect()
     }
 
     fn id_of(state: &ClipboardState, wanted: &str) -> ClipId {
-        let clip = state
-            .clips()
-            .iter()
-            .find(|clip| clip.text.as_str() == wanted);
+        let clip = state.clips().iter().find(|clip| letters(clip) == wanted);
         clip.unwrap().id
     }
 
@@ -290,7 +430,7 @@ mod tests {
         let long = |letter: &str| text(letter.repeat(LONGEST_CLIP));
         for letter in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
             assert!(state.copy(long(letter), Instant::now()));
-            let used: usize = state.clips().iter().map(|c| c.text.as_str().len()).sum();
+            let used: usize = state.clips().iter().map(|c| c.content.bytes()).sum();
             assert!(used <= MOST_BYTES);
         }
         assert!(texts(&state)[0].starts_with('j'), "the last one is there");
@@ -298,8 +438,11 @@ mod tests {
         // The memory that is really used counts, and not only the letters.
         let mut roomy = String::with_capacity(50 * 1024 * 1024);
         roomy.push_str("short");
-        state.copy(PrivateText::new(roomy), Instant::now());
-        assert!(state.clips()[0].text.0.capacity() < 100);
+        state.copy(text(roomy), Instant::now());
+        let ClipKind::Text(kept) = &state.clips()[0].content else {
+            panic!("a text");
+        };
+        assert!(kept.0.capacity() < 100);
     }
 
     #[test]
@@ -352,7 +495,7 @@ mod tests {
         let mut state = state(&["one", "two"]);
         let one = id_of(&state, "one");
         let again = state.copy_again(one, Instant::now()).unwrap();
-        assert_eq!(again.text.as_str(), "one");
+        assert_eq!(letters(again), "one");
         assert_eq!(texts(&state), ["one", "two"]);
         assert!(state.copy_again(999, Instant::now()).is_none());
     }
@@ -408,6 +551,79 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_kept_as_it_is_and_with_a_thumbnail() {
+        let bytes = picture(320, 200, |x, y| 0xFF00_0000 | x << 8 | y);
+        let read = |bytes: &[u8]| ClipImage::read(bytes.to_vec(), (180, 54));
+        let image = read(&bytes).unwrap();
+        assert_eq!(image.dib(), bytes);
+        assert_eq!(image.size, (320, 200));
+        let (size, pixels) = image.thumbnail();
+        assert_eq!((size, pixels.len()), ((86, 54), 86 * 54 * 4));
+        assert!(read(&bytes[..bytes.len() - 1]).is_none());
+        assert!(read(b"no picture").is_none());
+    }
+
+    /// The screen of this PC has more than 8 MB with four bytes for each pixel.
+    #[test]
+    fn a_picture_of_the_whole_screen_is_kept_but_nothing_larger() {
+        let screen = |w: u32, h: u32| picture(w, h, |x, _| 0xFF00_0000 | x);
+        let read = |bytes: &[u8]| ClipImage::read(bytes.to_vec(), (180, 54));
+        let hd = screen(1920, 1080);
+        assert!(read(&hd).unwrap().dib() == hd, "as it is");
+        let screen_of_this_pc = screen(1920, 1200);
+        assert!((LARGEST_IMAGE..LARGEST_COPY).contains(&screen_of_this_pc.len()));
+        let kept = read(&screen_of_this_pc).unwrap();
+        assert_eq!(kept.dib().len(), 40 + 1920 * 1200 * 3);
+        assert_eq!(kept.size, (1920, 1200));
+        assert!(read(&screen(2560, 1440)).is_none());
+    }
+
+    #[test]
+    fn pictures_and_texts_do_not_push_out_each_other() {
+        let mut state = state(&["one", "two"]);
+        for color in 0..8 {
+            assert!(state.copy(image(color, 10), Instant::now()));
+        }
+        assert_eq!(state.clips().len(), 2 + MOST_IMAGES);
+        for number in 0..40 {
+            state.copy(text(number.to_string()), Instant::now());
+        }
+        let pictures = state.clips().iter().filter(|clip| clip.content.is_image());
+        assert_eq!(pictures.count(), MOST_IMAGES);
+        assert_eq!(state.clips().len(), MOST_CLIPS + MOST_IMAGES);
+        // The same picture comes to the top, and is not there twice.
+        assert!(state.copy(image(5, 10), Instant::now()));
+        assert!(state.clips()[0].content.is_image());
+        assert_eq!(state.clips().len(), MOST_CLIPS + MOST_IMAGES);
+        assert!(state.clips()[0].lines().is_empty());
+    }
+
+    #[test]
+    fn all_pictures_together_need_at_most_twelve_megabytes() {
+        let mut state = ClipboardState::default();
+        let used = |state: &ClipboardState| -> usize {
+            state.clips().iter().map(|clip| clip.content.bytes()).sum()
+        };
+        // 3 MB each: 250 pixels with 4 bytes in 3000 rows.
+        for color in 0..5 {
+            assert!(state.copy(image(color, 3000), Instant::now()));
+            assert!(used(&state) <= MOST_IMAGE_BYTES);
+        }
+        assert_eq!(state.clips().len(), 4);
+        // Pins stay, even if there is no room for another one then.
+        for index in 0..4 {
+            let id = state.clips()[index].id;
+            state.toggle_pin(id);
+        }
+        assert!(!state.copy(image(9, 3000), Instant::now()));
+        assert!(state.copy(image(9, 10), Instant::now()), "a small one fits");
+        assert_eq!(state.clips().len(), 5);
+        assert!(!state.copy(image(10, 3000), Instant::now()));
+        assert_eq!(state.clips().len(), 5, "nothing was forgotten for nothing");
+        assert!(state.clear() && state.clear() && used(&state) == 0);
+    }
+
+    #[test]
     fn an_age_has_only_a_few_letters() {
         for (seconds, expected) in [
             (0, "now"),
@@ -425,7 +641,12 @@ mod tests {
 
     #[test]
     fn a_report_about_an_error_shows_no_text() {
-        let state = state(&["my secret"]);
-        assert!(!format!("{state:?}").contains("secret"));
+        let mut state = state(&["my secret"]);
+        state.copy(image(0x5353_5353, 3), Instant::now());
+        let report = format!("{state:?}");
+        assert!(
+            !report.contains("secret") && !report.contains("83, 83"),
+            "{report}"
+        );
     }
 }

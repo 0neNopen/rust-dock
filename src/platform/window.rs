@@ -541,7 +541,8 @@ impl OverlayWindow {
                 // the clicks of every window below. The old region stays.
                 return;
             }
-            if SetWindowRgn(self.hwnd, Some(handle), false) == 0 {
+            // Without a redraw, the change could wait for the next one of this window.
+            if SetWindowRgn(self.hwnd, Some(handle), true) == 0 {
                 let _ = DeleteObject(handle.into());
             } else {
                 self.region = Some(region);
@@ -579,7 +580,7 @@ impl Drop for OverlayWindow {
     }
 }
 
-const TIMERS: [TimerId; 9] = [
+const TIMERS: [TimerId; 10] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
@@ -589,6 +590,7 @@ const TIMERS: [TimerId; 9] = [
     TimerId::SaveConfig,
     TimerId::HideOsd,
     TimerId::Backdrop,
+    TimerId::HandOff,
 ];
 
 fn timer_code(timer: TimerId) -> usize {

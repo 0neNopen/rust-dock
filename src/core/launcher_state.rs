@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::core::events::Key;
 use crate::core::symbol::Symbol;
 use crate::core::system_catalog::{SystemEntry, CATALOG};
+use crate::core::text_field;
 use crate::dock_store::PinnedApp;
 
 /// Apps beside each other in the grid.
@@ -741,35 +742,17 @@ impl LauncherState {
 
     /// Adds typed or pasted text. Returns whether anything has changed.
     pub fn insert(&mut self, text: &str) -> bool {
-        let before = self.query.len();
-        let room = MAX_QUERY.saturating_sub(self.query.chars().count());
-        // Only the first line. Control characters belong to shortcuts.
-        let line = text.lines().next().unwrap_or_default();
-        let line = if self.query.is_empty() {
-            line.trim_start()
-        } else {
-            line
-        };
-        let typed = line.chars().filter(|c| !c.is_control());
-        self.query.extend(typed.take(room));
-        self.changed_from(before)
+        let is_new = text_field::insert(&mut self.query, text, MAX_QUERY);
+        self.edited(is_new)
     }
 
     /// Deletes the last character, or the last word.
     pub fn delete(&mut self, whole_word: bool) -> bool {
-        let before = self.query.len();
-        if whole_word {
-            let rest = self.query.trim_end();
-            let end = rest.rfind(char::is_whitespace).map_or(0, |space| space + 1);
-            self.query.truncate(end);
-        } else {
-            self.query.pop();
-        }
-        self.changed_from(before)
+        let is_new = text_field::delete(&mut self.query, whole_word);
+        self.edited(is_new)
     }
 
-    fn changed_from(&mut self, length: usize) -> bool {
-        let is_new = self.query.len() != length;
+    fn edited(&mut self, is_new: bool) -> bool {
         if is_new {
             self.refresh();
         }
@@ -787,6 +770,7 @@ impl LauncherState {
         };
         let next = match key {
             Key::Enter | Key::Escape | Key::Backspace | Key::Delete => return false,
+            Key::Tab | Key::BackTab => return false,
             Key::Up | Key::Down if self.is_grid() => self.beside(index, key == Key::Down),
             Key::Up => index.saturating_sub(1),
             Key::Down => (index + 1).min(last),

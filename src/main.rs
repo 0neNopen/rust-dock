@@ -21,10 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use rust_dock::config::{self, Config, WebSearch};
-use rust_dock::core::calendar::Date;
+use rust_dock::core::calendar::LocalTime;
 use rust_dock::core::clipboard_state::{ClipId, ClipboardState};
 use rust_dock::core::contrast::{surroundings, AutoInk, Film};
-use rust_dock::core::control_state::{Change, ControlState};
+use rust_dock::core::control_state::{Change, ControlState, Volume};
 use rust_dock::core::dock_state::{
     DockItem, DockPhase, DockState, DockTarget, Popover, RunningWindow, ICON_REST,
 };
@@ -33,6 +33,7 @@ use rust_dock::core::events::{
     AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WinKey, WindowId,
 };
 use rust_dock::core::geometry::{RectF, RectPx};
+use rust_dock::core::input_catalog::{self, Catalog};
 use rust_dock::core::mixer_state::{MixerChange, MixerState};
 use rust_dock::core::osd::{Notice, Notices, SHOWN_FOR};
 use rust_dock::core::power_state::{Battery, PowerState};
@@ -51,6 +52,7 @@ use rust_dock::platform::display_project::DisplaySwitch;
 use rust_dock::platform::drag_drop::{resolve_pin, DropRegistration};
 use rust_dock::platform::flyout;
 use rust_dock::platform::fullscreen::{foreground_kind, probe_foreground, ForegroundKind};
+use rust_dock::platform::hand_off::{self, HandOff, Press};
 use rust_dock::platform::hotkeys::{KeyWatch, Shortcuts, Watched};
 use rust_dock::platform::icons::{IconRequest, IconWorker};
 use rust_dock::platform::launcher_index::{AppList, LauncherIndex};
@@ -76,13 +78,14 @@ use rust_dock::platform::{
 };
 use rust_dock::ui::calendar_popover::{Button, CalendarPopover, ClockLook};
 use rust_dock::ui::clipboard_popover::{self, ClipboardPopover};
+use rust_dock::ui::clock_face::{DockClock, DockLook};
 use rust_dock::ui::compositor::{is_device_lost, GlassSurface, IslandContent, Renderer, TextStyle};
 use rust_dock::ui::control_center::{
     island_symbols, Command, Content, Control, ControlCenter, ControlView, ARTWORK_KEY,
 };
 use rust_dock::ui::dock_layout::{
-    compute_dock_layout, popover_bottom, rest_centers, resting_bounds, wave, DockFrame,
-    DockLayoutSnapshot, IslandRoom,
+    compute_dock_layout, popover_bottom, rest_centers, resting_bounds, wave as icon_sizes,
+    DockFrame, DockLayoutSnapshot, IslandRoom,
 };
 use rust_dock::ui::eyedropper::Eyedropper;
 use rust_dock::ui::glass_menu::{self, app_menu, power_menu, GlassMenu};
@@ -94,6 +97,8 @@ use rust_dock::ui::project_popover::{self, ProjectPopover};
 use rust_dock::ui::settings_window::{self, Sample, SettingsWindow};
 use rust_dock::ui::shadow::{Depth, PaneShadow, Shade};
 use rust_dock::ui::theme::{self, GlassStyle};
+use rust_dock::ui::wave::{self, Room, Scene};
+use rust_dock::ui::wave_window::WaveWindow;
 
 const PREVIEW_INTENT_MS: u32 = 250;
 /// Long enough to cross the gap between an icon and its preview.
@@ -108,6 +113,9 @@ const SAVE_DELAY_MS: u32 = 300;
 const LOOKS_MS: [u32; 3] = [150, 350, 900];
 /// How long more messages may come in before their picture is drawn.
 const LONGEST_BATCH: Duration = Duration::from_millis(8);
+/// How often the dock is drawn again after its shadow has moved. Windows notices the new
+/// holes of that window a moment later, and the glass above them would keep the old shadow.
+const AFTER_SHADOW: u8 = 3;
 /// Windows leaves this much space around the hidden tray icons, in DIPs.
 const TRAY_MARGIN: f32 = 12.0;
 /// Where Windows has everything about the battery, and its own switch for Energy Saver.
@@ -242,6 +250,8 @@ struct App {
     /// `None` while they are closed: then nothing of them exists.
     settings: Option<SettingsWindow>,
     surface: GlassSurface,
+    /// Has the glass of the dock while music bends it.
+    wave_window: Option<WaveWindow>,
     shadow: Option<PaneShadow>,
     renderer: Renderer,
     preview: PreviewPopover,
@@ -268,6 +278,8 @@ struct App {
     foreground: Option<WindowId>,
     /// The window that was in front when the open popover was asked for.
     behind_popover: Option<WindowId>,
+    /// What is pressed for the user in that window, as soon as it can take it.
+    hand_off: Option<HandOff>,
     state: DockState,
     controls: ControlState,
     /// The battery, and what `vitals` has found.
@@ -291,10 +303,14 @@ struct App {
     was_up: bool,
     /// Where the open popover was drawn last.
     popover_bounds: RectPx,
-    /// The shape of the wave, and whether it has to be drawn.
+    /// What the music does to the glass, and whether it has to be shown.
     ripple: Ripple,
     wave_dirty: bool,
+    wave_room: Room,
+    last_wave: Instant,
     display_is_on: bool,
+    /// Pictures of the dock that are left to draw, see `AFTER_SHADOW`.
+    encores: u8,
     /// What the launcher index has found.
     installed: AppList,
     files: FileList,
@@ -335,7 +351,7 @@ impl App {
         renderer.set_style(GlassStyle::of(&config));
         let mut power = PowerState::default();
         power.set_power(power::read());
-        let room = island_room(&mut renderer, &config, &power);
+        let room = island_room(&mut renderer, &config, &power, monitor.dpi_scale());
         let hidden = taskbar_guard.is_some();
         let (frame, canvas) = dock_place(&config, &monitor, hidden, room, false);
 
@@ -400,6 +416,7 @@ impl App {
             keep_awake: None,
             settings: None,
             surface,
+            wave_window: None,
             shadow,
             renderer,
             preview,
@@ -419,8 +436,7 @@ impl App {
                 controls: island_symbols(controls.status()),
                 power: power.power(),
                 shows_percent: config.dock_battery_percent,
-                time: String::new(),
-                date: String::new(),
+                clock: DockClock::default(),
             },
             controls,
             power,
@@ -437,7 +453,10 @@ impl App {
             popover_bounds: RectPx::default(),
             ripple: Ripple::default(),
             wave_dirty: false,
+            wave_room: Room::default(),
+            last_wave: Instant::now(),
             display_is_on: true,
+            encores: 0,
             installed: AppList::default(),
             files: FileList::default(),
             saved: config.clone(),
@@ -448,6 +467,7 @@ impl App {
             windows: Vec::new(),
             foreground: None,
             behind_popover: None,
+            hand_off: None,
             layout: DockLayoutSnapshot::default(),
             icon_pixels: icon_pixels(&frame, &monitor),
             monitor,
@@ -555,6 +575,8 @@ impl App {
 
     fn is_animating(&self) -> bool {
         self.state.needs_animation_tick()
+            || self.encores > 0
+            || self.wave_is_sinking()
             || self.ink.needs_animation_tick()
             || self.popover_is_moving()
             || self.settings_are_moving()
@@ -576,6 +598,8 @@ impl App {
         self.outside_clicks.sync(window, watch);
         let keys = match self.state.popover() {
             _ if self.eyedropper.is_some() => Watched::Escape,
+            // The key that has closed the popover is still down, and belongs to it.
+            None if self.hand_off.is_some() => Watched::Hub,
             None | Some(Popover::Preview(_)) => Watched::Nothing,
             Some(Popover::Launcher) if !is_unfocused => Watched::Nothing,
             Some(Popover::ControlCenter) if self.control_center.needs_keys() => Watched::Nothing,
@@ -584,7 +608,8 @@ impl App {
             }
             Some(Popover::ControlCenter | Popover::Calendar | Popover::Launcher) => Watched::Escape,
             Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => Watched::Menu,
-            Some(Popover::Clipboard) => Watched::List,
+            Some(Popover::Clipboard) if self.clipboard.window().has_focus() => Watched::Nothing,
+            Some(Popover::Clipboard) => Watched::Hub,
         };
         self.keys.sync(window, keys);
         self.look_ahead_of_dock();
@@ -617,7 +642,11 @@ impl App {
         }
         self.last_frame = Some(now);
         let dt = elapsed.max(MIN_FRAME).as_secs_f32();
-        self.dirty |= self.state.needs_animation_tick();
+        // The dock is drawn with it, because its pictures wait for the display.
+        let is_sinking = self.wave_is_sinking();
+        self.wave_dirty |= is_sinking;
+        self.dirty |= self.state.needs_animation_tick() || self.encores > 0 || is_sinking;
+        self.encores = self.encores.saturating_sub(1);
         self.state.tick(dt);
         if self.ink.needs_animation_tick() {
             self.ink.tick(dt);
@@ -690,6 +719,9 @@ impl App {
         let dpi = self.monitor.dpi_scale();
         if self.state.is_fully_hidden() {
             self.surface.set_shown(false);
+            if let Some(wave) = &mut self.wave_window {
+                wave.rest();
+            }
             if let Some(shadow) = &mut self.shadow {
                 shadow.hide();
             }
@@ -702,12 +734,22 @@ impl App {
         }
         self.last_draw = Instant::now();
         self.renderer.set_dark_ink(self.ink.share());
-        let rendered =
-            self.renderer
-                .render_dock(&mut self.surface, &self.state, &self.layout, &self.island);
+        let bent = self.wave_window.as_ref().filter(|window| window.is_up());
+        // The dock slides, or has got another width. Its glass follows in the same frame.
+        let has_moved = bent.is_some_and(|window| !window.is_at(self.canvas, &self.scene()));
+        let rendered = self.renderer.render_dock(
+            &mut self.surface,
+            &self.state,
+            &self.layout,
+            &self.island,
+            bent.is_some(),
+        );
         if let Err(error) = rendered {
             self.recover_from(&error);
             return;
+        }
+        if has_moved {
+            self.bend_glass();
         }
         let engaged = self.state.is_engaged();
         self.window
@@ -723,13 +765,17 @@ impl App {
         };
         let dpi = self.monitor.dpi_scale();
         let scale = self.layout.scale * dpi;
-        let pills = std::iter::once(self.layout.pill).chain(self.layout.island_pill());
         let on_screen = |pill: RectF| {
             let pane = pill.to_px(dpi).offset(self.canvas.left, self.canvas.top);
             (pane, theme::DOCK_CORNER_RADIUS * scale)
         };
         let shade = Shade {
-            panes: pills.map(on_screen).collect(),
+            panes: self.layout.pills().into_iter().map(on_screen).collect(),
+            rise: if self.config.dock_audio_wave {
+                wave::rise(scale) as i32
+            } else {
+                0
+            },
             depth: Depth::PANE,
             scale,
             // It fades while the dock slides out behind the taskbar.
@@ -741,15 +787,21 @@ impl App {
                 ..self.monitor.bounds
             },
         };
-        shadow.show_or_hide(&shade);
+        let bent = self.wave_window.as_ref().and_then(WaveWindow::bent);
+        if shadow.show_or_hide(&shade, bent) {
+            self.encores = AFTER_SHADOW;
+        }
     }
 
     /// Puts everything above other topmost windows. From top to bottom: the pill of a
-    /// key, the open popover, the dock, and the shadows of all.
+    /// key, the open popover, the dock, its bent glass, and the shadows of all.
     fn raise(&self) {
         self.window.raise();
         if let Some(shadow) = &self.shadow {
             shadow.place_below(self.window.hwnd());
+        }
+        if let Some(wave) = &self.wave_window {
+            wave.place_below(self.window.hwnd());
         }
         for popover in self.popovers() {
             if popover.is_open() {
@@ -831,6 +883,7 @@ impl App {
         self.close_popover();
         self.close_settings();
         self.osd.hide();
+        self.wave_window = None;
         self.surface.invalidate();
         let recovered = self.renderer.recover().and_then(|()| self.resize_surface());
         match recovered {
@@ -867,7 +920,7 @@ impl App {
         let pointer = self
             .pointer_x
             .filter(|_| !on_button && self.state.dragging().is_none());
-        let sizes = wave(&self.state, &self.frame, self.viewport().0, pointer);
+        let sizes = icon_sizes(&self.state, &self.frame, self.viewport().0, pointer);
         self.state.set_icon_targets(&sizes);
         self.dirty = true;
     }
@@ -1005,7 +1058,7 @@ impl App {
     /// Fits the dock to the monitor, the taskbar and the settings.
     fn place_dock(&mut self) {
         let hidden = self.taskbar_guard.is_some();
-        let room = island_room(&mut self.renderer, &self.config, &self.power);
+        let room = self.island_room();
         let is_roomy = self.settings.is_some();
         (self.frame, self.canvas) = dock_place(&self.config, &self.monitor, hidden, room, is_roomy);
         self.close_popover();
@@ -1025,6 +1078,11 @@ impl App {
         self.light_changed();
     }
 
+    fn island_room(&mut self) -> IslandRoom {
+        let dpi_scale = self.monitor.dpi_scale();
+        island_room(&mut self.renderer, &self.config, &self.power, dpi_scale)
+    }
+
     /// Changes the running dock. No window is created again, and what is open above
     /// the dock stays open unless the dock itself gets another shape.
     fn apply_config(&mut self, config: Config) {
@@ -1038,15 +1096,19 @@ impl App {
         self.state.set_mode(self.config.visibility_mode);
         self.renderer.set_style(GlassStyle::of(&self.config));
         self.sync_backdrop();
-        let room = island_room(&mut self.renderer, &self.config, &self.power);
+        let room = self.island_room();
         let frame = DockFrame::of(&self.config, self.frame.above_taskbar, room);
         if self.config.hide_windows_taskbar != self.taskbar_guard.is_some() {
             self.set_taskbar_hidden(self.config.hide_windows_taskbar);
-        } else if frame != self.frame {
+        } else if !frame.differs_only_in_the_clock(&self.frame) {
             self.place_dock();
-        } else {
-            self.render_popover();
+        } else if frame != self.frame {
+            // The calendar stays open, with its button for the clock below the pointer.
+            self.frame = frame;
+            self.reconcile();
+            self.light_changed();
         }
+        self.render_popover();
         self.dirty = true;
     }
 
@@ -1156,17 +1218,19 @@ impl App {
             let others = others.chain(settings).chain(tooltip).chain(loupe);
             others.collect()
         };
-        let ask = |window: WindowId, pane: &RectPx| {
+        let ask = |window: WindowId, pane: &RectPx, rise: i32| {
             let MonitorInfo { bounds, .. } = self.monitor;
-            let covers = others(window);
-            let parts = surroundings(pane, &bounds, self.monitor.dpi_scale(), &covers);
-            self.look(window, parts);
+            let (covers, dpi) = (others(window), self.monitor.dpi_scale());
+            self.look(window, surroundings(pane, rise, &bounds, dpi, &covers));
         };
         if is_up {
-            ask(window_id(self.window.hwnd()), &self.dock_place());
+            let is_bent = self.wave_window.as_ref().is_some_and(WaveWindow::is_up);
+            let scale = self.layout.scale * self.monitor.dpi_scale();
+            let rise = if is_bent { wave::rise(scale) as i32 } else { 0 };
+            ask(window_id(self.window.hwnd()), &self.dock_place(), rise);
         }
         for popover in &open {
-            ask(window_id(popover.hwnd()), &popover.bounds());
+            ask(window_id(popover.hwnd()), &popover.bounds(), 0);
         }
         is_up || !open.is_empty()
     }
@@ -1245,28 +1309,95 @@ impl App {
         let stage = Stage {
             is_enabled: self.config.dock_audio_wave,
             is_visible: self.display_is_on && !self.state.is_fully_hidden(),
-            is_muted: volume.is_some_and(|volume| volume.muted),
+            is_muted: volume.is_some_and(Volume::is_silent),
             saves_power: self.power.is_saving(),
         };
         if stage.is_open() != self.wave.is_some() {
             let start = || AudioWave::start(Some(window_id(window)));
             self.wave = stage.is_open().then(start);
-            self.ripple = Ripple::default();
+            if self.wave.is_some() {
+                self.ripple = Ripple::default();
+            }
             self.wave_dirty = true;
         }
     }
 
-    /// Draws the wave, and nothing else of the dock.
+    /// Nobody listens any more, and the glass comes to rest without the music.
+    fn wave_is_sinking(&self) -> bool {
+        let is_bent = self.wave_window.as_ref().is_some_and(WaveWindow::is_up);
+        is_bent && self.wave.is_none()
+    }
+
+    /// What the wave stands on right now.
+    fn scene(&self) -> Scene {
+        Scene {
+            pills: self.layout.pills(),
+            scale: self.layout.scale,
+            dpi_scale: self.monitor.dpi_scale(),
+            // It sinks while the dock slides out behind the taskbar.
+            room: self.wave_room.share() * (1.0 - self.state.slide()),
+        }
+    }
+
+    /// Bends the glass as the music wants it, in the next frame of the composition. This
+    /// frame also has everything else that changes before the message loop goes on. Returns
+    /// whether the glass is not flat.
+    fn bend_glass(&mut self) -> bool {
+        let scene = self.scene();
+        let Some(bodies) = wave::bodies(&self.ripple, &scene) else {
+            return false;
+        };
+        let (dock, queue) = (self.window.hwnd(), self.queue.clone());
+        let shown = match &mut self.wave_window {
+            Some(window) => window.show(&self.renderer, self.canvas, &scene, &bodies),
+            // It shows something from the next beat on.
+            None => WaveWindow::new(&self.renderer, self.canvas, dock, queue)
+                .map(|window| self.wave_window = Some(window)),
+        };
+        if let Err(error) = shown {
+            self.wave_window = None;
+            self.dirty = true;
+            self.recover_from(&error);
+        }
+        true
+    }
+
+    /// Something is open where the wave would rise.
+    fn is_open_above_dock(&self) -> bool {
+        let popovers = self.popovers().into_iter();
+        let mut all = popovers.chain([self.osd.window()]);
+        all.any(PopoverWindow::is_open)
+    }
+
+    /// Follows the music. The dock itself is only drawn again when its glass begins to bend,
+    /// and when it is flat again.
     fn present_wave(&mut self) {
         if !std::mem::take(&mut self.wave_dirty) {
             return;
         }
-        let (surface, scale) = (&mut self.surface, self.layout.scale);
-        if let Err(error) = self.renderer.render_wave(surface, &self.ripple, scale) {
-            return self.recover_from(&error);
+        let elapsed = self.last_wave.elapsed();
+        self.last_wave += elapsed;
+        let room = match &self.wave {
+            None => 0.0,
+            Some(_) if self.is_open_above_dock() => wave::LOW,
+            Some(_) => 1.0,
+        };
+        let room = room * wave::lift(self.controls.status().volume);
+        self.wave_room.follow(room, elapsed.as_secs_f32());
+        if self.wave.is_none() && self.wave_room.is_flat() {
+            self.ripple = Ripple::default();
         }
-        if self.ripple.is_still() {
-            self.trim_soon(); // The music is over.
+        let is_up = |app: &Self| app.wave_window.as_ref().is_some_and(WaveWindow::is_up);
+        let was_up = is_up(self);
+        if !self.bend_glass() {
+            self.wave_room.rest();
+            if let Some(window) = &mut self.wave_window {
+                window.rest();
+                self.trim_soon(); // The music is over. The window goes as well.
+            }
+        }
+        if is_up(self) != was_up {
+            self.present();
         }
     }
 
@@ -1332,24 +1463,14 @@ impl App {
         let now = clock::now();
         self.window
             .start_timer(TimerId::Clock, now.millis_to_next_minute());
-        let time = now.clock(self.config.clock_24h);
-        let date = clock::format_date(now.date, clock::SHORT_DATE);
-        if (&time, &date) == (&self.island.time, &self.island.date) {
+        let shown = dock_clock(&self.config, &now);
+        if shown == self.island.clock {
             return;
         }
-        let is_new_day = date != self.island.date;
-        (self.island.time, self.island.date) = (time, date);
+        self.island.clock = shown;
         self.dirty = true;
         self.calendar.set_now(&now, clock_look(&self.config));
         self.render_popover();
-        if is_new_day {
-            // Another month may need another width.
-            let width = clock_width(&mut self.renderer, &self.config, now.date);
-            if let Some(island) = &mut self.frame.island {
-                island.clock = Some(width);
-            }
-            self.retarget_icons();
-        }
     }
 
     /// Takes the hotkeys that the settings ask for.
@@ -1422,6 +1543,9 @@ impl App {
         }
         self.last_trim = Some(Instant::now());
         self.popover_closed = false;
+        // Not at the end of the music, or it could go a moment before the dock has its own
+        // glass again.
+        self.wave_window.take_if(|window| !window.is_up());
         self.renderer.trim();
         trim_working_set();
     }
@@ -1598,7 +1722,7 @@ impl App {
                 self.project_used(chosen);
             }
             AppEvent::PointerUp(Surface::Clipboard, x, y) => {
-                let chosen = self.clipboard.release(x, y);
+                let chosen = self.clipboard.release(&mut self.renderer, x, y);
                 self.clipboard_used(chosen);
             }
             AppEvent::PointerUp(Surface::Launcher, x, y) => {
@@ -1672,7 +1796,8 @@ impl App {
                     self.launcher.window(),
                 ];
                 let takes_keys = with_keys.iter().any(|popover| popover.is_open());
-                let is_same = win_tracker::foreground_window() == self.behind_popover;
+                let is_same = win_tracker::foreground_window() == self.behind_popover
+                    || self.clipboard.window().has_focus();
                 if takes_keys && !is_same && !system_controls::taskbar_has_focus() {
                     self.close_popover();
                 }
@@ -1731,7 +1856,8 @@ impl App {
             }
             AppEvent::ClipboardChanged => {
                 if let Some(watch) = &self.clipboard_watch {
-                    watch.changed();
+                    let scale = readable_scale(self.layout.scale) * self.monitor.dpi_scale();
+                    watch.changed(clipboard_popover::thumbnail_room(scale));
                 }
             }
             AppEvent::PixelsSeen => self.pixels_seen(),
@@ -1753,10 +1879,7 @@ impl App {
                 let chosen = self.project.key(key);
                 self.project_used(chosen);
             }
-            AppEvent::Key(key) if self.clipboard.window().is_open() => {
-                let chosen = self.clipboard.key(key);
-                self.clipboard_used(chosen);
-            }
+            AppEvent::Key(key) if self.clipboard.window().is_open() => self.clipboard_key(key),
             AppEvent::Key(key) => {
                 let chosen = self.menu.key(key);
                 self.menu_used(chosen);
@@ -1830,6 +1953,18 @@ impl App {
                 }
                 self.control_center.key_up();
             }
+            AppEvent::Typed(Surface::Clipboard, c) => {
+                if self.clipboard.typed(c) {
+                    self.render_popover();
+                }
+            }
+            AppEvent::KeyDown(Surface::Clipboard, press) => {
+                match self.clipboard.edit(&mut self.renderer, press) {
+                    Some(Key::Escape) => self.close_popover(),
+                    Some(key) => self.clipboard_key(key),
+                    None => self.render_popover(),
+                }
+            }
             AppEvent::Typed(_, c) => {
                 let is_new = self.launcher.typed(c);
                 self.launcher_used(Reaction::of(is_new));
@@ -1852,8 +1987,13 @@ impl App {
                 self.control_center_used(is_new, None);
             }
             AppEvent::Wheel(..) => {}
-            AppEvent::Deactivated(_) => {
-                if self.state.popover() == Some(&Popover::Launcher) {
+            AppEvent::Deactivated(surface) => {
+                let is_open = match self.state.popover() {
+                    Some(Popover::Launcher) => surface == Surface::Launcher,
+                    Some(Popover::Clipboard) => surface == Surface::Clipboard,
+                    _ => false,
+                };
+                if is_open {
                     self.close_popover();
                 }
             }
@@ -1885,6 +2025,7 @@ impl App {
             TimerId::Clock => self.sync_clock(),
             TimerId::SaveConfig => self.save_config(),
             TimerId::HideOsd => self.osd.fade_out(),
+            TimerId::HandOff => self.go_on_with_hand_off(),
             TimerId::Backdrop => {
                 let is_seen = self.look_around();
                 self.looks += 1;
@@ -2056,6 +2197,7 @@ impl App {
         }
         self.window.stop_timer(TimerId::PreviewIntent);
         self.stop_eyedropper();
+        self.hand_off = None;
         // The dock never takes the focus, so Windows would leave them open.
         system_controls::close_tray();
         if self.state.summon(popover) {
@@ -3026,14 +3168,14 @@ impl App {
 
     // ----- clipboard ------------------------------------------------------
 
-    /// Takes the texts that were copied in other apps.
+    /// Takes the texts and pictures that were copied in other apps.
     fn receive_copies(&mut self) {
         let Some(watch) = &self.clipboard_watch else {
             return;
         };
         let mut is_new = false;
-        for text in watch.take() {
-            is_new |= self.copies.copy(text, Instant::now());
+        for clip in watch.take() {
+            is_new |= self.copies.copy(clip, Instant::now());
         }
         if is_new && self.clipboard.window().is_open() {
             self.clipboard.update(&mut self.renderer, &self.copies);
@@ -3041,12 +3183,19 @@ impl App {
         }
     }
 
-    /// The pointer or a key did something in the history.
+    fn clipboard_key(&mut self, key: Key) {
+        let chosen = self.clipboard.key(&mut self.renderer, key);
+        self.clipboard_used(chosen);
+    }
+
+    /// The pointer or a key did something in the clipboard popover.
     fn clipboard_used(&mut self, chosen: Option<clipboard_popover::Choice>) {
         use clipboard_popover::Choice;
         let is_new = match chosen {
             None => false,
             Some(Choice::Copy(id)) => return self.copy_again(id),
+            Some(Choice::Insert(catalog, item)) => return self.insert(catalog, item),
+            Some(Choice::OpenGifs) => return self.hand_over(Press::Picker),
             Some(Choice::PickColor) => return self.start_eyedropper(),
             Some(Choice::TogglePin(id)) => self.copies.toggle_pin(id),
             Some(Choice::Delete(id)) => self.copies.delete(id),
@@ -3058,18 +3207,60 @@ impl App {
         self.render_popover();
     }
 
-    /// Puts an older text on the clipboard. The popover stays if another app is in the
+    /// Puts something older on the clipboard. The popover stays if another app is in the
     /// way, so the user can try it again.
     fn copy_again(&mut self, id: ClipId) {
         let (Some(watch), Some(clip)) = (&mut self.clipboard_watch, self.copies.get(id)) else {
             return;
         };
-        if let Err(error) = watch.copy_again(clip.text.as_str()) {
+        if let Err(error) = watch.copy_again(&clip.content) {
             tracing::warn!(%error, "cannot copy it again");
             return self.render_popover();
         }
         self.copies.copy_again(id, Instant::now());
+        self.paste();
+    }
+
+    /// The same for an emoji, a face or a symbol, which leaves no trace in the history.
+    fn insert(&mut self, catalog: Catalog, item: input_catalog::Item) {
+        let Some(watch) = &mut self.clipboard_watch else {
+            return;
+        };
+        if let Err(error) = watch.copy_in_passing(item) {
+            tracing::warn!(%error, "cannot copy it");
+            return self.render_popover();
+        }
+        self.clipboard.remember(catalog, item);
+        self.paste();
+    }
+
+    /// Closes the popover, and lets the app in front have what is on the clipboard now.
+    fn paste(&mut self) {
+        if self.config.clipboard_auto_paste {
+            self.hand_over(Press::Paste);
+        } else {
+            self.close_popover();
+        }
+    }
+
+    /// Closes the popover, and presses a few keys in the app that was there before it.
+    fn hand_over(&mut self, press: Press) {
+        // It has the focus, or gets it back as soon as the popover is gone.
+        let target = self.behind_popover;
         self.close_popover();
+        self.hand_off = target.map(|target| HandOff::new(press, target));
+        self.go_on_with_hand_off();
+    }
+
+    fn go_on_with_hand_off(&mut self) {
+        let Some(hand_off) = &mut self.hand_off else {
+            return;
+        };
+        if hand_off.go_on() {
+            self.hand_off = None;
+        } else {
+            self.window.start_timer(TimerId::HandOff, hand_off::LOOK_MS);
+        }
     }
 
     // ----- eyedropper -----------------------------------------------------
@@ -3391,33 +3582,32 @@ fn clock_look(config: &Config) -> ClockLook {
     }
 }
 
+fn dock_clock(config: &Config, now: &LocalTime) -> DockClock {
+    let date = config.show_dock_date;
+    DockClock {
+        style: config.calendar_clock_style,
+        reading: now.reading(config.clock_24h),
+        time: now.clock(config.clock_24h),
+        date: date.then(|| clock::format_date(now.date, clock::SHORT_DATE)),
+    }
+}
+
 /// How wide the parts of the island can get.
-fn island_room(renderer: &mut Renderer, config: &Config, power: &PowerState) -> IslandRoom {
+fn island_room(
+    renderer: &mut Renderer,
+    config: &Config,
+    power: &PowerState,
+    dpi_scale: f32,
+) -> IslandRoom {
     let percent = if config.dock_battery_percent {
         theme::BATTERY_GAP + renderer.measure("100%", TextStyle::Label)
     } else {
         0.0
     };
     IslandRoom {
-        clock: clock_width(renderer, config, clock::now().date),
+        clock: DockLook::of(config).measure(renderer, config.scale * dpi_scale),
         battery: power.battery().map(|_| theme::BATTERY_WIDTH + percent),
     }
-}
-
-/// Room for every minute of this month, so that the dock never moves when one of
-/// them is over. All digits have the same width.
-fn clock_width(renderer: &mut Renderer, config: &Config, today: Date) -> f32 {
-    let times: &[&str] = if config.clock_24h {
-        &["00:00"]
-    } else {
-        &["00:00 AM", "00:00 PM"]
-    };
-    let date = clock::format_date(Date { day: 28, ..today }, clock::SHORT_DATE);
-    let times = times.iter().map(|time| (*time, TextStyle::Time));
-    times
-        .chain([(date.as_str(), TextStyle::Date)])
-        .map(|(text, style)| renderer.measure(text, style))
-        .fold(0.0, f32::max)
 }
 
 /// The bitmap size for icons that stay sharp at the peak of the wave.

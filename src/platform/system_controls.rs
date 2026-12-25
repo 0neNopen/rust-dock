@@ -50,8 +50,10 @@ use windows::Win32::System::Wmi::{
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_B, VK_D, VK_ESCAPE, VK_LWIN, VK_N, VK_RETURN,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_B, VK_CONTROL, VK_D, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_N, VK_OEM_PERIOD, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, IsWindowVisible, PostMessageW, SetWindowPos, SC_MONITORPOWER,
@@ -59,6 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::audio_events::OWN_CHANGE;
+use super::hand_off::Press;
 use super::window::window_rect;
 use super::worker::{latest_only, Board, Outbox, Requests, Signal, Worker};
 use super::{flyout, hwnd, window_class, OwnedHandle};
@@ -989,7 +992,12 @@ fn strokes(keys: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
 
 /// Returns whether Windows took all of them.
 fn press(keys: &[VIRTUAL_KEY]) -> bool {
-    let input = |(key, is_up): (VIRTUAL_KEY, bool)| INPUT {
+    send(&strokes(keys))
+}
+
+/// Windows lets no other key come between these.
+fn send(strokes: &[(VIRTUAL_KEY, bool)]) -> bool {
+    let input = |&(key, is_up): &(VIRTUAL_KEY, bool)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
@@ -1004,7 +1012,7 @@ fn press(keys: &[VIRTUAL_KEY]) -> bool {
             },
         },
     };
-    let inputs: Vec<INPUT> = strokes(keys).into_iter().map(input).collect();
+    let inputs: Vec<INPUT> = strokes.iter().map(input).collect();
     // SAFETY: the slice holds initialized keyboard inputs.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     sent as usize == inputs.len()
@@ -1032,8 +1040,53 @@ pub fn show_desktop() {
 /// alone. So neither the menu bar of an app opens when it goes up, nor Start. And whoever
 /// has pressed the last key may take the focus.
 pub fn press_unassigned_key() {
-    const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
     press(&[UNASSIGNED]);
+}
+
+const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+/// Each side has a key of its own.
+const MODIFIERS: [VIRTUAL_KEY; 8] = [
+    VK_LSHIFT,
+    VK_RSHIFT,
+    VK_LCONTROL,
+    VK_RCONTROL,
+    VK_LMENU,
+    VK_RMENU,
+    VK_LWIN,
+    VK_RWIN,
+];
+
+/// The modifiers that are held down now, and Enter.
+pub fn held_keys() -> Vec<VIRTUAL_KEY> {
+    // SAFETY: no preconditions. The highest bit is set while the key is down.
+    let is_held = |key: &VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
+    let keys = MODIFIERS.into_iter().chain([VK_RETURN]);
+    keys.filter(is_held).collect()
+}
+
+/// These keys and nothing else: a modifier that is still held goes up before them.
+fn strokes_alone(keys: &[VIRTUAL_KEY], held: &[VIRTUAL_KEY]) -> Vec<(VIRTUAL_KEY, bool)> {
+    let modifiers = held.iter().filter(|key| MODIFIERS.contains(key));
+    let up: Vec<_> = modifiers.map(|key| (*key, true)).collect();
+    // See `press_unassigned_key`.
+    let before = if up.is_empty() {
+        Vec::new()
+    } else {
+        strokes(&[UNASSIGNED])
+    };
+    [before, up, strokes(keys)].concat()
+}
+
+/// Presses it in the app in front, where `held_keys` are held. Returns whether Windows
+/// took it.
+///
+/// An app that runs as administrator gets nothing of it, and Windows does not tell.
+pub fn press_for_app(what: Press, held: &[VIRTUAL_KEY]) -> bool {
+    let keys = match what {
+        Press::Paste => [VK_CONTROL, VK_V],
+        Press::Picker => [VK_LWIN, VK_OEM_PERIOD],
+    };
+    send(&strokes_alone(&keys, held))
 }
 
 /// A flag that is set as long as this exists.
@@ -1186,6 +1239,28 @@ mod tests {
             [(VK_LWIN, down), (VK_B, down), (VK_B, up), (VK_LWIN, up)]
         );
         assert_eq!(strokes(&[]), []);
+    }
+
+    /// Ctrl+Shift+V or Ctrl+Alt+V would mean something else.
+    #[test]
+    fn no_other_modifier_is_down_while_the_dock_pastes() {
+        let (down, up) = (false, true);
+        let paste = [
+            (VK_CONTROL, down),
+            (VK_V, down),
+            (VK_V, up),
+            (VK_CONTROL, up),
+        ];
+        assert_eq!(strokes_alone(&[VK_CONTROL, VK_V], &[]), paste);
+        // Enter has only chosen something. It means nothing together with these.
+        assert_eq!(strokes_alone(&[VK_CONTROL, VK_V], &[VK_RETURN]), paste);
+        let held = [VK_RSHIFT, VK_LMENU, VK_LWIN];
+        let strokes = strokes_alone(&[VK_CONTROL, VK_V], &held);
+        let (before, rest) = strokes.split_at(5);
+        // The app and Windows do not take them for keys that were pressed alone.
+        assert_eq!(before[..2], [(UNASSIGNED, down), (UNASSIGNED, up)]);
+        assert_eq!(before[2..], held.map(|key| (key, up)));
+        assert_eq!(rest, paste);
     }
 
     /// Every quick click would send another Win+B and Enter into the first one.

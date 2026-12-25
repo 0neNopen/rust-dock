@@ -3,6 +3,8 @@
 //! It knows where everything is, but not what it means. Whatever reacts to the pointer in
 //! a row has a name of the type `T`.
 
+use std::ops::Range;
+
 use crate::core::animation::Spring1D;
 use crate::core::geometry::RectF;
 use crate::ui::compositor::{TextAlign, TextStyle};
@@ -132,11 +134,57 @@ impl<T: Copy + PartialEq> List<T> {
         let Some((_, area)) = part else {
             return;
         };
-        let holds = |row: &&RectF| row.contains(area.x + area.w / 2.0, area.y);
-        if let Some(row) = self.rows.iter().find(holds) {
+        // A little below its edge, which may be the one of the row before as well.
+        let y = area.y + area.h / 2.0;
+        let holds = |row: &RectF| row.contains(area.x + area.w / 2.0, y);
+        if let Some(row) = self.rows.iter().position(holds) {
+            self.reveal_row(row);
+        }
+    }
+
+    /// The same for a row by its number.
+    pub fn reveal_row(&mut self, row: usize) {
+        if let Some(row) = self.rows.get(row) {
             let (furthest, least) = (row.y - self.view.y, row.bottom() - self.view.bottom());
             self.scroll_to(self.scroll.target().max(least).min(furthest));
         }
+    }
+
+    /// Begins again at the top, for rows that have nothing to do with those before.
+    pub fn restart(&mut self, rows: &Rows<T>) {
+        self.fill(rows);
+        self.scroll.snap_to(0.0);
+    }
+
+    /// Scrolls until this row is the first one, or as far as the list goes.
+    pub fn show_first(&mut self, row: usize) {
+        if let Some(row) = self.rows.get(row) {
+            self.scroll_to(row.y - self.view.y);
+        }
+    }
+
+    /// The first row that can be seen as soon as the list has stopped. One whose end is
+    /// about to leave does not count any more.
+    pub fn first_row(&self) -> usize {
+        const LEAVING: f32 = 8.0;
+        let top = self.view.y + self.scroll.target() + LEAVING * self.scale;
+        self.rows.partition_point(|row| row.bottom() <= top)
+    }
+
+    /// The rows that can be seen as soon as the list has stopped, those that can be seen
+    /// now, and a page of those that follow.
+    pub fn rows_in_sight(&self) -> [Range<usize>; 3] {
+        let from = |scrolled: f32| {
+            let (top, bottom) = (self.view.y + scrolled, self.view.bottom() + scrolled);
+            let first = self.rows.partition_point(|row| row.bottom() <= top);
+            first..self.rows.partition_point(|row| row.y < bottom)
+        };
+        let end = self.scroll.target();
+        [
+            from(end),
+            from(self.scroll.value()),
+            from(end + self.view.h),
+        ]
     }
 
     pub fn scrolled(&self) -> f32 {
@@ -404,6 +452,25 @@ mod tests {
         assert!(!list.is_moving(), "there is no such row");
     }
 
+    /// 100 of 200 DIPs can be seen, in rows of 40.
+    #[test]
+    fn a_list_can_begin_with_any_row_that_is_far_enough_from_its_end() {
+        let mut list = list(5);
+        for (row, scrolled, first) in [(1, 40.0, 1), (2, 80.0, 2), (4, 100.0, 2), (0, 0.0, 0)] {
+            list.show_first(row);
+            assert_eq!(list.first_row(), first, "at once, and not when it is there");
+            settle(&mut list);
+            assert!((list.scrolled() - scrolled).abs() < 0.3, "{row}");
+        }
+        list.show_first(9);
+        assert!(!list.is_moving(), "there is no such row");
+        // The first row is almost gone.
+        list.pull(0.0, -35.0);
+        assert_eq!(list.first_row(), 1);
+        list.pull(0.0, -30.0);
+        assert_eq!(list.first_row(), 0);
+    }
+
     #[test]
     fn only_what_can_be_seen_can_be_clicked() {
         let mut list = list(5);
@@ -447,6 +514,10 @@ mod tests {
         list.fill(&rows(0));
         settle(&mut list);
         assert_eq!(list.scrolled(), 0.0);
+        list.fill(&rows(6));
+        list.pull(0.0, -60.0);
+        list.restart(&rows(5));
+        assert!(list.scrolled() == 0.0 && !list.is_moving(), "at once");
         let elsewhere = List::new(RectF::new(6.0, 96.0, 188.0, 100.0), 1.0);
         list.fill(&rows(5));
         list.pull(0.0, -44.0);

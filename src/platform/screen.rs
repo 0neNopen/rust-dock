@@ -120,6 +120,20 @@ impl Picture {
         self.size.0
     }
 
+    /// For somebody else who draws into it. `finished` has the result.
+    pub fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    /// The pixels, as soon as everything is drawn.
+    pub fn finished(&mut self) -> &[[u8; 4]] {
+        // SAFETY: no preconditions.
+        unsafe {
+            let _ = GdiFlush();
+        }
+        self.pixels()
+    }
+
     /// The rows from top to bottom. A pixel is blue, green, red, and a byte without any
     /// meaning.
     pub fn pixels(&self) -> &[[u8; 4]] {

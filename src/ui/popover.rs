@@ -447,13 +447,15 @@ impl PopoverWindow {
                 let rect = rect.offset(self.bounds.left, self.bounds.top);
                 (rect, pane.radius * self.dpi_scale)
             };
-            shadow.show_or_hide(&Shade {
+            let shade = Shade {
                 panes: glass.iter().map(on_screen).collect(),
+                rise: 0,
                 depth: self.depth.unwrap_or(depth_of(glass.len())),
                 scale: self.scale * self.dpi_scale,
                 opacity: self.reveal.value(),
                 screen: self.screen,
-            });
+            };
+            shadow.show_or_hide(&shade, None);
         }
         // Shown last, so that the first visible frame is complete.
         self.window.set_visible(true);

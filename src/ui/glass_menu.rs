@@ -275,7 +275,7 @@ impl Page {
         let chosen = self.selection.chosen();
         match key {
             Key::Enter => return self.confirm(chosen?, now),
-            Key::Escape | Key::Backspace | Key::Delete => {}
+            Key::Escape | Key::Backspace | Key::Delete | Key::Tab | Key::BackTab => {}
             Key::Up | Key::Down | Key::Left | Key::Right => {
                 let next = self.layout.step(chosen, key);
                 self.select(|selection| selection.choose(next));

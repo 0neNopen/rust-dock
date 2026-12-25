@@ -36,6 +36,10 @@ pub enum Key {
     Right,
     Backspace,
     Delete,
+    /// To the next page.
+    Tab,
+    /// The same with Shift, to the page before.
+    BackTab,
 }
 
 impl Key {
@@ -120,6 +124,8 @@ pub enum TimerId {
     HideOsd,
     /// It is quiet behind the glass, so its light can be measured.
     Backdrop,
+    /// The app in front may be ready for the keys that the dock has for it.
+    HandOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -24,6 +24,7 @@ use crate::platform::clipboard;
 use crate::platform::hotkeys::{Hotkey, Problem};
 use crate::platform::tray::WindowIcon;
 use crate::platform::window::{window_rect, EventQueue, MonitorInfo, OverlayWindow};
+use crate::ui::clock_face::DockLook;
 use crate::ui::compositor::{
     Canvas, Dialog, Glass, GlassSurface, IslandContent, Picture, Renderer, Rim, TextAlign,
     TextStyle,
@@ -319,13 +320,13 @@ struct SampleLayout {
     attached: bool,
 }
 
-fn sample_panes(picture: &RectF, items: usize, attached: bool) -> SampleLayout {
+fn sample_panes(picture: &RectF, items: usize, clock: f32, attached: bool) -> SampleLayout {
     let s = SAMPLE_SCALE;
     let items = items.min(SAMPLE_ITEMS) as f32;
     let icons = items * (theme::ICON_BASE_SIZE + theme::ICON_GAP);
     let dock = (2.0 * theme::DOCK_PAD_X + theme::LAUNCHER_ICON_SIZE + icons) * s;
     let controls = 3.0 * theme::CONTROL_ICON_SIZE + 2.0 * theme::CONTROL_ICON_GAP;
-    let island = (controls + SAMPLE_CLOCK + 4.0 * theme::ZONE_PAD_X) * s;
+    let island = (controls + clock + 4.0 * theme::ZONE_PAD_X) * s;
     let gap = if attached {
         0.0
     } else {
@@ -340,9 +341,6 @@ fn sample_panes(picture: &RectF, items: usize, attached: bool) -> SampleLayout {
         attached,
     }
 }
-
-/// Room for the clock on the sample, at its full size.
-const SAMPLE_CLOCK: f32 = 74.0;
 
 /// Between Nusa and the dock, in the middle of the monitor. In screen pixels.
 /// `dock_top` is measured in DIPs from the top of the monitor.
@@ -1484,22 +1482,14 @@ fn draw_sample(canvas: &mut Canvas, panes: &[Glass], layout: &SampleLayout, samp
     x += (theme::ZONE_PAD_X - theme::CONTROL_ICON_GAP) * s;
     let line = RectF::new(x, top + 15.0 * s, 1.0, height - 30.0 * s);
     canvas.separator(&line);
-    let clock = RectF::new(
-        x + theme::ZONE_PAD_X * s,
-        y - 18.0 * s,
-        SAMPLE_CLOCK * s,
-        20.0 * s,
+    let left = x + theme::ZONE_PAD_X * s;
+    let room = RectF::new(
+        left,
+        y - theme::ICON_BASE_SIZE / 2.0 * s,
+        layout.island.right() - theme::ZONE_PAD_X * s - left,
+        theme::ICON_BASE_SIZE * s,
     );
-    let (center, time) = (TextAlign::Center, &sample.island.time);
-    canvas.text(time, &clock, TextStyle::Time, center, ink.primary);
-    let date = RectF::new(clock.x, y + s, clock.w, 16.0 * s);
-    canvas.text(
-        &sample.island.date,
-        &date,
-        TextStyle::Date,
-        center,
-        ink.quiet,
-    );
+    Painter::new(canvas).dock_clock(&room, &sample.island.clock);
 }
 
 // ----- window -------------------------------------------------------------
@@ -1688,9 +1678,10 @@ impl SettingsWindow {
             paint: paint_desktop,
         });
         let attached = page.config.control_pill_style == ControlPillStyle::Attached;
-        let sample_layout = picture
-            .as_ref()
-            .map(|picture| sample_panes(&picture.rect, sample.items.len(), attached));
+        let sample_layout = picture.as_ref().map(|picture| {
+            let clock = DockLook::of(&page.config).measure(renderer, SAMPLE_SCALE * self.scale);
+            sample_panes(&picture.rect, sample.items.len(), clock, attached)
+        });
         if let Some(sample_layout) = &sample_layout {
             let pane = |rect| Glass {
                 rect,
@@ -1731,6 +1722,7 @@ mod tests {
     use crate::core::power_state::Power;
     use crate::platform::window::{primary_monitor, window_rect};
     use crate::platform::{live_test_lock, OleGuard};
+    use crate::ui::clock_face::DockClock;
     use crate::ui::compositor::tests::Frame;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
@@ -1819,8 +1811,10 @@ mod tests {
                 if let Some(preview) = &layout.preview {
                     assert!(contains(&column, preview));
                     assert!(preview.bottom() <= layout.view.y);
-                    for attached in [true, false] {
-                        let sample = sample_panes(preview, 5, attached);
+                    // Also with the widest clock.
+                    let samples = [(true, 40.0), (false, 40.0), (true, 160.0), (false, 160.0)];
+                    for (attached, clock) in samples {
+                        let sample = sample_panes(preview, 5, clock, attached);
                         assert!(contains(preview, &sample.dock));
                         assert!(contains(preview, &sample.island));
                         assert!(!overlap(&sample.dock, &sample.island));
@@ -2592,8 +2586,11 @@ mod tests {
             controls: [Symbol::Wifi(3), Symbol::Volume(2), Symbol::Sliders],
             power: Power::default(),
             shows_percent: false,
-            time: "10:24".into(),
-            date: "Fri, Jul 24".into(),
+            clock: DockClock {
+                time: "10:24".into(),
+                date: Some("Fri, Jul 24".into()),
+                ..DockClock::default()
+            },
         };
         let sample = Sample {
             items: &[],
@@ -2603,9 +2600,7 @@ mod tests {
             let gui = |kind| GetGuiResources(GetCurrentProcess(), kind);
             (gui(GR_GDIOBJECTS), gui(GR_USEROBJECTS))
         };
-        let mut before = None;
-        for round in 0..6 {
-            let tab = Tab::ALL[round % Tab::ALL.len()];
+        let mut open_and_close = |tab: Tab| {
             let config = Config::default();
             let mut window =
                 SettingsWindow::open(&renderer, queue.clone(), &monitor, 1000.0, tab, &config)
@@ -2617,11 +2612,18 @@ mod tests {
             assert!(place.width() > 700 && place.height() >= 300, "{place:?}");
             drop(window);
             assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
-            // The first round loads what stays.
-            if round == 1 {
-                before = Some(count());
-            }
-        }
-        assert_eq!(before, Some(count()), "no handle is left");
+        };
+        // The first ones load what stays.
+        open_and_close(Tab::ALL[0]);
+        open_and_close(Tab::ALL[1]);
+        // Threads of other tests have handles as well, and some come or go meanwhile. What
+        // is left behind here is there every time.
+        let leaves_nothing = |_| {
+            let before = count();
+            Tab::ALL.into_iter().for_each(&mut open_and_close);
+            let after = count();
+            after.0 <= before.0 && after.1 <= before.1
+        };
+        assert!((0..3).any(leaves_nothing), "a handle is left each time");
     }
 }

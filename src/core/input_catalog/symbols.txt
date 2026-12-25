@@ -1,0 +1,242 @@
+# Arrows
+→	arrow right panah kanan
+←	arrow left panah kiri
+↑	arrow up panah atas
+↓	arrow down panah bawah
+↔	arrow left right panah
+↕	arrow up down panah
+↗	arrow up right panah
+↘	arrow down right panah
+↙	arrow down left panah
+↖	arrow up left panah
+⇒	arrow double right implies panah
+⇐	arrow double left panah
+⇑	arrow double up panah
+⇓	arrow double down panah
+⇔	arrow double equivalent panah
+↵	arrow enter return panah
+↩	arrow back undo kembali panah
+↪	arrow forward redo panah
+↻	arrow refresh reload ulang panah
+↺	arrow undo rotate ulang panah
+➜	arrow right bold panah
+➤	arrow right bold panah
+↦	arrow maps panah
+⟶	arrow long right panah
+# Math
+±	plus minus kurang lebih
+×	times multiply kali
+÷	divide division bagi
+−	minus subtract kurang
+≠	not equal tidak sama
+≈	almost approximately kira hampir
+≡	identical equivalent sama
+≤	less equal kurang sama
+≥	greater equal lebih sama
+∞	infinity tak hingga
+√	root square akar
+∛	root cube akar
+∑	sum sigma jumlah
+∏	product pi
+∫	integral
+∂	partial derivative turunan
+∆	delta difference increment selisih
+∇	nabla gradient
+∈	element member anggota
+∉	not element anggota
+∩	intersection irisan
+∪	union gabungan
+⊂	subset himpunan
+⊃	superset himpunan
+∅	empty set kosong himpunan
+∀	all every semua
+∃	exists ada
+¬	not negation bukan
+∧	and logic dan
+∨	or logic atau
+∴	therefore maka jadi
+∵	because karena
+∝	proportional sebanding
+∠	angle sudut
+⊥	perpendicular tegak lurus
+∥	parallel sejajar
+°	degree derajat suhu
+℃	celsius degree derajat suhu
+℉	fahrenheit degree derajat suhu
+‰	per mille thousand permil
+½	half fraction setengah pecahan
+⅓	third fraction sepertiga pecahan
+¼	quarter fraction seperempat pecahan
+¾	quarters three fraction pecahan
+⁰	zero power superscript pangkat
+¹	one power superscript pangkat
+²	two square power superscript pangkat kuadrat
+³	three cube power superscript pangkat kubik
+ⁿ	power superscript pangkat
+₁	one subscript indeks
+₂	two subscript indeks
+₃	three subscript indeks
+# Money
+Rp	rupiah indonesia money uang
+$	dollar money uang dolar
+€	euro money uang
+£	pound sterling money uang
+¥	yen yuan money uang
+₩	won korea money uang
+₹	rupee india money uang
+₱	peso philippines money uang
+฿	baht thailand money uang
+₫	dong vietnam money uang
+₽	ruble russia money uang
+₺	lira turkey money uang
+₿	bitcoin crypto money uang
+¢	cent money sen uang
+# Marks
+✓	check done centang benar
+✔	check done bold centang benar
+✕	cross no silang salah
+✗	cross no silang salah
+✘	cross no bold silang salah
+☐	checkbox empty kotak centang
+☑	checkbox checked kotak centang
+☒	checkbox crossed kotak silang
+©	copyright hak cipta
+®	registered terdaftar
+™	trademark merek dagang
+℠	service mark
+№	number nomor
+§	section paragraph pasal
+¶	paragraph paragraf
+†	dagger cross
+‡	dagger double
+•	bullet dot point titik poin
+·	dot middle titik
+…	ellipsis dots three titik tiga
+—	dash em long tanda pisah
+–	dash en tanda hubung
+“	quote open double kutip petik
+”	quote close double kutip petik
+‘	quote open single kutip petik
+’	quote close apostrophe kutip petik
+„	quote low kutip petik
+«	quote left angle kutip
+»	quote right angle kutip
+‹	quote left single angle kutip
+›	quote right single angle kutip
+¿	question inverted tanya
+¡	exclamation inverted seru
+‽	interrobang question tanya
+⌘	command mac key
+⌥	option mac key
+⇧	shift key
+⏎	return enter key
+⌫	backspace delete key hapus
+# Letters
+α	alpha greek yunani
+β	beta greek yunani
+γ	gamma greek yunani
+δ	delta greek yunani
+ε	epsilon greek yunani
+ζ	zeta greek yunani
+η	eta greek yunani
+θ	theta greek yunani
+ι	iota greek yunani
+κ	kappa greek yunani
+λ	lambda greek yunani
+μ	mu micro greek mikro yunani
+ν	nu greek yunani
+ξ	xi greek yunani
+π	pi greek yunani
+ρ	rho greek yunani
+σ	sigma greek yunani
+τ	tau greek yunani
+υ	upsilon greek yunani
+φ	phi greek yunani
+χ	chi greek yunani
+ψ	psi greek yunani
+ω	omega greek yunani
+Γ	gamma capital greek yunani
+Δ	delta capital greek yunani
+Θ	theta capital greek yunani
+Λ	lambda capital greek yunani
+Ξ	xi capital greek yunani
+Π	pi capital greek yunani
+Σ	sigma capital greek yunani
+Φ	phi capital greek yunani
+Ψ	psi capital greek yunani
+Ω	omega ohm capital greek yunani
+á	a acute accent aksen
+à	a grave accent aksen
+â	a circumflex accent aksen
+ä	a umlaut accent aksen
+ã	a tilde accent aksen
+å	a ring accent aksen
+æ	ae ligature
+ç	c cedilla accent aksen
+é	e acute accent aksen
+è	e grave accent aksen
+ê	e circumflex accent aksen
+ë	e diaeresis accent aksen
+í	i acute accent aksen
+ï	i diaeresis accent aksen
+ñ	n tilde accent aksen
+ó	o acute accent aksen
+ö	o umlaut accent aksen
+ø	o slash accent aksen
+œ	oe ligature
+ß	sharp s eszett german
+ú	u acute accent aksen
+ü	u umlaut accent aksen
+# Shapes
+★	star black bintang
+☆	star white bintang
+✦	star sparkle bintang
+✧	star sparkle bintang
+♥	heart love hati cinta
+♡	heart white love hati cinta
+♠	spade cards sekop
+♣	club cards keriting
+♦	diamond cards wajik
+♪	music note nada musik
+♫	music notes nada musik
+♭	flat music mol musik
+♯	sharp music kres musik
+●	circle black bulat
+○	circle white bulat
+◉	circle target bulat
+◎	circle target bulat
+■	square black kotak
+□	square white kotak
+▪	square small black kotak
+▫	square small white kotak
+▲	triangle up segitiga atas
+△	triangle up white segitiga atas
+▼	triangle down segitiga bawah
+▽	triangle down white segitiga bawah
+▶	triangle right play segitiga kanan
+◀	triangle left segitiga kiri
+◆	diamond black wajik
+◇	diamond white wajik
+☼	sun matahari
+☾	moon bulan
+☎	telephone phone telepon
+✉	envelope mail surat
+✎	pencil write pensil tulis
+✂	scissors cut gunting
+⚑	flag bendera
+⚙	gear settings pengaturan
+░	shade light block arsir
+▒	shade medium block arsir
+▓	shade dark block arsir
+█	block full balok
+─	line horizontal box garis
+│	line vertical box garis
+┌	corner box garis sudut
+┐	corner box garis sudut
+└	corner box garis sudut
+┘	corner box garis sudut
+├	tee box garis
+┤	tee box garis
+┼	cross box garis
+═	line double box garis
+║	line double vertical box garis

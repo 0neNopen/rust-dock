@@ -254,7 +254,7 @@ impl Prompt {
             "Password",
             &parts.text,
             TextStyle::Input,
-            16.0,
+            Some(16.0),
         );
         let (x, y) = (parts.eye.center_x(), parts.eye.center_y());
         if let Some(is_pressed) = pointer.on(Control::ShowPassword) {

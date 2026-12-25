@@ -14,21 +14,22 @@ use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, DXGI_STATUS_OCCLUDED, E_INVALIDARG, E_UNEXPECTED, HMODULE, HWND,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_BRUSH_PROPERTIES1,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY,
-    D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -42,11 +43,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -75,16 +76,16 @@ use crate::config::Config;
 use crate::core::dock_state::{DockState, DockTarget};
 use crate::core::geometry::RectF;
 use crate::core::power_state::Power;
-use crate::core::spectrum::Ripple;
 use crate::platform::icons::IconImage;
 use crate::platform::window::EventQueue;
+use crate::ui::clock_face::DockClock;
 use crate::ui::dock_layout::DockLayoutSnapshot;
 use crate::ui::glass_effect::{Frost, FrostBrush};
 use crate::ui::icons_vec::{Glyphs, Symbol, DIM, GRID};
 use crate::ui::painter::Painter;
 use crate::ui::shadow::PaneShadow;
 use crate::ui::theme::{self, ColorRgba, GlassStyle, Ink, Layer};
-use crate::ui::wave;
+use crate::ui::wave::straight_edge;
 
 /// GPU memory allowed for app icons.
 pub const BITMAP_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -335,6 +336,17 @@ impl Gpu {
     }
 }
 
+/// A color for the composition.
+pub(super) fn color(color: ColorRgba) -> Color {
+    let byte = |value: f32| (value * 255.0).round() as u8;
+    Color {
+        A: byte(color.a),
+        R: byte(color.r),
+        G: byte(color.g),
+        B: byte(color.b),
+    }
+}
+
 /// Where a pane is, in client pixels, and how it looks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Placed {
@@ -420,13 +432,7 @@ impl GlassPane {
         self.backdrop.SetSize(size)?;
         self.backdrop.SetIsVisible(blurred)?;
         self.tint.SetSize(size)?;
-        let byte = |value: f32| (value * 255.0).round() as u8;
-        self.tint_brush.SetColor(Color {
-            A: byte(tint.a),
-            R: byte(tint.r),
-            G: byte(tint.g),
-            B: byte(tint.b),
-        })?;
+        self.tint_brush.SetColor(color(tint))?;
         self.container.SetIsVisible(true)?;
         self.placed = Some(placed);
         Ok(())
@@ -470,15 +476,6 @@ struct PictureLayer {
     size: (u32, u32),
 }
 
-/// The wave, on a picture of its own. It moves 30 times in a second, and nothing else on
-/// the dock has to be painted again for that.
-struct WaveLayer {
-    visual: SpriteVisual,
-    swap: SwapChain,
-    /// In pixels.
-    size: (u32, u32),
-}
-
 /// What an ordinary window shows. Its text is not on clear glass, so it has an ink
 /// of its own.
 #[derive(Debug, Clone, Copy)]
@@ -501,8 +498,6 @@ pub struct GlassSurface {
     foreground: SpriteVisual,
     panes: Vec<GlassPane>,
     picture: Option<PictureLayer>,
-    /// In the first pane, below everything that stands on it.
-    wave: Option<WaveLayer>,
     /// `None` where the effect does not exist. Glass is opaque there.
     frost: Option<FrostBrush>,
     /// The blur of `frost`, in pixels.
@@ -528,14 +523,6 @@ impl GlassSurface {
     pub fn invalidate(&mut self) {
         self.swap = None;
         self.picture = None;
-        let _ = self.remove_wave();
-    }
-
-    fn remove_wave(&mut self) -> Result<()> {
-        if let (Some(layer), Some(pane)) = (self.wave.take(), self.panes.first()) {
-            pane.container.Children()?.Remove(&layer.visual)?;
-        }
-        Ok(())
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -573,17 +560,26 @@ pub enum TextStyle {
     Headline,
     /// A number on the cards of the flip clock.
     Flip,
+    /// The same on the dock, with the date below the cards and without it.
+    DockFlipSmall,
+    DockFlipLarge,
     /// The two lines of the clock on the dock.
     Time,
     Date,
     /// Text that is typed.
     Input,
+    /// A picture in its own colors.
+    Emoji,
+    /// A face that is made of letters.
+    Kaomoji,
+    /// A single character that no keyboard has.
+    Sign,
     /// The name below an icon. It is the only text that goes on in a second line.
     App,
 }
 
 impl TextStyle {
-    fn size(self) -> f32 {
+    pub fn size(self) -> f32 {
         match self {
             Self::Label => theme::FONT_SIZE_LABEL,
             Self::Caption => theme::FONT_SIZE_CAPTION,
@@ -591,9 +587,14 @@ impl TextStyle {
             Self::Page => theme::FONT_SIZE_PAGE,
             Self::Headline => theme::FONT_SIZE_HEADLINE,
             Self::Flip => theme::FONT_SIZE_FLIP,
+            Self::DockFlipSmall => theme::FONT_SIZE_FLIP_DOCK[0],
+            Self::DockFlipLarge => theme::FONT_SIZE_FLIP_DOCK[1],
             Self::Time => theme::FONT_SIZE_TIME,
             Self::Date => theme::FONT_SIZE_DATE,
             Self::Input => theme::FONT_SIZE_INPUT,
+            Self::Emoji => theme::FONT_SIZE_EMOJI,
+            Self::Kaomoji => theme::FONT_SIZE_KAOMOJI,
+            Self::Sign => theme::FONT_SIZE_SIGN,
             Self::App => theme::FONT_SIZE_APP,
         }
     }
@@ -607,8 +608,7 @@ pub struct IslandContent {
     pub power: Power,
     /// The battery has its percentage beside it.
     pub shows_percent: bool,
-    pub time: String,
-    pub date: String,
+    pub clock: DockClock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +616,14 @@ pub enum TextAlign {
     Center,
     Leading,
     Trailing,
+}
+
+/// Whether a text has emoji, but not so many that their colors would take too long.
+/// Direct2D needs up to 25 ms for each one that it has not drawn before.
+fn has_few_emoji(text: &str) -> bool {
+    const FEW: usize = 8;
+    let is_emoji = |c: &char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}');
+    (1..=FEW).contains(&text.chars().filter(is_emoji).count())
 }
 
 /// Lays out text. Formats are kept, because every frame needs the same few.
@@ -655,18 +663,23 @@ impl Fonts {
         scale: f32,
     ) -> Result<IDWriteTextFormat> {
         /// More than the dock and a popover need, each at its own scale.
-        const PLENTY: usize = 16;
+        const PLENTY: usize = 24;
         let key = (style, align, scale);
         if let Some((_, format)) = self.formats.iter().find(|(known, _)| *known == key) {
             return Ok(format.clone());
         }
-        // SAFETY: the family name is a static string.
+        // Regular strokes are too thin above a bright window.
+        let (family, weight) = if style == TextStyle::Emoji {
+            (HSTRING::from(theme::FONT_EMOJI), DWRITE_FONT_WEIGHT_NORMAL)
+        } else {
+            (self.family.clone(), DWRITE_FONT_WEIGHT_MEDIUM)
+        };
+        // SAFETY: both strings outlive the call.
         let format = unsafe {
             let format = self.dwrite.CreateTextFormat(
-                &self.family,
+                &family,
                 None,
-                // Regular strokes are too thin above a bright window.
-                DWRITE_FONT_WEIGHT_MEDIUM,
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 style.size() * scale,
@@ -742,6 +755,61 @@ impl Fonts {
             Ok(()) => metrics.widthIncludingTrailingWhitespace.ceil() + 1.0,
             Err(_) => text.chars().count() as f32 * style.size() * 0.6 * scale,
         }
+    }
+}
+
+/// A small picture on the GPU, for as long as this exists.
+pub struct Photo {
+    brush: ID2D1BitmapBrush1,
+    /// In pixels.
+    pub size: (u32, u32),
+}
+
+/// Many small pictures of the same size, side by side in one bitmap. A bitmap for each of
+/// them would take much more memory of the GPU.
+pub struct Sheet {
+    bitmap: ID2D1Bitmap1,
+    /// The side of a picture, in pixels.
+    side: u32,
+}
+
+impl Sheet {
+    /// The side of the whole bitmap, which takes a megabyte.
+    const WHOLE: u32 = 512;
+
+    fn columns(side: u32) -> u32 {
+        (Self::WHOLE / side).max(1)
+    }
+
+    /// How many pictures with this side fit on a sheet.
+    pub fn room(side: u32) -> usize {
+        (Self::columns(side) as usize).pow(2)
+    }
+
+    /// The place of a picture, in pixels.
+    fn area(side: u32, index: usize) -> D2D_RECT_U {
+        let (index, columns) = (index as u32, Self::columns(side));
+        let (left, top) = (index % columns * side, index / columns * side);
+        D2D_RECT_U {
+            left,
+            top,
+            right: left + side,
+            bottom: top + side,
+        }
+    }
+
+    /// All pixels of a sheet with these pictures, from the first place on.
+    fn filled(side: u32, pictures: &[&[[u8; 4]]]) -> Vec<[u8; 4]> {
+        let (line, side) = (Self::WHOLE.max(side) as usize, side as usize);
+        let mut whole = vec![[0; 4]; line * line];
+        for (index, picture) in pictures.iter().enumerate() {
+            let area = Self::area(side as u32, index);
+            let start = area.top as usize * line + area.left as usize;
+            for (row, pixels) in picture.chunks_exact(side).enumerate() {
+                whole[start + row * line..][..side].copy_from_slice(pixels);
+            }
+        }
+        whole
     }
 }
 
@@ -868,7 +936,6 @@ impl Renderer {
             foreground,
             panes: Vec::new(),
             picture: None,
-            wave: None,
             frost: self.frost_brush(),
             blur: 0.0,
             dense_frost: None,
@@ -884,11 +951,29 @@ impl Renderer {
         Ok(surface)
     }
 
-    fn frost_brush(&self) -> Option<FrostBrush> {
+    pub(super) fn frost_brush(&self) -> Option<FrostBrush> {
         let brush = self.frost.as_ref()?.brush(&self.compositor);
         brush
             .map_err(|error| tracing::warn!(%error, "no live backdrop, glass is opaque"))
             .ok()
+    }
+
+    pub(super) fn compositor(&self) -> &Compositor {
+        &self.compositor
+    }
+
+    /// Makes shapes that do not depend on the device.
+    pub(super) fn factory(&self) -> Result<ID2D1Factory> {
+        // SAFETY: a plain call.
+        unsafe { self.gpu.context.GetFactory() }
+    }
+
+    /// The tint of the glass of the dock, and how many pixels it blurs. `None` where it is
+    /// opaque.
+    pub(super) fn dock_glass(&self, dpi_scale: f32) -> (ColorRgba, Option<f32>) {
+        let (tint, is_clear) = (self.style.tint, self.is_clear());
+        let tint = tint.with_alpha(theme::tint_opacity(tint.a, is_clear));
+        (tint, is_clear.then_some(self.style.blur * dpi_scale))
     }
 
     /// A shadow for the panes of one window, in its own click-through window.
@@ -963,6 +1048,54 @@ impl Renderer {
         Ok(SwapChain { target, chain })
     }
 
+    /// Room for pictures that are this wide and high, with some of them in it already. All
+    /// of these go to the GPU at once.
+    pub fn sheet(&self, side: u32, pictures: &[&[[u8; 4]]]) -> Result<Sheet> {
+        let is_fit = |picture: &&[[u8; 4]]| picture.len() == (side as usize).pow(2);
+        if pictures.len() > Sheet::room(side) || !pictures.iter().all(is_fit) {
+            return Err(E_INVALIDARG.into());
+        }
+        let whole = Sheet::filled(side, pictures);
+        let bitmap = self.square(Sheet::WHOLE.max(side), &whole)?;
+        Ok(Sheet { bitmap, side })
+    }
+
+    /// Brings one more picture to its place. See `Canvas::upload` for the pixels.
+    ///
+    /// It takes the way through a bitmap of its own. If the pixels went to the sheet
+    /// directly, hundreds of them would make the driver keep 8 MB more for itself.
+    pub fn put(&self, sheet: &Sheet, index: usize, bgra: &[[u8; 4]]) -> Result<()> {
+        if index >= Sheet::room(sheet.side) {
+            return Err(E_INVALIDARG.into());
+        }
+        let area = Sheet::area(sheet.side, index);
+        let place = D2D_POINT_2U {
+            x: area.left,
+            y: area.top,
+        };
+        let picture = self.square(sheet.side, bgra)?;
+        // SAFETY: both belong to this device, and the place is a part of the sheet.
+        unsafe { sheet.bitmap.CopyFromBitmap(Some(&place), &picture, None) }
+    }
+
+    /// A bitmap with `side` rows of `side` pixels each.
+    fn square(&self, side: u32, bgra: &[[u8; 4]]) -> Result<ID2D1Bitmap1> {
+        if bgra.len() != (side as usize).pow(2) {
+            return Err(E_INVALIDARG.into());
+        }
+        let size = D2D_SIZE_U {
+            width: side,
+            height: side,
+        };
+        let properties = bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_NONE);
+        let pixels = Some(bgra.as_ptr().cast());
+        // SAFETY: all rows are there, as was just checked.
+        unsafe {
+            let context = &self.gpu.context;
+            context.CreateBitmap(size, pixels, side * 4, &properties)
+        }
+    }
+
     /// Stores an icon. `None` marks the app as having no usable icon.
     pub fn upload_icon(&mut self, key: &str, image: Option<&IconImage>) -> Result<()> {
         let Some(image) = image else {
@@ -1032,46 +1165,6 @@ impl Renderer {
         let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
         self.paint(swap, surface.dpi, ink, scale, paint)?;
         swap.present(self.waits)
-    }
-
-    /// Shows the wave in the first pane of a surface, wherever that is now. While the
-    /// water is still, nothing of it exists.
-    pub fn render_wave(
-        &mut self,
-        surface: &mut GlassSurface,
-        ripple: &Ripple,
-        scale: f32,
-    ) -> Result<()> {
-        let dpi = surface.dpi_scale();
-        let place = surface.panes.first().and_then(|pane| pane.placed);
-        let picture = place.and_then(|Placed { rect, .. }| {
-            let width = rect.w.round().max(1.0) as u32;
-            Some((rect, wave::paint(ripple, width, scale, dpi)?))
-        });
-        let Some((pane, picture)) = picture else {
-            return surface.remove_wave();
-        };
-        let size = (picture.width, picture.height);
-        if !matches!(&surface.wave, Some(layer) if layer.size == size) {
-            surface.remove_wave()?;
-            let visual = self.compositor.CreateSpriteVisual()?;
-            let swap = self.create_swap_chain(&visual, size, surface.dpi)?;
-            let layers = surface.panes[0].container.Children()?;
-            layers.InsertAtTop(&visual)?;
-            surface.wave = Some(WaveLayer { visual, swap, size });
-        }
-        if let Some(layer) = &surface.wave {
-            layer.visual.SetOffset(Vector3 {
-                X: 0.0,
-                Y: pane.h - picture.height as f32,
-                Z: 0.0,
-            })?;
-            let (pixels, pitch) = (picture.bgra.as_ptr().cast(), 4 * picture.width);
-            // SAFETY: the picture is as large as the target.
-            unsafe { layer.swap.target.CopyFromMemory(None, pixels, pitch)? };
-            layer.swap.present(false)?;
-        }
-        Ok(())
     }
 
     /// The same for an ordinary window. Its size does not follow that of the dock.
@@ -1216,13 +1309,15 @@ impl Renderer {
         }
     }
 
-    /// Draws the dock with the given content on its island.
+    /// Draws the dock with the given content on its island. While music bends the glass, it
+    /// is in a window of its own together with its upper edge, and only the rest is drawn.
     pub fn render_dock(
         &mut self,
         surface: &mut GlassSurface,
         state: &DockState,
         layout: &DockLayoutSnapshot,
         island: &IslandContent,
+        is_bent: bool,
     ) -> Result<()> {
         let dpi = surface.dpi_scale();
         // Resting edges sit on whole pixels. Moving ones stay exact, because
@@ -1258,9 +1353,8 @@ impl Renderer {
             tint: self.style.tooltip(),
             rim: Rim::Dock,
         });
-        let mut glass = vec![pill(&layout.pill)];
-        glass.extend(layout.island_pill().as_ref().map(pill));
-        let pills = glass.len();
+        let pills: Vec<Glass> = layout.pills().iter().map(pill).collect();
+        let mut glass = if is_bent { Vec::new() } else { pills.clone() };
         glass.extend(tooltip);
         let hovered = state.hovered().filter(|_| state.dragging().is_none());
         // A button is lit as long as what it opened.
@@ -1268,8 +1362,12 @@ impl Renderer {
         let is_lit = |target| hovered == Some(target) || opener == Some(target);
         self.render(surface, &glass, s, |canvas| {
             let ink = canvas.ink();
-            for pane in &glass[..pills] {
-                canvas.glass(pane);
+            for pill in &pills {
+                if is_bent {
+                    canvas.open_glass(pill);
+                } else {
+                    canvas.glass(pill);
+                }
             }
             for divider in &layout.dividers {
                 canvas.separator(divider);
@@ -1293,15 +1391,8 @@ impl Renderer {
                 };
                 match (zone.target, zone.content.as_slice()) {
                     (DockTarget::Tray, [icon]) => symbol(canvas, Symbol::ChevronUp, icon),
-                    (DockTarget::Clock, [text]) => {
-                        let line = |y: f32, h: f32| {
-                            let rect = RectF::new(text.x, text.center_y() + y * s, text.w, h * s);
-                            place_symbol(&rect)
-                        };
-                        let center = TextAlign::Center;
-                        let (time, date) = (line(-18.0, 20.0), line(1.0, 16.0));
-                        canvas.text(&island.time, &time, TextStyle::Time, center, ink.primary);
-                        canvas.text(&island.date, &date, TextStyle::Date, center, ink.quiet);
+                    (DockTarget::Clock, [room]) => {
+                        Painter::new(canvas).dock_clock(room, &island.clock);
                     }
                     (DockTarget::Battery, [room]) => {
                         let mut painter = Painter::new(canvas);
@@ -1444,6 +1535,11 @@ impl Canvas<'_> {
         self.scale
     }
 
+    /// How many pixels a DIP has.
+    pub fn dpi_scale(&self) -> f32 {
+        self.dpi_scale
+    }
+
     /// Draws with another ink, at another scale.
     pub fn with(&mut self, ink: Ink, scale: f32, draw: impl FnOnce(&mut Self)) {
         let before = (self.ink, self.scale);
@@ -1519,6 +1615,28 @@ impl Canvas<'_> {
     pub fn glass(&self, glass: &Glass) {
         self.sheen(&glass.rect, glass.radius);
         self.rim(&glass.rect, glass.radius, glass.rim);
+    }
+
+    /// The same without the straight part of the upper edge, between the round corners.
+    fn open_glass(&mut self, glass: &Glass) {
+        let Glass {
+            rect, radius, rim, ..
+        } = *glass;
+        self.sheen(&rect, radius);
+        let (dpi, depth) = (self.dpi_scale, 2.0 * self.hairline_width());
+        let pixels = RectF::new(rect.x * dpi, rect.y * dpi, rect.w * dpi, rect.h * dpi);
+        let edge = straight_edge(&pixels, radius * dpi);
+        let (from, to) = (edge.start / dpi, edge.end / dpi);
+        if from >= to {
+            return self.rim(&rect, radius, rim);
+        }
+        for part in [
+            RectF::new(rect.x, rect.y, from - rect.x, depth),
+            RectF::new(to, rect.y, rect.right() - to, depth),
+            RectF::new(rect.x, rect.y + depth, rect.w, rect.h - depth),
+        ] {
+            self.clipped(&part, |canvas| canvas.rim(&rect, radius, rim));
+        }
     }
 
     /// Only the light that falls on glass, without its rim.
@@ -1694,6 +1812,77 @@ impl Canvas<'_> {
         if let Ok(brush) = brush {
             let shape = inset_shape(disc, disc.w / 2.0, 0.0);
             unsafe { context.FillRoundedRectangle(&shape, &brush) };
+        }
+    }
+
+    /// Brings a picture to the GPU, with four bytes for each pixel: blue, green, red and
+    /// alpha, multiplied with alpha. `None` if that fails.
+    pub fn upload(&self, size: (u32, u32), bgra: &[u8]) -> Option<Photo> {
+        let row = size.0.checked_mul(4)?;
+        if size.1 == 0 || bgra.len() != row as usize * size.1 as usize {
+            return None;
+        }
+        let context = &self.gpu.context;
+        let properties = bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_NONE);
+        let look = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        let (width, height) = size;
+        let brush = unsafe {
+            context
+                .CreateBitmap(
+                    D2D_SIZE_U { width, height },
+                    Some(bgra.as_ptr().cast()),
+                    row,
+                    &properties,
+                )
+                .and_then(|bitmap| context.CreateBitmapBrush(&bitmap, Some(&look), None))
+        };
+        brush.ok().map(|brush| Photo { brush, size })
+    }
+
+    /// One of the pictures of a sheet, in the middle of `cell` and on whole pixels.
+    pub fn stamp(&self, sheet: &Sheet, index: usize, cell: &RectF) {
+        let (side, unit) = (sheet.side as f32, 1.0 / self.dpi_scale);
+        let start = |middle: f32| (middle * self.dpi_scale - side / 2.0).round() * unit;
+        let (x, y) = (start(cell.center_x()), start(cell.center_y()));
+        let place = RectF::new(x, y, side * unit, side * unit);
+        let from = Sheet::area(sheet.side, index);
+        let from = D2D_RECT_F {
+            left: from.left as f32,
+            top: from.top as f32,
+            right: from.right as f32,
+            bottom: from.bottom as f32,
+        };
+        unsafe {
+            self.gpu.context.DrawBitmap(
+                &sheet.bitmap,
+                Some(&d2d_rect(&place)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&from),
+                None,
+            );
+        }
+    }
+
+    /// All of a picture, with round corners.
+    pub fn photo(&self, photo: &Photo, rect: &RectF, radius: f32) {
+        let place = Matrix3x2 {
+            M11: rect.w / photo.size.0 as f32,
+            M12: 0.0,
+            M21: 0.0,
+            M22: rect.h / photo.size.1 as f32,
+            M31: rect.x,
+            M32: rect.y,
+        };
+        let shape = inset_shape(rect, radius, 0.0);
+        unsafe {
+            photo.brush.SetTransform(&place);
+            let context = &self.gpu.context;
+            context.FillRoundedRectangle(&shape, &photo.brush);
         }
     }
 
@@ -1945,15 +2134,22 @@ impl Canvas<'_> {
         let Ok(layout) = self.fonts.layout(text, style, align, self.scale, size) else {
             return;
         };
+        // Only emoji have colors of their own, and their shadow has none.
+        let clip = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        let colored = if style == TextStyle::Emoji || has_few_emoji(text) {
+            clip | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        } else {
+            clip
+        };
+        let shadow = shadow.iter().map(|(x, y, color)| (*x, *y, *color, clip));
         unsafe {
             let target: &ID2D1RenderTarget = &self.gpu.context;
-            for (x, y, color) in shadow.iter().copied().chain([(0.0, 0.0, color)]) {
+            for (x, y, color, options) in shadow.chain([(0.0, 0.0, color, colored)]) {
                 let origin = Vector2 {
                     X: rect.x + x,
                     Y: rect.y + y,
                 };
-                let brush = self.solid(color);
-                target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                target.DrawTextLayout(origin, &layout, self.solid(color), options);
             }
         }
     }
@@ -1993,6 +2189,49 @@ impl Canvas<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_pictures_of_a_sheet_do_not_touch_each_other() {
+        for side in [1, 33, 49, 65, 512, 900] {
+            let room = Sheet::room(side);
+            let whole = Sheet::WHOLE.max(side);
+            assert!(room as u32 * side * side <= whole * whole);
+            let last = Sheet::area(side, room - 1);
+            assert!(last.right <= whole && last.bottom <= whole);
+            if room > 1 {
+                let (first, second) = (Sheet::area(side, 0), Sheet::area(side, 1));
+                assert_eq!((first.right, first.top), (second.left, second.top));
+                let below = Sheet::area(side, Sheet::columns(side) as usize);
+                assert_eq!((below.left, below.top), (first.left, first.bottom));
+            }
+        }
+        assert_eq!(Sheet::room(33), 225);
+    }
+
+    #[test]
+    fn a_sheet_can_begin_with_some_pictures() {
+        let side = 100;
+        let pictures: Vec<_> = (1..=7).map(|color| vec![[color; 4]; 100 * 100]).collect();
+        let pictures: Vec<_> = pictures.iter().map(Vec::as_slice).collect();
+        let whole = Sheet::filled(side, &pictures);
+        assert_eq!(whole.len(), 512 * 512);
+        let color = |x: usize, y: usize| whole[y * 512 + x][0];
+        // Five of them are in a line.
+        assert_eq!([color(0, 0), color(99, 99), color(100, 0)], [1, 1, 2]);
+        assert_eq!([color(499, 99), color(500, 99)], [5, 0]);
+        assert_eq!([color(0, 100), color(199, 199), color(200, 199)], [6, 7, 0]);
+        assert_eq!(color(0, 200), 0);
+    }
+
+    #[test]
+    fn a_text_with_many_emoji_stays_without_colors() {
+        assert!(!has_few_emoji(
+            "Thank you! \u{65e5}\u{672c}\u{8a9e} \u{2192}"
+        ));
+        assert!(has_few_emoji("Coffee \u{2615}?"));
+        assert!(has_few_emoji(&"\u{1f389}".repeat(8)));
+        assert!(!has_few_emoji(&"\u{1f389}".repeat(9)));
+    }
 
     #[test]
     fn the_cache_tracks_count_and_bytes() {
@@ -2220,8 +2459,11 @@ pub(crate) mod tests {
                 is_saving: true,
             },
             shows_percent: true,
-            time: "20:42".into(),
-            date: "23 Dec".into(),
+            clock: DockClock {
+                time: "20:42".into(),
+                date: Some("23 Dec".into()),
+                ..DockClock::default()
+            },
         };
         for (width, dpi) in [(1920, 96), (1280, 120), (2560, 144)] {
             let scale = dpi as f32 / 96.0;
@@ -2250,7 +2492,7 @@ pub(crate) mod tests {
                 state.set_label_width(label);
                 let layout = compute_dock_layout(&state, &dock, (vw, vh));
                 renderer
-                    .render_dock(&mut surface, &state, &layout, &content)
+                    .render_dock(&mut surface, &state, &layout, &content, false)
                     .unwrap();
                 // Paint once more without presenting, to read the pixels.
                 let icon = layout.icons[0];
@@ -2293,9 +2535,89 @@ pub(crate) mod tests {
         let state = sample_state();
         let layout = compute_dock_layout(&state, &dock, (800.0, 127.0));
         renderer
-            .render_dock(&mut surface, &state, &layout, &content)
+            .render_dock(&mut surface, &state, &layout, &content, false)
             .unwrap();
         renderer.trim();
+    }
+
+    /// While music bends the glass, its upper edge is in another window. No line may be left
+    /// where it was, and the round corners, the sides and the lower edge stay the same.
+    #[test]
+    fn only_the_straight_upper_edge_is_missing_in_open_glass() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        for (dpi, width) in [
+            (96, 220.0),
+            (120, 220.0),
+            (144, 90.0),
+            (192, 220.0),
+            (96, 36.0),
+        ] {
+            renderer
+                .resize_surface(&mut surface, 480, 160, dpi)
+                .unwrap();
+            let scale = dpi as f32 / 96.0;
+            let pill = RectF::new(9.0, 7.0, width, 55.0);
+            let glass = Glass {
+                radius: 17.6,
+                ..pane(snap(&pill, scale), theme::GLASS_TINT_DARK)
+            };
+            let mut paint = |paint: &dyn Fn(&mut Canvas)| {
+                renderer.pixels(&surface, Ink::LIGHT, |canvas| paint(canvas))
+            };
+            let whole = paint(&|canvas| canvas.glass(&glass));
+            let open = paint(&|canvas| canvas.open_glass(&glass));
+            let bare = paint(&|canvas| canvas.sheen(&glass.rect, glass.radius));
+            let pixels = pill.to_px(scale);
+            let (left, top) = (pixels.left as f32, pixels.top as f32);
+            let place = RectF::new(left, top, pixels.width() as f32, pixels.height() as f32);
+            let edge = straight_edge(&place, 17.6 * scale);
+            let lines = top..top + 2.0 * scale.round();
+            for (x, y) in (0..160).flat_map(|y| (0..480).map(move |x| (x as f32, y as f32))) {
+                let (whole, open, bare) = (whole.at(x, y), open.at(x, y), bare.at(x, y));
+                if edge.contains(&x) && lines.contains(&y) {
+                    assert_eq!(open, bare, "a line at {x},{y} with {dpi} DPI");
+                    assert_ne!(open, whole, "{x},{y}");
+                } else {
+                    assert_eq!(open, whole, "{x},{y} with {dpi} DPI");
+                }
+            }
+        }
+    }
+
+    /// Two panes of glass above each other would blur twice.
+    #[test]
+    fn the_dock_has_no_glass_of_its_own_while_music_bends_it() {
+        let _live = live_test_lock();
+        let _ole = OleGuard::new().unwrap();
+        let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
+        let mut renderer = Renderer::new().unwrap();
+        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
+        renderer.resize_surface(&mut surface, 800, 127, 96).unwrap();
+        let mut state = sample_state();
+        state.set_hovered(Some(DockTarget::App(0)));
+        state.set_label_width(80.0);
+        let dock = DockFrame::of(&Config::default(), false, IslandRoom::default());
+        let layout = compute_dock_layout(&state, &dock, (800.0, 127.0));
+        let content = IslandContent {
+            controls: [Symbol::Wifi(3), Symbol::Volume(2), Symbol::Sliders],
+            power: Power::default(),
+            shows_percent: false,
+            clock: DockClock::default(),
+        };
+        let pills = layout.pills().len();
+        for (is_bent, panes) in [(false, pills), (true, 0), (false, pills)] {
+            renderer
+                .render_dock(&mut surface, &state, &layout, &content, is_bent)
+                .unwrap();
+            let shown = surface.panes.iter().filter(|pane| pane.placed.is_some());
+            // The name of an app always has its own.
+            let tooltip = usize::from(layout.tooltip.is_some());
+            assert_eq!(shown.count(), panes + tooltip);
+        }
     }
 
     /// The ring around an app that would open the files above it.
@@ -2330,59 +2652,6 @@ pub(crate) mod tests {
             let dark = light(Ink::DARK, 0.93, middle, top);
             assert!(dark > 0.3, "no black line on bright glass: {dark}");
         }
-    }
-
-    /// A dock without music has nothing of it on the GPU.
-    #[test]
-    fn the_wave_exists_only_while_it_moves() {
-        let _live = live_test_lock();
-        let _ole = OleGuard::new().unwrap();
-        let queue = Rc::new(EventQueue::default());
-        let window = OverlayWindow::new(Surface::Dock, queue).unwrap();
-        let mut renderer = Renderer::new().unwrap();
-        let mut surface = renderer.create_surface(window.hwnd()).unwrap();
-        let ripple = |level: f32| Ripple {
-            bands: [level; crate::core::spectrum::BANDS],
-            time: 1.0,
-        };
-        for dpi in [96, 144] {
-            renderer
-                .resize_surface(&mut surface, 1200, 200, dpi)
-                .unwrap();
-            // Before the dock was drawn, there is no glass for it.
-            renderer
-                .render_wave(&mut surface, &ripple(1.0), 1.0)
-                .unwrap();
-            for width in [500.0, 560.0] {
-                let glass = pane(RectF::new(40.0, 20.0, width, 62.0), theme::GLASS_TINT_DARK);
-                renderer
-                    .render(&mut surface, &[glass], 1.0, |_| {})
-                    .unwrap();
-                let children = |surface: &GlassSurface| {
-                    let layers = surface.panes[0].container.Children().unwrap();
-                    layers.Count().unwrap()
-                };
-                for level in [0.4, 1.0, 0.0, 0.6, 0.0] {
-                    renderer
-                        .render_wave(&mut surface, &ripple(level), 1.0)
-                        .unwrap();
-                    let is_there = level > 0.0;
-                    assert_eq!(surface.wave.is_some(), is_there);
-                    // The blur, the tint and the wave.
-                    assert_eq!(children(&surface), 2 + i32::from(is_there));
-                    if let Some(layer) = &surface.wave {
-                        let scale = dpi as f32 / 96.0;
-                        assert_eq!(layer.size.0, (width * scale) as u32);
-                        assert!((layer.size.1 as f32) < 24.0 * scale, "a low strip");
-                    }
-                }
-            }
-        }
-        renderer
-            .render_wave(&mut surface, &ripple(1.0), 1.0)
-            .unwrap();
-        surface.invalidate();
-        assert!(surface.wave.is_none());
     }
 
     /// The window region is `to_px`. A pane that is one pixel wider would lose
@@ -2806,7 +3075,7 @@ pub(crate) mod tests {
         for scale in 0..40 {
             let scale = 1.0 + scale as f32 / 100.0;
             fonts.format(style, align, scale).unwrap();
-            assert!(fonts.formats.len() <= 16, "old scales are forgotten");
+            assert!(fonts.formats.len() <= 24, "old scales are forgotten");
         }
     }
 

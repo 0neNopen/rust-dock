@@ -8,7 +8,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
 
-**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), and Phase 3B (`ce651d4`, `742/742` tests, `1.53 MiB` binary) are complete and shipped on `main`.** Current focus is **Phase 3C (Tasks 21–23)**: Top-Edge Rhythm-Reactive Liquid Music Wave (multi-pane `Attached`/`Detached` safe), Direct Dockbar Custom Digital Clock (`Clean` · `Pixel Matrix` · `Flip Glass`), and Offline Clear Liquid-Glass Clipboard & Input Hub (`Clipboard [Text + Images]` · `Emoji` · `Kaomoji` · `Symbols` + 1-Click Auto-Paste + `GIF ↗` hand-off) — **zero Windhawk, zero WebView2, 100% offline**.
+**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), Phase 3B (`ce651d4`), and Phase 3C (Tasks 21–23, `821/821` tests, `1.67 MiB` binary) are complete and shipped on `main`** (status and implementation details are in `IMPLEMENTATION_PLAN.md`): Seamless Morphing Liquid-Top Music Wave (multi-pane `Attached`/`Detached` safe), Direct Dockbar Custom Digital Clock (`Clean` · `Pixel Matrix` · `Flip Glass`), and Offline Clear Liquid-Glass Clipboard & Input Hub (`Clipboard [Text + Images]` · `Emoji` · `Kaomoji` · `Symbols` + 1-Click Auto-Paste + `GIF ↗` hand-off) — **zero Windhawk, zero WebView2, 100% offline**. Future optional work is **Task 24**.
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
@@ -52,6 +52,10 @@ Read these project specs **before writing any code**:
    - Always intercept `WM_CLOSE` on overlay windows (return `LRESULT(0)`, emit `Exit`) and guard `GWLP_USERDATA` with `try_state()` + `IsWindow` so `Drop` is the sole owner of `DestroyWindow`.
    - Always enforce LIFO drop order (workers drop BEFORE COM/UI objects, `Renderer`, `OverlayWindow`, `TaskbarGuard`, `OleUninitialize`).
    - Always filter `DWMWA_CLOAKED == 0` when enumerating running Windows 11 apps.
+   - Never draw outside of the region of a window: Windows shows nothing there, also nothing of its composition. What has to rise above the pills without taking clicks (the glass while music bends it) needs a click-through window of its own, below that of the dock.
+   - Never put two panes of blurred glass side by side where they should look like one. Each blurs up to its own border, and above text there is a fold where they touch. Use one pane with a curved clip (`ui/glass_shape.rs`).
+   - Never call `OpenClipboard(NULL)`: Windows then lets in every other program that does the same, and the copy that is being read gets lost. Open it with a window of the calling thread (`clipboard::Reader`), and check all four private marks before anything is read, for texts and pictures.
+   - Never draw a page of color emoji with `DrawText` on the UI thread (`8–25 ms` for each new one). Use the pictures of `ui/emoji.rs`.
    - Always serialize live D3D11/Composition tests via `live_test_lock()` so parallel `cargo test` never flakes.
 4. **Strict Anti-AI-Slop Visual Craft:**
    - Follow `DESIGN_SYSTEM.md` verbatim. Default theme MUST remain neutral Clear Liquid Glass (no default neon gradients, no colored outer drop shadows, no Unicode emoji in UI chrome — use `src/ui/icons_vec.rs`).

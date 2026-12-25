@@ -41,8 +41,9 @@ glass_tint_rgb = "#121218"
 text_color_mode = "auto"
 adaptive_auto_contrast = true
 
-# A quiet wave of glass along the bottom edge of the dock that moves with the music.
-# It rests in silence, and while Windows saves the battery.
+# The upper edge of the glass moves with the music: with its loudness, its tones and its
+# beat, and as high as the volume of Windows allows. It rests in silence, and while Windows
+# saves the battery.
 dock_audio_wave = false
 
 # The launcher symbol at the left end of the dock.
@@ -55,11 +56,14 @@ launcher_hotkey = "Alt+Space"
 power_menu_hotkey = "Alt+X"
 project_hotkey = "Alt+P"
 
-# The last 25 texts that were copied, to copy one of them again, and its hotkey. They are
-# only in memory, until the dock ends. What an app marks as private, as password managers
-# do, is never read.
+# The last 25 texts and 5 pictures that were copied, to use one of them again, with emoji,
+# kaomoji and symbols beside them, and the hotkey for all that. The history is only in
+# memory, until the dock ends. What an app marks as private, as password managers do, is
+# never read.
 enable_clipboard_history = true
 clipboard_hotkey = "Alt+V"
+# What is chosen there is pasted at once into the app in front, and not only copied.
+clipboard_auto_paste = true
 
 # Lets the Windows key alone and Win+S open the launcher of the dock instead of Start and
 # Search, Win+X the power menu, Win+P the projection, Win+A the Control Center and Win+V
@@ -84,14 +88,16 @@ show_tray_button = true
 enable_control_center = true
 show_clock = true
 clock_24h = true
+# The date below the time.
+show_dock_date = true
 
 # The battery on the island, and its charge in percent beside it. A PC without a
 # battery shows neither.
 show_dock_battery = true
 dock_battery_percent = false
 
-# The large clock in the calendar: "clean" text, a "pixel" matrix of dots, or two cards
-# that "flip". The button beside the clock changes it as well.
+# How the clock looks, on the dock and in the calendar: "clean" text, a "pixel" matrix of
+# dots, or two cards that "flip". The button in the calendar changes it as well.
 calendar_clock_style = "clean"
 
 # Media controls in the Control Center. Nusa has its own.
@@ -212,7 +218,7 @@ impl Choice for ControlPillStyle {
         &[("attached", Self::Attached), ("detached", Self::Detached)];
 }
 
-/// How the calendar shows the time.
+/// How the clock looks, on the dock and in the calendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockStyle {
     /// Large text.
@@ -279,6 +285,7 @@ pub struct Config {
     pub project_hotkey: String,
     pub enable_clipboard_history: bool,
     pub clipboard_hotkey: String,
+    pub clipboard_auto_paste: bool,
     pub intercept_win_key: bool,
     pub control_pill_style: ControlPillStyle,
     pub show_tray_button: bool,
@@ -287,6 +294,7 @@ pub struct Config {
     pub dock_battery_percent: bool,
     pub show_clock: bool,
     pub clock_24h: bool,
+    pub show_dock_date: bool,
     pub calendar_clock_style: ClockStyle,
     pub control_center_media: bool,
     pub show_hardware_osd: bool,
@@ -316,6 +324,7 @@ impl Default for Config {
             project_hotkey: "Alt+P".into(),
             enable_clipboard_history: true,
             clipboard_hotkey: "Alt+V".into(),
+            clipboard_auto_paste: true,
             intercept_win_key: false,
             control_pill_style: ControlPillStyle::default(),
             show_tray_button: true,
@@ -324,6 +333,7 @@ impl Default for Config {
             dock_battery_percent: false,
             show_clock: true,
             clock_24h: true,
+            show_dock_date: true,
             calendar_clock_style: ClockStyle::default(),
             control_center_media: false,
             show_hardware_osd: true,
@@ -395,6 +405,7 @@ impl Config {
                 defaults.enable_clipboard_history,
             ),
             clipboard_hotkey: text("clipboard_hotkey", defaults.clipboard_hotkey),
+            clipboard_auto_paste: flag("clipboard_auto_paste", defaults.clipboard_auto_paste),
             intercept_win_key: flag("intercept_win_key", defaults.intercept_win_key),
             control_pill_style: choice(string("control_pill_style"), defaults.control_pill_style),
             show_tray_button: flag("show_tray_button", defaults.show_tray_button),
@@ -403,6 +414,7 @@ impl Config {
             dock_battery_percent: flag("dock_battery_percent", defaults.dock_battery_percent),
             show_clock: flag("show_clock", defaults.show_clock),
             clock_24h: flag("clock_24h", defaults.clock_24h),
+            show_dock_date: flag("show_dock_date", defaults.show_dock_date),
             calendar_clock_style: choice(
                 string("calendar_clock_style"),
                 defaults.calendar_clock_style,
@@ -450,6 +462,7 @@ impl Config {
                 flag(self.enable_clipboard_history),
             ),
             ("clipboard_hotkey", text(&self.clipboard_hotkey)),
+            ("clipboard_auto_paste", flag(self.clipboard_auto_paste)),
             ("intercept_win_key", flag(self.intercept_win_key)),
             ("control_pill_style", text(self.control_pill_style.as_str())),
             ("show_tray_button", flag(self.show_tray_button)),
@@ -458,6 +471,7 @@ impl Config {
             ("dock_battery_percent", flag(self.dock_battery_percent)),
             ("show_clock", flag(self.show_clock)),
             ("clock_24h", flag(self.clock_24h)),
+            ("show_dock_date", flag(self.show_dock_date)),
             (
                 "calendar_clock_style",
                 text(self.calendar_clock_style.as_str()),
@@ -640,6 +654,7 @@ power_menu_hotkey = "Ctrl+Shift+X"
 project_hotkey = ""
 enable_clipboard_history = false
 clipboard_hotkey = "Ctrl+Alt+V"
+clipboard_auto_paste = false
 intercept_win_key = true
 control_pill_style = "detached"
 show_tray_button = false
@@ -648,6 +663,7 @@ show_dock_battery = false
 dock_battery_percent = true
 show_clock = false
 clock_24h = false
+show_dock_date = false
 calendar_clock_style = "flip"
 control_center_media = true
 dock_audio_wave = true
@@ -676,6 +692,7 @@ debug_log = true
             project_hotkey: String::new(),
             enable_clipboard_history: false,
             clipboard_hotkey: "Ctrl+Alt+V".into(),
+            clipboard_auto_paste: false,
             intercept_win_key: true,
             control_pill_style: ControlPillStyle::Detached,
             show_tray_button: false,
@@ -684,6 +701,7 @@ debug_log = true
             dock_battery_percent: true,
             show_clock: false,
             clock_24h: false,
+            show_dock_date: false,
             calendar_clock_style: ClockStyle::Flip,
             control_center_media: true,
             dock_audio_wave: true,
@@ -725,6 +743,7 @@ debug_log = true
         assert_eq!(config.control_pill_style, ControlPillStyle::Attached);
         assert!(config.enable_control_center && config.enable_launcher);
         assert!(config.show_tray_button && config.show_clock && config.clock_24h);
+        assert!(config.show_dock_date);
         assert!(config.show_dock_battery && !config.dock_battery_percent);
         assert_eq!(config.calendar_clock_style, ClockStyle::Clean);
         assert!(!config.control_center_media);
@@ -738,6 +757,7 @@ debug_log = true
         assert_eq!(config.project_hotkey, "Alt+P");
         assert!(config.enable_clipboard_history);
         assert_eq!(config.clipboard_hotkey, "Alt+V");
+        assert!(config.clipboard_auto_paste);
     }
 
     /// The file that Phase 1 created, with a key that has no use any more.
@@ -832,8 +852,10 @@ power_menu_hotkey = 7
 project_hotkey = []
 enable_clipboard_history = "no"
 clipboard_hotkey = 1.5
+clipboard_auto_paste = "sometimes"
 show_clock = 1
 clock_24h = "24"
+show_dock_date = "short"
 show_dock_battery = "always"
 dock_battery_percent = 100
 calendar_clock_style = "sundial"

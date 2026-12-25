@@ -12,6 +12,7 @@ pub mod display_project;
 pub mod drag_drop;
 pub mod flyout;
 pub mod fullscreen;
+pub mod hand_off;
 pub mod hotkeys;
 pub mod icons;
 pub mod launcher_index;
