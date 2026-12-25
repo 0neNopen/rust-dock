@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::write_atomic;
+use crate::core::app_identity::{is_web_app, Identities};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An app that can be started: one that is pinned, installed or running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedApp {
     /// Identifies the pin and groups it with running windows. See `app_key`.
     pub id: String,
@@ -22,6 +24,12 @@ pub struct PinnedApp {
     /// working directory and an icon that the program alone does not have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_path: Option<String>,
+    /// What `exe_path` gets. Only a web app without a shortcut has some.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
+    /// Where its picture is, if none of the above has it: `C:\Web\app.ico,0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 impl PinnedApp {
@@ -30,11 +38,42 @@ impl PinnedApp {
         self.launch_path.as_deref().unwrap_or(&self.exe_path)
     }
 
-    /// Whether it is an app, and not a shortcut to a document or a web page.
+    /// The ID that starts it, if it is a packaged app.
+    pub fn package_id(&self) -> Option<&str> {
+        self.aumid.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Whether it is an app, and not a shortcut to a document or a web page. A web app of
+    /// a browser opens no files either.
     pub fn is_program(&self) -> bool {
-        let is_packaged = self.aumid.as_deref().is_some_and(|id| !id.is_empty());
+        self.package_id().is_some() || (self.has_program() && !is_web_app(&self.id))
+    }
+
+    fn has_program(&self) -> bool {
         let extension = Path::new(&self.exe_path).extension();
-        is_packaged || extension.is_some_and(|kind| kind.eq_ignore_ascii_case("exe"))
+        extension.is_some_and(|kind| kind.eq_ignore_ascii_case("exe"))
+    }
+
+    /// Nothing is known about some windows but that they are no part of their program.
+    pub fn can_start(&self) -> bool {
+        self.package_id().is_some() || !self.launch_target().is_empty()
+    }
+
+    /// Whether Windows can start it as an administrator. It does not do that for packaged
+    /// apps, it would not help a web app, and File Explorer never gets more rights.
+    pub fn can_elevate(&self) -> bool {
+        let program = self.exe_path.rsplit(['\\', '/']).next();
+        let is_explorer = program.is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"));
+        self.package_id().is_none() && self.is_program() && !is_explorer
+    }
+
+    /// The file that Explorer shows for it: the program, or the shortcut if that is
+    /// something else, such as a web app. Packaged apps have none that a user may see.
+    pub fn location(&self) -> Option<&str> {
+        let own = self.is_program().then_some(self.exe_path.as_str());
+        let file = own.or(self.launch_path.as_deref())?;
+        let is_whole = Path::new(file).is_absolute();
+        (is_whole && self.package_id().is_none()).then_some(file)
     }
 }
 
@@ -58,14 +97,28 @@ pub fn is_aumid_key(key: &str) -> bool {
     key.starts_with(AUMID_PREFIX)
 }
 
-/// Apps installed by Squirrel, such as Discord, run from `app-<version>\\`
-/// inside their folder. The version changes with every update.
+/// Windows paths and AUMIDs are case-insensitive.
+pub fn same_key(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+/// Some apps run from a folder that has a new name after every update, and their
+/// shortcut starts another program beside it.
 fn without_version_folder(path: &str) -> Option<String> {
     let (folder, file) = path.rsplit_once('\\')?;
     let (root, version) = folder.rsplit_once('\\')?;
-    let number = version.strip_prefix("app-")?;
-    let is_version = number.starts_with(|c: char| c.is_ascii_digit());
-    is_version.then(|| format!("{root}\\{file}"))
+    is_version(version).then(|| format!("{root}\\{file}"))
+}
+
+/// `app-1.0.9163` of Discord and others that Squirrel has installed, `6.8.1.2758` of
+/// CapCut, or `version-02c37bc51a384b8f` of Roblox.
+fn is_version(folder: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    let is_hash = |rest: &str| rest.len() > 7 && rest.chars().all(|c| c.is_ascii_hexdigit());
+    let squirrel = folder.strip_prefix("app-");
+    squirrel.is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        || folder.strip_prefix("version-").is_some_and(is_hash)
+        || (folder.split('.').count() > 2 && folder.split('.').all(is_number))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -101,10 +154,36 @@ impl DockStore {
             pinned: Vec::with_capacity(pinned.len()),
             corrupt: Cell::new(corrupt),
         };
-        for app in pinned {
+        for mut app in pinned {
+            // The key of an older version of the dock, or of the app.
+            if let Some(id) = without_version_folder(&app.id.to_lowercase()) {
+                app.id = id;
+            }
             store.pin(app);
         }
         store
+    }
+
+    /// Takes over the keys that the installed apps have now, so that nothing is listed
+    /// twice. Returns whether there were others.
+    pub fn adopt(&mut self, installed: &Identities) -> bool {
+        let mut is_new = false;
+        for index in 0..self.pinned.len() {
+            let Some(app) = installed.renamed(&self.pinned[index].id) else {
+                continue;
+            };
+            if self.is_pinned(&app.id) {
+                continue; // Both stay, because the user has pinned both.
+            }
+            let pin = &mut self.pinned[index];
+            pin.id.clone_from(&app.id);
+            if !pin.has_program() {
+                // The shortcut of File Explorer does not say what it starts.
+                pin.exe_path.clone_from(&app.exe_path);
+            }
+            is_new = true;
+        }
+        is_new
     }
 
     pub fn pinned(&self) -> &[PinnedApp] {
@@ -168,9 +247,8 @@ mod tests {
         PinnedApp {
             id: id.to_owned(),
             exe_path: format!("C:\\Apps\\{id}.exe"),
-            aumid: None,
             display_name: id.to_owned(),
-            launch_path: None,
+            ..PinnedApp::default()
         }
     }
 
@@ -205,14 +283,133 @@ mod tests {
             key,
             app_key("C:\\Users\\u\\AppData\\Local\\Discord\\Discord.exe", None)
         );
+        // The shortcut of CapCut starts a program above the folder of its version.
+        let shortcut = app_key("C:\\CapCut\\Apps\\CapCut.exe", None);
+        let window = app_key("C:\\CapCut\\Apps\\6.8.1.2758\\CapCut.exe", None);
+        assert_eq!(shortcut, window);
+        let roblox = "C:\\Roblox\\Versions\\version-02c37bc51a384b8f\\Player.exe";
+        assert_eq!(app_key(roblox, None), "c:\\roblox\\versions\\player.exe");
         for other in [
             "c:\\x\\app-data\\a.exe",
             "c:\\app-1.0\\sub\\a.exe",
+            "c:\\windowspowershell\\v1.0\\powershell.exe",
+            "c:\\tools\\1.0\\a.exe",
+            "c:\\tools\\1.2.x\\a.exe",
+            "c:\\tools\\version-new\\a.exe",
             "a.exe",
             "",
         ] {
             assert_eq!(app_key(other, None), other);
         }
+    }
+
+    /// A pin from before an update still stands for the same app.
+    #[test]
+    fn stored_keys_forget_the_version_as_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dock.json");
+        let old = PinnedApp {
+            id: "c:\\capcut\\apps\\6.8.1.2758\\capcut.exe".into(),
+            ..app("CapCut")
+        };
+        let file = serde_json::json!({ "pinned": [old, app("Code")] });
+        fs::write(&path, file.to_string()).unwrap();
+        let store = DockStore::load(path, vec![]);
+        assert_eq!(ids(&store), ["c:\\capcut\\apps\\capcut.exe", "Code"]);
+    }
+
+    /// The index of installed apps knows an app under the path of its program now, and
+    /// not under the ID of its shortcut any more.
+    #[test]
+    fn pins_take_over_the_keys_of_the_installed_apps() {
+        let mut installed = Identities::default();
+        installed.rename("aumid:brave", &app("c:\\brave.exe"));
+        installed.rename("aumid:chrome", &app("c:\\chrome.exe"));
+        installed.rename("aumid:explorer", &app("c:\\explorer.exe"));
+        let explorer = PinnedApp {
+            exe_path: "C:\\links\\File Explorer.lnk".into(),
+            ..app("aumid:explorer")
+        };
+        let twice = [app("aumid:chrome"), app("c:\\chrome.exe")];
+        let pins = [vec![app("aumid:Brave"), explorer], twice.to_vec()].concat();
+        let mut store = DockStore::load(PathBuf::from("unused"), pins);
+        assert!(store.adopt(&installed));
+        let expected = [
+            "c:\\brave.exe",
+            "c:\\explorer.exe",
+            "aumid:chrome",
+            "c:\\chrome.exe",
+        ];
+        assert_eq!(ids(&store), expected, "nothing that is pinned gets lost");
+        assert!(store.pinned()[1].is_program(), "it opens files again");
+        assert_eq!(store.pinned()[0].display_name, "aumid:Brave", "as it was");
+        assert!(!store.adopt(&installed), "that was all");
+    }
+
+    #[test]
+    fn an_app_knows_what_can_be_done_with_it() {
+        let shortcut = |id: &str, exe: &str| PinnedApp {
+            exe_path: exe.into(),
+            launch_path: Some("C:\\links\\it.lnk".into()),
+            ..app(id)
+        };
+        let packaged = PinnedApp {
+            exe_path: String::new(),
+            aumid: Some("Family!App".into()),
+            ..app("aumid:family!app")
+        };
+        let web = shortcut(
+            "aumid:brave._crx_a.userdata.default",
+            "C:\\chrome_proxy.exe",
+        );
+        let explorer = shortcut("c:\\windows\\explorer.exe", "C:\\Windows\\Explorer.EXE");
+        let document = shortcut("c:\\links\\it.lnk", "C:\\links\\it.lnk");
+        let unknown = PinnedApp {
+            exe_path: String::new(),
+            ..app("aumid:x._crx_y")
+        };
+        // Whether it opens files, can be elevated and started, and where it is.
+        let program = Some("C:\\Apps\\code.exe");
+        let link = Some("C:\\links\\it.lnk");
+        for (app, facts, location) in [
+            (app("code"), (true, true, true), program),
+            (
+                shortcut("code", "C:\\Apps\\code.exe"),
+                (true, true, true),
+                program,
+            ),
+            (packaged, (true, false, true), None),
+            (web, (false, false, true), link),
+            (
+                explorer,
+                (true, false, true),
+                Some("C:\\Windows\\Explorer.EXE"),
+            ),
+            (document, (false, false, true), link),
+            (unknown, (false, false, false), None),
+        ] {
+            let known = (app.is_program(), app.can_elevate(), app.can_start());
+            assert_eq!((known, app.location()), (facts, location), "{app:?}");
+        }
+    }
+
+    #[test]
+    fn a_web_app_without_a_shortcut_keeps_its_arguments_and_its_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dock.json");
+        let web = PinnedApp {
+            arguments: "--app-id=abc".into(),
+            icon: Some("C:\\Web\\abc.ico,0".into()),
+            ..app("aumid:chrome._crx_abc")
+        };
+        let mut store = DockStore::load(path.clone(), vec![web.clone(), app("plain")]);
+        store.save().unwrap();
+        assert_eq!(DockStore::load(path.clone(), vec![]).pinned()[0], web);
+        // Nobody else gets new lines in the file.
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("arguments").count(), 1);
+        assert_eq!(text.matches("icon").count(), 1);
+        store.unpin("plain");
     }
 
     #[test]

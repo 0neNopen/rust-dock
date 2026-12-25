@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::{w, Error, Result, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_NOT_READY, HWND};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, GetClipboardSequenceNumber, RegisterClipboardFormatW,
     RemoveClipboardFormatListener,
@@ -162,11 +162,15 @@ impl ClipboardWatch {
         }
     }
 
-    /// Copies something that is in the history already, so nobody has to read it.
+    /// Copies something that is in the history already, so nobody has to read it. Of a
+    /// picture, all has to be here, and not only in a file.
     pub fn copy_again(&mut self, clip: &ClipKind) -> Result<()> {
         match clip {
             ClipKind::Text(text) => clipboard::set_text(self.window, text.as_str())?,
-            ClipKind::Image(image) => clipboard::set_image(self.window, image.dib())?,
+            ClipKind::Image(image) => {
+                let dib = image.dib().ok_or(Error::from(ERROR_NOT_READY))?;
+                clipboard::set_image(self.window, dib)?;
+            }
         }
         self.remember_own();
         Ok(())

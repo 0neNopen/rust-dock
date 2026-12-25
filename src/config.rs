@@ -58,11 +58,13 @@ project_hotkey = "Alt+P"
 
 # The last 25 texts and 5 pictures that were copied, to use one of them again, with emoji,
 # kaomoji and symbols beside them, and the hotkey for all that. The history is only in
-# memory, until the dock ends. What an app marks as private, as password managers do, is
-# never read.
+# memory, until the dock ends. Only what you pin stays, with the notes that you write
+# there: in clipboard_pins.json beside this file, and the pictures in clipboard_pins.
+# What an app marks as private, as password managers do, is never read.
 enable_clipboard_history = true
 clipboard_hotkey = "Alt+V"
-# What is chosen there is pasted at once into the app in front, and not only copied.
+# A click on an emoji, a kaomoji or a symbol pastes it at once into the app in front.
+# What was copied before is only copied again, so nothing is pasted by accident.
 clipboard_auto_paste = true
 
 # Lets the Windows key alone and Win+S open the launcher of the dock instead of Start and

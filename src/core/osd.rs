@@ -8,6 +8,8 @@ use super::control_state::{Brightness, Radio, SystemStatus, Volume};
 
 /// How long something is shown.
 pub const SHOWN_FOR: Duration = Duration::from_millis(1500);
+/// A single word that says that something has worked.
+const WORD_SHOWN_FOR: Duration = Duration::from_millis(1100);
 /// After this time, Windows has finished what it changes together with the display.
 const UNREST: Duration = Duration::from_secs(2);
 
@@ -68,9 +70,31 @@ pub enum Notice {
         rgb: u32,
         is_copied: bool,
     },
+    /// What has become of something that the user wanted to copy or to keep.
+    Clip(Outcome),
+}
+
+/// It is said in a few words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Copied,
+    PictureCopied,
+    /// Another app has the clipboard open.
+    Busy,
+    /// The file of a pinned picture cannot be read.
+    Missing,
+    /// There are as many pins as there can be.
+    NoRoom,
 }
 
 impl Notice {
+    pub fn shown_for(self) -> Duration {
+        match self {
+            Self::Clip(Outcome::Copied | Outcome::PictureCopied) => WORD_SHOWN_FOR,
+            _ => SHOWN_FOR,
+        }
+    }
+
     /// `None` for something that this PC does not have.
     fn of(source: Source, status: &SystemStatus) -> Option<Self> {
         let is_on = |radio| (radio != Radio::Missing).then_some(radio == Radio::On);

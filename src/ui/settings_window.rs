@@ -489,7 +489,9 @@ impl Page {
                         Shortcut::Launcher => "Finds apps, settings and files.",
                         Shortcut::PowerMenu => "Lock, sleep, restart and system tools.",
                         Shortcut::Project => "Chooses what a second display shows.",
-                        Shortcut::Clipboard => "Copies an older text again, or picks a color.",
+                        Shortcut::Clipboard => {
+                            "Copies something again, keeps notes, picks a color."
+                        }
                     },
                 }
             }
@@ -1065,7 +1067,7 @@ impl Page {
         let parts = self.layout.controls.iter();
         let parts = parts.filter(|part| part.row == row);
         let end = parts.map(|part| part.area.x).fold(area.right(), f32::min);
-        let (x, width) = (area.x + PAD, end - 14.0 - area.x - PAD);
+        let (x, width) = (area.x + PAD, end - 8.0 - area.x - PAD);
         let title = if self.note(row).is_some() {
             RectF::new(x, area.y + 11.0, width, 20.0)
         } else {
@@ -1464,7 +1466,7 @@ fn draw_sample(canvas: &mut Canvas, panes: &[Glass], layout: &SampleLayout, samp
             y,
             theme::ICON_BASE_SIZE,
         );
-        canvas.icon(&item.key, &item.name, &icon, 1.0);
+        canvas.icon(item.key(), item.name(), &icon, 1.0);
         x += (theme::ICON_BASE_SIZE + theme::ICON_GAP) * s;
     }
     let (top, height) = (layout.island.y, layout.island.h);

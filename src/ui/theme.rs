@@ -131,6 +131,8 @@ pub const ACCENT_BLUE: ColorRgba = ColorRgba::hex(0x0A84FF, 1.0);
 pub const ACCENT_GREEN: ColorRgba = ColorRgba::hex(0x30D158, 1.0);
 pub const ACCENT_AMBER: ColorRgba = ColorRgba::hex(0xFF9F0A, 1.0);
 pub const ACCENT_RED: ColorRgba = ColorRgba::hex(0xFF453A, 1.0);
+/// How dense the glass of a menu above the launcher is.
+pub const MENU_DENSITY: f32 = 0.36;
 /// Tint opacity when the live backdrop blur is unavailable.
 pub const GLASS_OPAQUE_FALLBACK: f32 = 0.96;
 
@@ -365,6 +367,16 @@ impl GlassStyle {
         self.tint
     }
 
+    /// A menu above the launcher lies on colored icons and on their names, and its own text
+    /// has to win. So it is denser, in the color that its ink stands out from: smoke below
+    /// light text, and milk below dark text, which stays white on white.
+    pub fn above_icons(&self, ink: &Ink) -> ColorRgba {
+        if self.tint.a >= MENU_DENSITY {
+            return self.tint;
+        }
+        ink.halo.with_alpha(MENU_DENSITY)
+    }
+
     /// Above the dock by as much as `GLASS_TINT_ELEVATED` is above the default
     /// tint: slightly brighter and denser.
     pub fn tooltip(&self) -> ColorRgba {
@@ -493,6 +505,11 @@ pub const MAGNIFY_RADIUS: f32 = 110.0;
 pub const ICON_BOTTOM_INSET: f32 = 10.0;
 pub const DOT_SIZE_ACTIVE: f32 = 4.0;
 pub const DOT_SIZE_RUNNING: f32 = 3.5;
+/// For an app with several windows.
+pub const DOTS_SIZE_ACTIVE: f32 = 3.5;
+pub const DOTS_SIZE_RUNNING: f32 = 3.0;
+pub const DOTS_STEP: f32 = 6.0;
+pub const MOST_DOTS: usize = 3;
 pub const DOT_BOTTOM_INSET: f32 = 4.0;
 pub const SEPARATOR_HEIGHT: f32 = 30.0;
 /// The ring around an app that would open the files above it: how far it is from the
@@ -532,8 +549,10 @@ pub const POPOVER_GAP: f32 = 10.0;
 /// Between the largest icon and a live preview.
 pub const PREVIEW_GAP: f32 = 8.0;
 
-/// The launcher is as high as this, or less on a low monitor.
+/// The launcher is as high as this, or less on a low monitor. It gets wider for the results,
+/// which have a card beside them.
 pub const LAUNCHER_WIDTH: f32 = 580.0;
+pub const LAUNCHER_WIDTH_RESULTS: f32 = 650.0;
 pub const LAUNCHER_MAX_HEIGHT: f32 = 440.0;
 
 /// The settings, an ordinary window. It is less high on a low monitor.
@@ -594,6 +613,9 @@ pub const FONT_SIZE_SIGN: f32 = 19.0;
 /// The names below the icons of the launcher, in two lines at most.
 pub const FONT_SIZE_APP: f32 = 11.5;
 pub const LINE_HEIGHT_APP: f32 = 15.0;
+/// The whole name of what is selected in the launcher, in two lines at most.
+pub const FONT_SIZE_FULL_NAME: f32 = 15.0;
+pub const LINE_HEIGHT_FULL_NAME: f32 = 20.0;
 
 #[cfg(test)]
 mod tests {
@@ -650,6 +672,18 @@ mod tests {
             ink,
             adapts: false,
         }
+    }
+
+    #[test]
+    fn a_menu_above_icons_is_denser_in_the_color_that_its_ink_needs() {
+        let clear = GlassStyle::of(&Config::default());
+        let smoke = clear.above_icons(&Ink::LIGHT);
+        assert_eq!((smoke.luminance(), smoke.a), (0.0, MENU_DENSITY));
+        let milk = clear.above_icons(&Ink::DARK);
+        assert!(milk.luminance() > 0.99 && milk.a == MENU_DENSITY);
+        // Whoever has chosen denser glass keeps it.
+        let dense = style(0x203040, 0.70, TextColorMode::Auto);
+        assert_eq!(dense.above_icons(&Ink::LIGHT), dense.popover());
     }
 
     #[test]

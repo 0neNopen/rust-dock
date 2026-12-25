@@ -13,15 +13,16 @@ use windows::core::Result;
 use crate::config::format_rgb;
 use crate::core::animation::Spring1D;
 use crate::core::geometry::RectF;
-use crate::core::osd::Notice;
+use crate::core::osd::{Notice, Outcome};
 use crate::platform::window::EventQueue;
-use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign};
+use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
 use crate::ui::control_center::loudness;
 use crate::ui::icons_vec::Symbol;
 use crate::ui::painter::{faded, Painter};
 use crate::ui::popover::{Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
 use crate::ui::theme::{self, ColorRgba};
 
+/// With a level, or with a name and a value.
 const WIDTH: f32 = theme::OSD_WIDTH;
 const HEIGHT: f32 = theme::OSD_HEIGHT;
 /// Around the content.
@@ -51,17 +52,23 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(place: &Placement) -> Self {
+    /// `name` is how wide the only text is, for a pill that says nothing else.
+    fn new(place: &Placement, name: Option<f32>) -> Self {
+        let alone = name.map(|name| 2.0 * INSET + ICON + ICON_GAP + name.ceil() + 1.0);
+        let total = alone.map_or(WIDTH, |width| width.min(WIDTH));
         let s = place.fit(WIDTH, HEIGHT);
         let rect = |x: f32, y: f32, w: f32, h: f32| RectF::new(x * s, y * s, w * s, h * s);
-        let middle = INSET + ICON + ICON_GAP;
-        let value = WIDTH - INSET - VALUE_WIDTH;
+        let (middle, end) = (INSET + ICON + ICON_GAP, total - INSET);
+        let (value, gap) = match name {
+            Some(_) => (0.0, 0.0),
+            None => (VALUE_WIDTH, VALUE_GAP),
+        };
         Self {
             scale: s,
-            pane: rect(0.0, 0.0, WIDTH, HEIGHT),
+            pane: rect(0.0, 0.0, total, HEIGHT),
             icon: rect(INSET, (HEIGHT - ICON) / 2.0, ICON, ICON),
-            middle: rect(middle, 0.0, value - VALUE_GAP - middle, HEIGHT),
-            value: rect(value, 0.0, VALUE_WIDTH, HEIGHT),
+            middle: rect(middle, 0.0, end - value - gap - middle, HEIGHT),
+            value: rect(end - value, 0.0, value, HEIGHT),
         }
     }
 
@@ -110,6 +117,16 @@ struct Face {
     is_active: bool,
 }
 
+impl Face {
+    /// The only text, if there is nothing else.
+    fn alone(&self) -> Option<&str> {
+        let is_alone = self.level.is_none() && self.value.is_empty();
+        is_alone.then_some(&*self.name)
+    }
+}
+
+const BUSY: &str = "The clipboard is busy";
+
 fn face(notice: Notice) -> Face {
     let level = |symbol, level: f32| Face {
         mark: Mark::Symbol(symbol),
@@ -153,12 +170,28 @@ fn face(notice: Notice) -> Face {
             name: if is_copied {
                 format!("Copied {}", format_rgb(rgb)).into()
             } else {
-                "The clipboard is busy".into()
+                BUSY.into()
             },
             level: None,
             value: "".into(),
             is_active: true,
         },
+        Notice::Clip(outcome) => {
+            let (symbol, name) = match outcome {
+                Outcome::Copied => (Symbol::Check, "Copied"),
+                Outcome::PictureCopied => (Symbol::Check, "Image copied"),
+                Outcome::Busy => (Symbol::Clipboard, BUSY),
+                Outcome::Missing => (Symbol::Clipboard, "This picture is gone"),
+                Outcome::NoRoom => (Symbol::Pushpin(true), "No room for more pins"),
+            };
+            Face {
+                mark: Mark::Symbol(symbol),
+                name: name.into(),
+                level: None,
+                value: "".into(),
+                is_active: true,
+            }
+        }
     }
 }
 
@@ -227,7 +260,7 @@ impl HudOsd {
     /// the dock, in monitor DIPs. The caller renders it next.
     pub fn show(
         &mut self,
-        renderer: &Renderer,
+        renderer: &mut Renderer,
         dock: &Placement,
         popover: Option<RectF>,
         notice: Notice,
@@ -235,14 +268,17 @@ impl HudOsd {
         let before = self.shown.map(|(notice, _)| notice);
         let notice = before.map_or(notice, |before| before.then(notice));
         let place = place_above(dock, popover);
-        let layout = Layout::new(&place);
+        let face = face(notice);
+        let name = face.alone();
+        let name = name.map(|name| renderer.measure(name, TextStyle::Label));
+        let layout = Layout::new(&place, name);
         let scaled = Placement {
             scale: layout.scale,
             ..place
         };
         let rect = place.rect(layout.pane.w, layout.pane.h);
         self.window.open(renderer, &scaled, &rect)?;
-        if let Some(level) = face(notice).level {
+        if let Some(level) = face.level {
             let is_same = |before| discriminant(&before) == discriminant(&notice);
             if before.is_some_and(is_same) {
                 self.level.set_target(level);
@@ -324,6 +360,7 @@ mod tests {
         let levels = [0.0, 0.01, 0.5, 1.0];
         let levels = levels.map(|level| [volume(level, false), Notice::Brightness(level)]);
         let others = [volume(0.4, true), picked(true), picked(false)];
+        let others = others.into_iter().chain(clips());
         let switches = switches.into_iter().flatten();
         switches.chain(levels.concat()).chain(others).collect()
     }
@@ -362,6 +399,34 @@ mod tests {
         }
     }
 
+    fn clips() -> [Notice; 5] {
+        [
+            Outcome::Copied,
+            Outcome::PictureCopied,
+            Outcome::Busy,
+            Outcome::Missing,
+            Outcome::NoRoom,
+        ]
+        .map(Notice::Clip)
+    }
+
+    #[test]
+    fn a_copy_is_confirmed_with_a_word() {
+        let names = clips().map(|notice| {
+            let face = face(notice);
+            assert_eq!(face.alone(), Some(&*face.name));
+            face.name.into_owned()
+        });
+        let [copied, picture, problems @ ..] = clips().map(Notice::shown_for);
+        assert_eq!(names[..2], ["Copied", "Image copied"]);
+        assert_eq!(names[2], "The clipboard is busy");
+        assert_eq!((copied.as_millis(), picture), (1100, copied));
+        for problem in problems {
+            assert!(problem > copied, "bad news takes longer to read");
+            assert_eq!(volume(0.5, false).shown_for(), problem);
+        }
+    }
+
     #[test]
     fn a_picked_color_is_named_and_shown() {
         for (is_copied, name) in [(true, "Copied #0A84FF"), (false, "The clipboard is busy")] {
@@ -377,7 +442,7 @@ mod tests {
             let dock = place(dpi, 1200, scale);
             let above = place_above(&dock, None);
             assert_eq!(above.bottom, dock.bottom);
-            let layout = Layout::new(&above);
+            let layout = Layout::new(&above, None);
             let rect = above.rect(layout.pane.w, layout.pane.h);
             assert!((rect.center_x() - dock.anchor_x).abs() < 0.01);
             assert!((rect.bottom() - dock.bottom).abs() < 0.01);
@@ -405,7 +470,7 @@ mod tests {
     #[test]
     fn everything_has_a_place_of_its_own() {
         for scale in [1.0, 1.4] {
-            let layout = Layout::new(&place(96, 1600, scale));
+            let layout = Layout::new(&place(96, 1600, scale), None);
             let Layout {
                 pane,
                 icon,
@@ -419,11 +484,20 @@ mod tests {
             let track = layout.track();
             assert!((track.center_y() - icon.center_y()).abs() < 0.01);
             assert!(track.w >= 100.0 * scale);
+
+            // A single word has a pill that is no wider than it needs.
+            let word = Layout::new(&place(96, 1600, scale), Some(44.0));
+            assert!(word.pane.w < 0.6 * pane.w && word.pane.h == pane.h);
+            assert_eq!(word.icon, icon);
+            assert!(word.middle.w >= 44.0 * scale);
+            assert!((word.pane.w - word.middle.right() - icon.x).abs() < 0.01);
+            let long = Layout::new(&place(96, 1600, scale), Some(900.0));
+            assert_eq!(long.pane, pane, "never wider than the others");
         }
         // Only the pill gets smaller on a monitor that is too low for it.
         let mut low = place(96, 1200, 1.0);
         low.bottom = NUSA_ZONE_HEIGHT + 30.0;
-        assert!(Layout::new(&low).pane.h <= 30.0);
+        assert!(Layout::new(&low, None).pane.h <= 30.0);
     }
 
     /// On this PC. The pill stays for a few frames only.
@@ -444,7 +518,7 @@ mod tests {
         for dpi in [96, 144] {
             let dock = place(dpi, 1200, 1.0);
             for notice in all() {
-                osd.show(&renderer, &dock, None, notice).unwrap();
+                osd.show(&mut renderer, &dock, None, notice).unwrap();
                 osd.render(&mut renderer).unwrap();
             }
             assert!(osd.window().is_open() && osd.window().has_gpu_resources());
@@ -454,23 +528,23 @@ mod tests {
 
         // All names and values fit.
         let dock = place(96, 1200, 1.0);
-        let layout = Layout::new(&dock);
         for notice in all() {
-            let Face { name, value, .. } = face(notice);
-            let style = crate::ui::compositor::TextStyle::Label;
-            let mut width = |text: &str| renderer.measure(text, style);
-            assert!(width(&name) <= layout.middle.w, "{name}");
-            assert!(width(&value) <= layout.value.w, "{value}");
+            let face = face(notice);
+            let mut width = |text: &str| renderer.measure(text, TextStyle::Label);
+            let layout = Layout::new(&dock, face.alone().map(&mut width));
+            assert!(width(&face.name) <= layout.middle.w, "{}", face.name);
+            let has_room = face.value.is_empty() || width(&face.value) <= layout.value.w;
+            assert!(has_room, "{}", face.value);
         }
 
         // A level glides to the next one of its kind, and to nothing else.
-        osd.show(&renderer, &dock, None, volume(0.2, false))
+        osd.show(&mut renderer, &dock, None, volume(0.2, false))
             .unwrap();
         assert_eq!(osd.level.value(), 0.2);
-        osd.show(&renderer, &dock, None, volume(0.3, false))
+        osd.show(&mut renderer, &dock, None, volume(0.3, false))
             .unwrap();
         assert_eq!((osd.level.value(), osd.level.target()), (0.2, 0.3));
-        osd.show(&renderer, &dock, None, Notice::Brightness(0.9))
+        osd.show(&mut renderer, &dock, None, Notice::Brightness(0.9))
             .unwrap();
         assert_eq!(osd.level.value(), 0.9);
         osd.render(&mut renderer).unwrap();
@@ -482,7 +556,7 @@ mod tests {
         assert!(osd.needs_animation_tick());
         assert!(!osd.tick(1.0 / 60.0), "not at once");
         // Another key brings it back.
-        osd.show(&renderer, &dock, None, volume(0.3, false))
+        osd.show(&mut renderer, &dock, None, volume(0.3, false))
             .unwrap();
         assert!(!settle(&mut osd));
         osd.fade_out();

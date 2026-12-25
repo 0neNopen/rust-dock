@@ -30,6 +30,18 @@ impl Action {
         !matches!(self, Self::Page(_) | Self::Tool(..) | Self::PickColor)
     }
 
+    /// The file of a tool that Windows can also start as an administrator. File Explorer
+    /// never gets more rights, and neither does what only looks like a file.
+    pub fn elevated(self) -> Option<&'static str> {
+        match self {
+            Self::Tool(file, "") if file != "explorer.exe" => {
+                let kind = file.rsplit('.').next();
+                matches!(kind, Some("exe" | "msc")).then_some(file)
+            }
+            _ => None,
+        }
+    }
+
     /// The name of its file, which many people type: `devmgmt` for the Device Manager.
     pub fn program(self) -> &'static str {
         match self {
@@ -61,6 +73,19 @@ impl SystemEntry {
             Action::Page(_) if self.name != SETTINGS => SETTINGS,
             Action::Tool(..) => "Windows Tools",
             _ => "",
+        }
+    }
+}
+
+impl SystemEntry {
+    /// What will happen, for everything that does not simply open.
+    pub fn effect(&self) -> &'static str {
+        match self.action {
+            Action::Page(_) => "",
+            Action::Tool(..) => "Windows Tools",
+            Action::PickColor => "Copies the color of a pixel on the screen",
+            Action::Lock | Action::Sleep => "Your apps stay open",
+            Action::SignOut | Action::Restart | Action::ShutDown => "Closes all apps",
         }
     }
 }

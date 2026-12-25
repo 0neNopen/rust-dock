@@ -1,4 +1,5 @@
-//! The menus above the dock: the power menu of the launcher, and one for each app.
+//! The menus above the dock: the power menu of the launcher, and one for each app, on the
+//! dock as well as in the launcher.
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -6,6 +7,7 @@ use std::time::Instant;
 
 use windows::core::Result;
 
+use crate::core::app_actions::AppAction;
 use crate::core::events::{Key, Surface};
 use crate::core::geometry::RectF;
 use crate::platform::window::{cursor_position, EventQueue};
@@ -31,16 +33,17 @@ pub enum Command {
     Restart,
     ShutDown,
     ShowDesktop,
-    /// Starts the app, or opens another window of it.
-    Launch,
-    TogglePin,
-    CloseWindows,
+    /// Does something with the app that the menu belongs to.
+    App(AppAction),
 }
 
 impl Command {
     /// Whether a slip of the pointer would cost work that is not saved.
     fn needs_confirmation(self) -> bool {
-        matches!(self, Self::Restart | Self::ShutDown)
+        match self {
+            Self::App(action) => action.needs_confirmation(),
+            _ => matches!(self, Self::Restart | Self::ShutDown),
+        }
     }
 }
 
@@ -89,24 +92,16 @@ pub fn power_menu() -> Vec<Entry> {
     ]
 }
 
-/// The menu of an app that has this many windows.
-pub fn app_menu(is_pinned: bool, windows: usize) -> Vec<Entry> {
-    let launch = if windows == 0 { "Open" } else { "New Window" };
-    let pin = if is_pinned {
-        "Unpin from Dock"
-    } else {
-        "Pin to Dock"
-    };
-    let mut entries = vec![
-        Entry::Item(Command::Launch, launch.into()),
-        Entry::Item(Command::TogglePin, pin.into()),
-    ];
-    if windows > 0 {
-        let close = match windows {
-            1 => "Close Window".into(),
-            _ => format!("Close {windows} Windows").into(),
-        };
-        entries.extend([Entry::Separator, Entry::Item(Command::CloseWindows, close)]);
+/// The menu of an app. What ends something stands apart, at the end.
+pub fn app_menu(actions: &[AppAction]) -> Vec<Entry> {
+    let mut entries = Vec::with_capacity(actions.len() + 1);
+    let mut before: Option<&AppAction> = None;
+    for action in actions {
+        if action.is_ending() && before.is_some_and(|before| !before.is_ending()) {
+            entries.push(Entry::Separator);
+        }
+        entries.push(Entry::Item(Command::App(*action), action.label()));
+        before = Some(action);
     }
     entries
 }
@@ -236,7 +231,7 @@ struct Page {
     entries: Vec<Entry>,
     layout: Layout,
     selection: Selection,
-    /// The button that is waiting for its second click.
+    /// The line or the button that is waiting for its second click.
     armed: Armed,
 }
 
@@ -254,16 +249,15 @@ impl Page {
         self.layout.choices[index].command
     }
 
-    /// Changes what is chosen. A button that is not chosen any more needs two clicks
-    /// again.
+    /// Changes what is chosen. What is not chosen any more needs two clicks again.
     fn select<T>(&mut self, change: impl FnOnce(&mut Selection) -> T) -> T {
         let result = change(&mut self.selection);
         self.armed.keep(self.selection.chosen());
         result
     }
 
-    /// Returns what a click or Enter does. The first one on a button that needs two
-    /// of them only arms it.
+    /// Returns what a click or Enter does. The first one on something that needs two of
+    /// them only arms it.
     fn confirm(&mut self, index: usize, now: Instant) -> Option<Command> {
         let command = self.command(index);
         let is_confirmed = !command.needs_confirmation() || self.armed.confirm(index, now);
@@ -275,7 +269,8 @@ impl Page {
         let chosen = self.selection.chosen();
         match key {
             Key::Enter => return self.confirm(chosen?, now),
-            Key::Escape | Key::Backspace | Key::Delete | Key::Tab | Key::BackTab => {}
+            Key::Escape | Key::Backspace | Key::Delete => {}
+            Key::Tab | Key::BackTab | Key::Copy => {}
             Key::Up | Key::Down | Key::Left | Key::Right => {
                 let next = self.layout.step(chosen, key);
                 self.select(|selection| selection.choose(next));
@@ -293,11 +288,17 @@ impl Page {
         let (index, _) = self.selection.active()?;
         let choice = &self.layout.choices[index];
         choice.symbol?;
-        Some(if self.is_armed(index) {
-            format!("Click again to {}", choice.label).into()
+        Some(self.label(index))
+    }
+
+    /// What it says there, or the warning before the second click.
+    fn label(&self, index: usize) -> Cow<'_, str> {
+        let label = &*self.layout.choices[index].label;
+        if self.is_armed(index) {
+            format!("Click again to {label}").into()
         } else {
-            (&*choice.label).into()
-        })
+            label.into()
+        }
     }
 
     fn draw(&self, painter: &mut Painter, glass: &Glass) {
@@ -307,8 +308,14 @@ impl Page {
         let choices = || layout.choices.iter().enumerate();
 
         for (index, choice) in choices().filter(|(_, choice)| choice.symbol.is_none()) {
-            if let Some((_, is_pressed)) = state(index) {
-                let line = painter.canvas.on_pixels(&choice.area);
+            let line = painter.canvas.on_pixels(&choice.area);
+            if self.is_armed(index) {
+                painter.canvas.fill(&line, line.h / 2.0, theme::ACCENT_RED);
+                if let Some((_, true)) = state(index) {
+                    let pressed = theme::CARD_HIGHLIGHT;
+                    painter.canvas.fill(&line, line.h / 2.0, pressed);
+                }
+            } else if let Some((_, is_pressed)) = state(index) {
                 // Clearer than elsewhere, because Enter goes to this line.
                 painter.canvas.recess(&line, line.h / 2.0);
                 painter.highlight(&line, line.h / 2.0, is_pressed);
@@ -324,7 +331,12 @@ impl Page {
             let Some(symbol) = choice.symbol else {
                 let inset = TEXT_INSET * s;
                 let text = RectF::new(area.x + inset, area.y, area.w - 2.0 * inset, area.h);
-                painter.label(&choice.label, &text, TextAlign::Leading, ink.primary);
+                let label = self.label(index);
+                if self.is_armed(index) {
+                    painter.leading_on_accent(&label, &text);
+                } else {
+                    painter.label(&label, &text, TextAlign::Leading, ink.primary);
+                }
                 continue;
             };
             let (x, y) = (area.center_x(), area.center_y());
@@ -355,6 +367,8 @@ impl Page {
 pub struct GlassMenu {
     /// `None` while no menu is open.
     page: Option<Page>,
+    /// It lies on the launcher, and not on the desktop.
+    is_above_icons: bool,
     window: PopoverWindow,
 }
 
@@ -362,6 +376,7 @@ impl GlassMenu {
     pub fn new(queue: Rc<EventQueue>) -> Result<Self> {
         Ok(Self {
             page: None,
+            is_above_icons: false,
             window: PopoverWindow::new(Surface::Menu, queue)?,
         })
     }
@@ -370,11 +385,13 @@ impl GlassMenu {
         &self.window
     }
 
-    /// Opens a menu with these entries, or moves it. The caller renders it next.
+    /// Opens a menu with these entries, or moves it: above the dock, or beside a point in
+    /// the launcher, in monitor DIPs. The caller renders it next.
     pub fn show(
         &mut self,
         renderer: &Renderer,
         place: &Placement,
+        beside: Option<(f32, f32)>,
         entries: Vec<Entry>,
     ) -> Result<()> {
         let layout = Layout::new(&entries, place);
@@ -383,8 +400,12 @@ impl GlassMenu {
             scale: layout.scale,
             ..*place
         };
-        self.window
-            .open(renderer, &scaled, &place.rect(pane.w, pane.h))?;
+        let rect = match beside {
+            Some(point) => place.rect_beside(point, pane.w, pane.h),
+            None => place.rect(pane.w, pane.h),
+        };
+        self.window.open(renderer, &scaled, &rect)?;
+        self.is_above_icons = beside.is_some();
         match &mut self.page {
             // What was chosen stays while the entries do.
             Some(page) if page.entries == entries => page.layout = layout,
@@ -459,10 +480,15 @@ impl GlassMenu {
         let Some(page) = &self.page else {
             return Ok(());
         };
+        let style = renderer.style();
         let glass = Glass {
             rect: page.layout.pane,
             radius: theme::PANE_RADIUS * page.layout.scale,
-            tint: renderer.style().popover(),
+            tint: if self.is_above_icons {
+                style.above_icons(&renderer.ink())
+            } else {
+                style.popover()
+            },
             rim: Rim::Control,
         };
         self.window.render(renderer, &[glass], |canvas| {
@@ -555,23 +581,74 @@ mod tests {
         }
     }
 
+    /// An app that runs with this many windows.
+    fn running(windows: usize) -> Vec<Entry> {
+        app_menu(&[
+            AppAction::NewWindow,
+            AppAction::Unpin,
+            AppAction::RunAsAdmin,
+            AppAction::ShowInFolder,
+            AppAction::CloseWindows(windows),
+            AppAction::EndTask,
+        ])
+    }
+
+    fn resting() -> Vec<Entry> {
+        app_menu(&[AppAction::Open, AppAction::Unpin])
+    }
+
     #[test]
-    fn an_app_menu_offers_what_the_app_can_do() {
-        let labels = |is_pinned, windows| labels(&app_menu(is_pinned, windows));
-        assert_eq!(labels(true, 0), ["Open", "Unpin from Dock"]);
+    fn what_ends_something_stands_apart_in_the_menu_of_an_app() {
+        assert_eq!(labels(&resting()), ["Open", "Unpin from dock"]);
         assert_eq!(
-            labels(false, 1),
-            ["New Window", "Pin to Dock", "-", "Close Window"]
+            labels(&running(3)),
+            [
+                "New window",
+                "Unpin from dock",
+                "Run as administrator",
+                "Open file location",
+                "-",
+                "Close 3 windows",
+                "End task",
+            ]
         );
-        assert_eq!(
-            labels(true, 3),
-            ["New Window", "Unpin from Dock", "-", "Close 3 Windows"]
-        );
+        let only = app_menu(&[AppAction::CloseWindows(1), AppAction::EndTask]);
+        assert_eq!(labels(&only), ["Close window", "End task"], "from nothing");
+        assert_eq!(app_menu(&[]), []);
+    }
+
+    #[test]
+    fn end_task_needs_a_second_click_and_says_so_in_its_line() {
+        let (mut page, start) = (page(running(1)), Instant::now());
+        let end = Command::App(AppAction::EndTask);
+        let index = index_of(&page, end);
+        assert_eq!(index, page.layout.choices.len() - 1, "the last line");
+        page.select(|selection| selection.choose(Some(index)));
+        assert_eq!(page.label(index), "End task");
+        assert_eq!(page.confirm(index, start), None);
+        assert!(page.is_armed(index));
+        assert_eq!(page.label(index), "Click again to End task");
+        assert_eq!(page.hint(), None, "there is no line below it");
+        // The second half of a double click does not count.
+        let soon = start + Duration::from_millis(100);
+        assert_eq!(page.confirm(index, soon), None);
+        assert_eq!(page.confirm(index, soon + SECOND), Some(end));
+
+        // Closing a window is polite, and the app can still ask.
+        let close = Command::App(AppAction::CloseWindows(1));
+        let above = index_of(&page, close);
+        page.select(|selection| selection.choose(Some(above)));
+        assert!(!page.is_armed(index), "forgotten on the way");
+        assert_eq!(page.confirm(above, start), Some(close));
+        // The keys need two as well.
+        page.key(Key::Down, start);
+        assert_eq!(page.key(Key::Enter, start), None);
+        assert_eq!(page.key(Key::Enter, start + SECOND), Some(end));
     }
 
     #[test]
     fn everything_has_a_place_of_its_own() {
-        for entries in [power_menu(), app_menu(true, 0), app_menu(false, 2)] {
+        for entries in [power_menu(), resting(), running(2)] {
             for scale in [1.0, 1.4] {
                 let place = place(96, 1600, scale);
                 let layout = Layout::new(&entries, &place);
@@ -642,9 +719,10 @@ mod tests {
         page.key(Key::Up, now);
         assert_eq!(chosen(&page), Some(Command::ShutDown));
 
-        let mut page = super::tests::page(app_menu(true, 1));
+        let mut page = super::tests::page(running(1));
         page.key(Key::Up, now);
-        assert_eq!(chosen(&page), Some(Command::CloseWindows), "from the end");
+        let end = Command::App(AppAction::EndTask);
+        assert_eq!(chosen(&page), Some(end), "from the end");
     }
 
     #[test]
@@ -677,11 +755,12 @@ mod tests {
 
     #[test]
     fn enter_confirms_what_is_chosen_and_nothing_else() {
-        let (mut page, now) = (page(app_menu(false, 1)), Instant::now());
+        let (mut page, now) = (page(running(1)), Instant::now());
         assert_eq!(page.key(Key::Enter, now), None);
         page.key(Key::Down, now);
         page.key(Key::Down, now);
-        assert_eq!(page.key(Key::Enter, now), Some(Command::TogglePin));
+        let unpin = Command::App(AppAction::Unpin);
+        assert_eq!(page.key(Key::Enter, now), Some(unpin));
         assert_eq!(page.key(Key::Escape, now), None, "that is not a choice");
     }
 
@@ -781,7 +860,7 @@ mod tests {
         let mut menu = GlassMenu::new(Rc::default()).unwrap();
         for dpi in [96, 120, 144] {
             let place = place(dpi, 1200, 1.0);
-            menu.show(&renderer, &place, power_menu()).unwrap();
+            menu.show(&renderer, &place, None, power_menu()).unwrap();
             menu.render(&mut renderer).unwrap();
             assert!(menu.window().is_open() && menu.window().has_gpu_resources());
             let (bounds, k) = (menu.window().bounds(), dpi as f32 / 96.0);
@@ -789,27 +868,27 @@ mod tests {
 
             // A choice stays while the menu is only drawn again.
             menu.key(Key::Down);
-            menu.show(&renderer, &place, power_menu()).unwrap();
+            menu.show(&renderer, &place, None, power_menu()).unwrap();
             assert_eq!(
                 menu.key(Key::Enter),
                 Some(Command::Open("ms-settings:appsfeatures"))
             );
             // But not in the menu of an app, which replaces this one.
-            menu.show(&renderer, &place, app_menu(true, 0)).unwrap();
+            menu.show(&renderer, &place, None, resting()).unwrap();
             menu.render(&mut renderer).unwrap();
             assert_eq!(menu.key(Key::Enter), None);
             assert!(menu.window().bounds().height() < bounds.height());
 
-            let area = Layout::new(&app_menu(true, 0), &place).choices[1].area;
+            let area = Layout::new(&resting(), &place).choices[1].area;
             let (x, y) = ((area.center_x() * k) as i32, (area.center_y() * k) as i32);
             assert!(menu.moved(x, y));
             menu.press(x, y);
-            assert_eq!(menu.release(x, y), Some(Command::TogglePin));
+            assert_eq!(menu.release(x, y), Some(Command::App(AppAction::Unpin)));
             assert_eq!(menu.release(x, y), None, "without a press");
             assert!(menu.left() && !menu.left());
 
             // The menu only names a command, and not even that after one click here.
-            menu.show(&renderer, &place, power_menu()).unwrap();
+            menu.show(&renderer, &place, None, power_menu()).unwrap();
             let layout = Layout::new(&power_menu(), &place);
             let mut choices = layout.choices.iter();
             let button = choices.find(|choice| choice.command == Command::ShutDown);
@@ -821,7 +900,7 @@ mod tests {
 
             menu.hide();
             assert!(!menu.window().is_open() && !menu.window().has_gpu_resources());
-            menu.show(&renderer, &place, power_menu()).unwrap();
+            menu.show(&renderer, &place, None, power_menu()).unwrap();
             let armed = menu.page.as_ref().unwrap().armed;
             assert_eq!(armed, Armed::default(), "closing forgets the first click");
             menu.hide();

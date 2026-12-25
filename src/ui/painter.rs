@@ -51,6 +51,12 @@ impl<'a, 'b> Painter<'a, 'b> {
         self.canvas.plain_text(text, rect, style, align, WHITE);
     }
 
+    /// The same for the line of a menu.
+    pub fn leading_on_accent(&mut self, text: &str, rect: &RectF) {
+        let (style, align) = (TextStyle::Label, TextAlign::Leading);
+        self.canvas.plain_text(text, rect, style, align, WHITE);
+    }
+
     pub fn caption(&mut self, text: &str, rect: &RectF, align: TextAlign) {
         let color = self.ink.quiet;
         self.canvas

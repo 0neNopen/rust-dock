@@ -135,12 +135,26 @@ impl DockFrame {
     }
 }
 
+/// What tells below an icon how many windows its app has, up to three of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Dot {
+pub struct Dots {
+    pub count: usize,
+    /// The middle of all of them.
     pub cx: f32,
     pub cy: f32,
     pub diameter: f32,
+    /// From the middle of one to that of the next.
+    pub step: f32,
     pub focused: bool,
+}
+
+impl Dots {
+    /// The middle of each one, from left to right. With a step of whole pixels, they all
+    /// look the same.
+    pub fn centers(&self, step: f32) -> impl Iterator<Item = f32> {
+        let first = self.cx - (self.count - 1) as f32 * step / 2.0;
+        (0..self.count).map(move |index| first + index as f32 * step)
+    }
 }
 
 /// One of the buttons on the island.
@@ -175,7 +189,7 @@ pub struct DockLayoutSnapshot {
     /// zones of the island.
     pub dividers: Vec<RectF>,
     pub island: Option<IslandLayout>,
-    pub dots: Vec<Option<Dot>>,
+    pub dots: Vec<Option<Dots>>,
     pub tooltip: Option<RectF>,
     pub drop_indicator: Option<RectF>,
     /// Around the app that would open the files that are held above it.
@@ -622,15 +636,19 @@ pub fn compute_dock_layout(
         .iter()
         .zip(&icons)
         .map(|(item, icon)| {
-            let diameter = if item.focused {
-                theme::DOT_SIZE_ACTIVE
-            } else {
-                theme::DOT_SIZE_RUNNING
+            let count = item.windows.len().min(theme::MOST_DOTS);
+            let diameter = match (count > 1, item.focused) {
+                (false, false) => theme::DOT_SIZE_RUNNING,
+                (false, true) => theme::DOT_SIZE_ACTIVE,
+                (true, false) => theme::DOTS_SIZE_RUNNING,
+                (true, true) => theme::DOTS_SIZE_ACTIVE,
             };
-            (!item.windows.is_empty()).then(|| Dot {
+            (count > 0).then(|| Dots {
+                count,
                 cx: icon.center_x(),
                 cy: pill.bottom() - (theme::DOT_BOTTOM_INSET + theme::DOT_SIZE_ACTIVE / 2.0) * s,
                 diameter: diameter * s,
+                step: theme::DOTS_STEP * s,
                 focused: item.focused,
             })
         })
@@ -770,7 +788,7 @@ impl DockLayoutSnapshot {
         let apps = self.rest_icons.iter().zip(state.items());
         let apps = apps.map(|(icon, item)| DropApp {
             area: RectF::new(icon.x, top, icon.w, bottom - top).to_px(dpi_scale),
-            opens_files: item.opens_files,
+            opens_files: item.app.is_program(),
         });
         DropMap {
             apps: apps.collect(),
@@ -882,7 +900,7 @@ mod tests {
     use super::*;
     use crate::config::VisibilityMode;
     use crate::core::dock_state::DockTarget::{App, Battery, Clock, Controls, Launcher, Tray};
-    use crate::core::dock_state::RunningWindow;
+    use crate::core::dock_state::{Process, RunningWindow};
     use crate::core::drop_map::{DropIntent, Payload};
     use crate::dock_store::PinnedApp;
     use ControlPillStyle::{Attached, Detached};
@@ -899,21 +917,23 @@ mod tests {
             .map(|i| PinnedApp {
                 id: format!("p{i}"),
                 exe_path: format!("C:\\p{i}.exe"),
-                aumid: None,
                 display_name: format!("Pinned {i}"),
-                launch_path: None,
+                ..PinnedApp::default()
             })
             .collect();
         let windows: Vec<_> = (0..running)
             .map(|i| RunningWindow {
                 id: i as isize + 1,
-                app_key: format!("r{i}"),
+                app: PinnedApp {
+                    id: format!("r{i}"),
+                    exe_path: format!("C:\\r{i}.exe"),
+                    display_name: format!("Running {i}"),
+                    ..PinnedApp::default()
+                },
                 window_key: None,
-                exe_path: String::new(),
-                aumid: None,
-                app_name: format!("Running {i}"),
                 title: String::new(),
                 minimized: false,
+                process: Process::default(),
             })
             .collect();
         let mut state = DockState::new(VisibilityMode::AlwaysVisible);
@@ -1681,6 +1701,59 @@ mod tests {
         assert_eq!(active.cx, layout.icons[1].center_x());
         assert!(active.cy - 2.0 >= layout.icons[1].bottom());
         assert!((active.cy + 2.0 - (layout.pill.bottom() - 4.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn there_is_a_dot_for_each_window_but_never_more_than_three() {
+        let app = |name: &str| PinnedApp {
+            id: name.to_owned(),
+            ..PinnedApp::default()
+        };
+        let mut windows = Vec::new();
+        for (name, count) in [("one", 1), ("two", 2), ("three", 3), ("many", 12)] {
+            windows.extend((0..count).map(|_| app(name)));
+        }
+        let windows = windows.into_iter().zip(1..).map(|(app, id)| RunningWindow {
+            id,
+            app,
+            ..RunningWindow::default()
+        });
+        let windows: Vec<_> = windows.collect();
+        let pins = ["one", "two", "three", "many"].map(app);
+        for scale in [1.0, 1.25] {
+            let mut state = DockState::new(VisibilityMode::AlwaysVisible);
+            state.reconcile(&pins, &windows, Some(2));
+            let frame = DockFrame { scale, ..frame() };
+            let layout = layout(&state, &frame);
+            let dots: Vec<_> = layout.dots.iter().map(|dots| dots.unwrap()).collect();
+            let counts: Vec<_> = dots.iter().map(|dots| dots.count).collect();
+            assert_eq!(counts, [1, 2, 3, 3]);
+            let focused: Vec<_> = dots.iter().map(|dots| dots.focused).collect();
+            assert_eq!(
+                focused,
+                [false, true, false, false],
+                "all dots of an app at once"
+            );
+            assert!(dots[1].diameter > dots[2].diameter, "larger with the focus");
+            assert!(
+                dots[2].diameter < dots[0].diameter,
+                "several are smaller than one"
+            );
+            for (dots, icon) in dots.iter().zip(&layout.icons) {
+                let centers: Vec<_> = dots.centers(dots.step).collect();
+                assert_eq!(centers.len(), dots.count);
+                let middle = centers.iter().sum::<f32>() / centers.len() as f32;
+                assert!((middle - icon.center_x()).abs() < 0.01, "in the middle");
+                for pair in centers.windows(2) {
+                    let gap = pair[1] - pair[0] - dots.diameter;
+                    assert!(gap >= 2.0 * scale, "they can be counted: {gap}");
+                }
+                let radius = dots.diameter / 2.0;
+                let (first, last) = (centers[0], centers[dots.count - 1]);
+                assert!(first - radius >= icon.x && last + radius <= icon.right());
+                assert_eq!(dots.cy, layout.dots[0].unwrap().cy, "on one line");
+            }
+        }
     }
 
     #[test]

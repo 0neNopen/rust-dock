@@ -3,25 +3,32 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows::core::{w, Error, Result, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, RECT, WIN32_ERROR,
-    WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, RECT,
+    WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_FileDescription};
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
+    PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
+    PKEY_FileDescription,
+};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    CoAllowSetForegroundWindow, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellItem2, SHCreateItemFromParsingName, ShellExecuteExW, SEE_MASK_FLAG_NO_UI,
-    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
+    ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItem2,
+    SHCreateItemFromParsingName, SHLoadIndirectString, ShellExecuteExW, AO_NONE,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
@@ -43,9 +50,12 @@ use super::{
     file_name_lower, flyout, hwnd, open_process_for_query, process_image_path, window_class,
     window_id, window_process_id, NUSA_EXE,
 };
-use crate::core::dock_state::RunningWindow;
+use crate::core::app_identity::{
+    is_browser, is_packaged, is_private, own_app, Identities, WindowIdentity,
+};
+use crate::core::dock_state::{Process, RunningWindow};
 use crate::core::events::WindowId;
-use crate::dock_store::app_key;
+use crate::dock_store::{app_key, same_key, PinnedApp};
 
 const FRAME_CLASS: &str = "ApplicationFrameWindow";
 
@@ -176,19 +186,63 @@ fn core_child(frame: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(Some(frame), None, w!("Windows.UI.Core.CoreWindow"), None) }.ok()
 }
 
-fn window_aumid(window: HWND) -> Option<String> {
-    // SAFETY: the property store and the string are released before returning.
-    unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(window).ok()?;
-        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
-        let text = take_shell_string(PropVariantToStringAlloc(&value).ok()?);
-        (!text.is_empty()).then_some(text)
+/// What a window has told the taskbar about itself.
+struct WindowProperties(IPropertyStore);
+
+impl WindowProperties {
+    fn of(window: HWND) -> Option<Self> {
+        // SAFETY: the store is released when it is dropped.
+        unsafe { SHGetPropertyStoreForWindow(window) }
+            .ok()
+            .map(Self)
     }
+
+    /// Empty if the window has not set it.
+    fn text(&self, key: &PROPERTYKEY) -> String {
+        // SAFETY: the string is owned by the caller.
+        unsafe {
+            let value = self.0.GetValue(key).ok();
+            let text = value.and_then(|value| PropVariantToStringAlloc(&value).ok());
+            text.map_or(String::new(), |text| take_shell_string(text))
+        }
+    }
+
+    fn aumid(&self) -> Option<String> {
+        Some(self.text(&PKEY_AppUserModel_ID)).filter(|id| !id.is_empty())
+    }
+
+    /// The rest of it, which is set by some of the windows that have an ID.
+    fn identity(&self, aumid: String) -> WindowIdentity {
+        WindowIdentity {
+            aumid,
+            command: self.text(&PKEY_AppUserModel_RelaunchCommand),
+            name: resolved(&self.text(&PKEY_AppUserModel_RelaunchDisplayNameResource)),
+            icon: self.text(&PKEY_AppUserModel_RelaunchIconResource),
+        }
+    }
+}
+
+fn window_aumid(window: HWND) -> Option<String> {
+    WindowProperties::of(window)?.aumid()
+}
+
+/// The text behind a reference to a resource such as `@C:\\app.dll,-100`.
+fn resolved(text: &str) -> String {
+    if !text.starts_with('@') {
+        return text.to_owned();
+    }
+    let mut buffer = [0u16; 256];
+    // SAFETY: the buffer outlives the call.
+    let found = unsafe { SHLoadIndirectString(&HSTRING::from(text), &mut buffer, None) };
+    found.map_or(String::new(), |()| super::from_wide(&buffer))
 }
 
 #[derive(Debug, Clone)]
 struct AppIdentity {
+    /// The process that the window belongs to.
     pid: u32,
+    /// That of the app itself, which is another one for an app in a frame of Windows.
+    app_pid: u32,
     exe_path: String,
     /// Only for packaged apps, which can be launched through it.
     aumid: Option<String>,
@@ -202,6 +256,7 @@ fn identify(window: HWND, class: &str) -> Option<AppIdentity> {
         let process = open_process_for_query(app_pid)?;
         return Some(AppIdentity {
             pid,
+            app_pid,
             exe_path: process_image_path(&process)?,
             // Set late during launch. Until then the window is skipped, and
             // uncloaking it triggers the next enumeration.
@@ -211,6 +266,7 @@ fn identify(window: HWND, class: &str) -> Option<AppIdentity> {
     let (exe_path, aumid) = app_of_process(pid)?;
     Some(AppIdentity {
         pid,
+        app_pid: pid,
         exe_path,
         aumid,
     })
@@ -235,9 +291,16 @@ pub(crate) fn app_of_process(pid: u32) -> Option<(String, Option<String>)> {
 pub struct WindowTracker {
     identities: HashMap<WindowId, AppIdentity>,
     names: HashMap<String, String>,
+    /// The installed apps, by the IDs of their windows.
+    installed: Arc<Identities>,
 }
 
 impl WindowTracker {
+    /// Takes over what the Start Menu has now.
+    pub fn set_installed(&mut self, installed: Arc<Identities>) {
+        self.installed = installed;
+    }
+
     /// All dock windows in z-order, most recently used first.
     pub fn enumerate(&mut self) -> Vec<RunningWindow> {
         unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
@@ -306,35 +369,102 @@ impl WindowTracker {
             return None;
         }
         self.identities.insert(id, identity.clone());
-        let AppIdentity {
-            exe_path, aumid, ..
-        } = identity;
-        // Classic apps set an ID for each browser profile or installed web app.
-        // They may do so at any time, so it is not part of the cached identity.
-        let window_key = match aumid {
-            Some(_) => None,
-            None => window_aumid(window).map(|id| app_key("", Some(&id))),
+        let title = window_title(window);
+        // Classic apps set an ID for each browser profile or installed web app. They may
+        // do so at any time, so it is not part of the cached identity. A frame has the ID
+        // of its app, which is known already.
+        let is_frame = traits.class == FRAME_CLASS;
+        let properties = (!is_frame).then(|| WindowProperties::of(window)).flatten();
+        let aumid = properties.as_ref().and_then(WindowProperties::aumid);
+        let (app, is_host) = match (properties, &aumid) {
+            (Some(properties), Some(aumid)) => {
+                self.app_of(&properties.identity(aumid.clone()), &identity, &title)
+            }
+            _ => (
+                self.program(&identity.exe_path, identity.aumid.as_deref()),
+                false,
+            ),
         };
-        let app_key = app_key(&exe_path, aumid.as_deref());
-        let app_name = self.app_name(&app_key, &exe_path, aumid.as_deref());
+        // The profiles of a browser may have pins of their own.
+        let is_plain = !is_host && app.aumid.is_none();
+        let window_key = aumid.filter(|_| is_plain);
+        let package = identity.aumid.as_deref().and_then(family_of);
         Some(RunningWindow {
             id,
-            app_key,
-            window_key,
-            exe_path,
-            aumid,
-            app_name,
-            title: window_title(window),
+            app,
+            window_key: window_key.map(|id| app_key("", Some(&id))),
+            title,
             minimized,
+            process: Process {
+                id: identity.app_pid,
+                exe_path: identity.exe_path,
+                package: package.map(str::to_owned),
+                is_host,
+            },
         })
     }
 
-    fn app_name(&mut self, key: &str, exe_path: &str, aumid: Option<&str>) -> String {
-        self.names
-            .entry(key.to_owned())
-            .or_insert_with(|| lookup_app_name(exe_path, aumid))
-            .clone()
+    /// The app of a window with an ID, and whether that is another one than the program
+    /// that runs it.
+    fn app_of(
+        &mut self,
+        window: &WindowIdentity,
+        process: &AppIdentity,
+        title: &str,
+    ) -> (PinnedApp, bool) {
+        let (exe_path, aumid) = (&process.exe_path, process.aumid.as_deref());
+        let is_same = aumid.is_some_and(|id| same_key(id, &window.aumid));
+        if let Some(mut app) = own_app(window, exe_path, &self.installed) {
+            if app.display_name.is_empty() {
+                app.display_name = self.name_of_own(&app, exe_path, title);
+            }
+            // Edge may run with the ID of the store app that has started it.
+            let is_host = !is_same || is_browser(exe_path);
+            return (app, is_host);
+        }
+        // Then this ID is not the one of an ordinary window of the browser.
+        let is_borrowed = !is_same && self.installed.get(&window.aumid).is_some();
+        (
+            self.program(exe_path, aumid.filter(|_| !is_borrowed)),
+            false,
+        )
     }
+
+    /// An app that has only this window to tell what it is called.
+    fn name_of_own(&mut self, app: &PinnedApp, exe_path: &str, title: &str) -> String {
+        if let Some(name) = self.names.get(&app.id) {
+            return name.clone();
+        }
+        let name = match &app.aumid {
+            Some(id) => lookup_app_name("", Some(id)),
+            None if is_private(&app.id) => {
+                format!("{} Private Browsing", lookup_app_name(exe_path, None))
+            }
+            None if title.trim().is_empty() => return lookup_app_name(exe_path, None),
+            None => title.trim().to_owned(),
+        };
+        self.names.insert(app.id.clone(), name.clone());
+        name
+    }
+
+    /// The app of an ordinary window.
+    fn program(&mut self, exe_path: &str, aumid: Option<&str>) -> PinnedApp {
+        let id = app_key(exe_path, aumid);
+        let name = self.names.entry(id.clone());
+        let name = name.or_insert_with(|| lookup_app_name(exe_path, aumid));
+        PinnedApp {
+            display_name: name.clone(),
+            id,
+            exe_path: exe_path.to_owned(),
+            aumid: aumid.map(str::to_owned),
+            ..PinnedApp::default()
+        }
+    }
+}
+
+/// The part of the ID of a packaged app that all apps of its package share.
+fn family_of(aumid: &str) -> Option<&str> {
+    aumid.split_once('!').map(|(family, _)| family)
 }
 
 pub fn foreground_window() -> Option<WindowId> {
@@ -634,20 +764,101 @@ fn is_missing(error: &Error) -> bool {
     ))
 }
 
-/// Starts an app or opens a file. Returns at once.
-pub fn launch_app(path: &str, aumid: Option<&str>) {
-    let file = shell_path(path, aumid);
-    let directory = launch_directory(path, aumid).map(Path::to_owned);
+/// Opens a file, a web page or a page of the settings. Returns at once.
+pub fn open(path: &str) {
+    launch_app(&PinnedApp {
+        exe_path: path.to_owned(),
+        ..PinnedApp::default()
+    });
+}
+
+/// Starts an app, or opens another window of it. Returns at once.
+pub fn launch_app(app: &PinnedApp) {
+    start_app(app, false);
+}
+
+/// The same, after Windows has asked the user whether it may change this PC.
+pub fn launch_as_admin(app: &PinnedApp) {
+    start_app(app, true);
+}
+
+/// The same for a tool of Windows.
+pub fn open_as_admin(file: &str) {
+    launch_as_admin(&PinnedApp {
+        exe_path: file.to_owned(),
+        ..PinnedApp::default()
+    });
+}
+
+fn start_app(app: &PinnedApp, as_admin: bool) {
+    let aumid = app.package_id().map(str::to_owned);
+    let file = shell_path(app.launch_target(), aumid.as_deref());
+    let directory = launch_directory(app.launch_target(), aumid.as_deref()).map(Path::to_owned);
+    let arguments = match &app.launch_path {
+        Some(_) => String::new(), // The shortcut brings its own.
+        None => app.arguments.clone(),
+    };
     std::thread::spawn(move || {
+        if let Some(id) = aumid.as_deref().filter(|id| is_packaged(id)) {
+            match activate(id) {
+                Ok(()) => return,
+                Err(error) => tracing::info!(%error, "started by the shell instead"),
+            }
+        }
         let start = Start {
             file: &file,
+            arguments: &arguments,
             directory: directory.as_deref(),
+            as_admin,
             ..Start::default()
         };
         if let Err(error) = start.run() {
             tracing::warn!(%error, "launch failed");
         }
     });
+}
+
+/// Starts a packaged app. A web app of the store gets its own window in this way, and not
+/// just one of the browser that shows it.
+fn activate(aumid: &str) -> Result<()> {
+    // SAFETY: COM is balanced on this thread, and the strings outlive the call.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let start = || -> Result<()> {
+            let manager: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            // The app may come to the front if the dock itself may do that right now.
+            let _ = CoAllowSetForegroundWindow(&manager, None);
+            manager.ActivateApplication(&HSTRING::from(aumid), None, AO_NONE)?;
+            Ok(())
+        };
+        let started = start();
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        started
+    }
+}
+
+/// Shows a file in its folder.
+pub fn show_in_folder(path: &str) {
+    let arguments = select_argument(path);
+    std::thread::spawn(move || {
+        let start = Start {
+            file: "explorer.exe",
+            arguments: &arguments,
+            ..Start::default()
+        };
+        if let Err(error) = start.run() {
+            tracing::warn!(%error, "cannot show the folder");
+        }
+    });
+}
+
+/// Explorer takes everything up to the end for the path, also commas and spaces. A path
+/// never has quotes.
+fn select_argument(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('"', ""))
 }
 
 /// Starts the first of these programs that is installed, in the folder of the
@@ -826,6 +1037,177 @@ mod tests {
         for elsewhere in ["editor.exe", "ms-settings:about", "https://a.b/c?q=1"] {
             assert_eq!(launch_directory(elsewhere, None), None);
         }
+    }
+
+    const TIKTOK: &str = "BytedancePte.Ltd.TikTok_6yccndn6064se!App";
+    const EDGE: &str = "C:\\Edge\\msedge.exe";
+
+    /// What `identify` finds out about a process.
+    fn process(exe_path: &str, aumid: Option<&str>) -> AppIdentity {
+        AppIdentity {
+            pid: 7,
+            app_pid: 7,
+            exe_path: exe_path.into(),
+            aumid: aumid.map(str::to_owned),
+        }
+    }
+
+    fn named(aumid: &str) -> WindowIdentity {
+        WindowIdentity {
+            aumid: aumid.into(),
+            ..WindowIdentity::default()
+        }
+    }
+
+    /// A tracker that knows what is installed.
+    fn tracker() -> WindowTracker {
+        let mut installed = Identities::default();
+        let tiktok = PinnedApp {
+            id: app_key("", Some(TIKTOK)),
+            aumid: Some(TIKTOK.into()),
+            display_name: "TikTok".into(),
+            ..PinnedApp::default()
+        };
+        let edge = PinnedApp {
+            id: app_key(EDGE, None),
+            exe_path: EDGE.into(),
+            display_name: "Microsoft Edge".into(),
+            ..PinnedApp::default()
+        };
+        installed.add(TIKTOK, &tiktok);
+        installed.add("MSEdge", &edge);
+        let mut tracker = WindowTracker::default();
+        tracker.set_installed(Arc::new(installed));
+        tracker
+    }
+
+    #[test]
+    fn a_window_of_edge_can_be_an_app_of_the_store() {
+        let mut tracker = tracker();
+        let (app, is_host) = tracker.app_of(&named(TIKTOK), &process(EDGE, None), "For you");
+        assert_eq!(
+            (&*app.display_name, app.package_id()),
+            ("TikTok", Some(TIKTOK))
+        );
+        assert!(is_host, "Edge only shows it");
+        let (app, is_host) = tracker.app_of(&named("MSEdge"), &process(EDGE, None), "Page");
+        assert_eq!((&*app.id, is_host), ("c:\\edge\\msedge.exe", false));
+    }
+
+    /// Started by the app of the store, all of Edge has its package identity.
+    #[test]
+    fn a_borrowed_package_identity_does_not_change_what_a_window_is() {
+        let mut tracker = tracker();
+        let borrowed = process(EDGE, Some(TIKTOK));
+        let (app, is_host) = tracker.app_of(&named("MSEdge"), &borrowed, "Page");
+        assert_eq!((&*app.id, app.package_id()), ("c:\\edge\\msedge.exe", None));
+        assert!(!is_host);
+        let (app, is_host) = tracker.app_of(&named(TIKTOK), &borrowed, "For you");
+        assert_eq!(app.display_name, "TikTok");
+        assert!(is_host, "it is still nothing but a window of Edge");
+    }
+
+    #[test]
+    fn a_packaged_app_with_a_program_of_its_own_is_no_guest() {
+        let mut tracker = tracker();
+        let exe = "C:\\Program Files\\WindowsApps\\Chat_1_x64__x\\chat.exe";
+        let own = process(exe, Some("Chat_x!App"));
+        for aumid in ["Chat_x!App", "CHAT_X!app", "com.chat.window"] {
+            let (app, is_host) = tracker.app_of(&named(aumid), &own, "Chat");
+            assert_eq!(app.id, "aumid:chat_x!app", "{aumid}");
+            assert!(!is_host && app.package_id().is_some(), "{aumid}");
+        }
+        assert_eq!(family_of("Chat_x!App"), Some("Chat_x"));
+        assert_eq!(family_of("com.chat.window"), None);
+    }
+
+    /// Never an ID, and never a new one with every page.
+    #[test]
+    fn a_web_app_that_nobody_knows_is_called_like_its_window() {
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let mut tracker = tracker();
+        let web = named("Browser._crx_abc.UserData.Default");
+        let program = process("C:\\Windows\\explorer.exe", None);
+        let mut name = |window: &WindowIdentity, title: &str| {
+            tracker.app_of(window, &program, title).0.display_name
+        };
+        assert_eq!(name(&web, "  "), "File Explorer", "there is no title yet");
+        assert_eq!(name(&web, "Radio - Now playing"), "Radio - Now playing");
+        assert_eq!(name(&web, "Radio - Paused"), "Radio - Now playing");
+        let private = named("0123;PrivateBrowsingAUMID");
+        assert_eq!(name(&private, "Page"), "File Explorer Private Browsing");
+    }
+
+    /// The properties of the shell, as Chromium sets them for a window.
+    #[test]
+    fn a_window_tells_who_it_is_and_how_it_is_started() {
+        use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let window = crate::platform::window::OverlayWindow::new(
+            crate::core::events::Surface::Popover,
+            Default::default(),
+        )
+        .unwrap();
+        let properties = WindowProperties::of(window.hwnd()).unwrap();
+        assert_eq!(properties.aumid(), None);
+        let expected = WindowIdentity {
+            aumid: "Browser._crx_abc.UserData.Default".into(),
+            command: "\"C:\\B\\b.exe\" --app-id=abc".into(),
+            name: "Radio".into(),
+            icon: "C:\\B\\radio.ico,0".into(),
+        };
+        let set = |key: &PROPERTYKEY, text: &str| unsafe {
+            properties
+                .0
+                .SetValue(key, &PROPVARIANT::from(text))
+                .unwrap();
+        };
+        // The ID comes last, because Windows looks at the others with it.
+        set(&PKEY_AppUserModel_RelaunchCommand, &expected.command);
+        set(
+            &PKEY_AppUserModel_RelaunchDisplayNameResource,
+            &expected.name,
+        );
+        set(&PKEY_AppUserModel_RelaunchIconResource, &expected.icon);
+        set(&PKEY_AppUserModel_ID, &expected.aumid);
+        let aumid = window_aumid(window.hwnd()).unwrap();
+        let found = WindowProperties::of(window.hwnd()).unwrap().identity(aumid);
+        assert_eq!(found, expected);
+        // Windows keeps the memory of properties that nobody has taken away.
+        for key in [
+            &PKEY_AppUserModel_ID,
+            &PKEY_AppUserModel_RelaunchCommand,
+            &PKEY_AppUserModel_RelaunchDisplayNameResource,
+            &PKEY_AppUserModel_RelaunchIconResource,
+        ] {
+            unsafe { properties.0.SetValue(key, &PROPVARIANT::default()).unwrap() };
+        }
+        assert_eq!(window_aumid(window.hwnd()), None);
+    }
+
+    /// A name can be in a library, where Windows finds it in the language of the user.
+    #[test]
+    fn a_reference_to_a_name_is_followed() {
+        assert_eq!(resolved("Radio"), "Radio");
+        let recycle_bin = resolved("@%SystemRoot%\\system32\\shell32.dll,-8964");
+        assert!(!recycle_bin.is_empty() && !recycle_bin.starts_with('@'));
+        assert_eq!(resolved("@C:\\missing.dll,-1"), "");
+    }
+
+    #[test]
+    fn explorer_is_told_the_whole_path() {
+        assert_eq!(
+            select_argument("C:\\My Apps, all\\app.exe"),
+            "/select,\"C:\\My Apps, all\\app.exe\""
+        );
+    }
+
+    /// An ID that no app has. Nothing is started, and Windows shows no message.
+    #[test]
+    fn a_packaged_app_that_is_gone_is_an_ordinary_error() {
+        assert!(activate("No.Such.App_8wekyb3d8bbwe!App").is_err());
     }
 
     #[test]

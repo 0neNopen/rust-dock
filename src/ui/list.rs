@@ -9,7 +9,8 @@ use crate::core::animation::Spring1D;
 use crate::core::geometry::RectF;
 use crate::ui::compositor::{TextAlign, TextStyle};
 use crate::ui::icons_vec::Symbol;
-use crate::ui::painter::{faded, Painter};
+use crate::ui::painter::{faded, Painter, WHITE};
+use crate::ui::theme::ColorRgba;
 
 /// How far one notch of the mouse wheel goes: about two rows.
 const NOTCH: f32 = 88.0;
@@ -104,6 +105,26 @@ impl<T: Copy + PartialEq> List<T> {
             self.parts.extend(row.parts(&rect, s));
             self.rows.push(rect);
             y = rect.bottom();
+        }
+        self.scroll_to(self.scroll.target());
+    }
+
+    /// How high all rows are together.
+    pub fn length(&self) -> f32 {
+        self.rows.iter().map(|row| row.h).sum()
+    }
+
+    /// Shows the same rows somewhere else, or more of them. They keep their width.
+    pub fn move_to(&mut self, view: RectF) {
+        let distance = view.y - self.view.y;
+        let parts = self.parts.iter_mut().map(|(_, area)| area);
+        for area in self.rows.iter_mut().chain(parts) {
+            area.y += distance;
+        }
+        self.view = view;
+        let furthest = self.max_scroll();
+        if self.scroll.value() > furthest {
+            self.scroll.snap_to(furthest);
         }
         self.scroll_to(self.scroll.target());
     }
@@ -276,6 +297,16 @@ impl Painter<'_, '_> {
         let (style, align) = (TextStyle::Caption, TextAlign::Center);
         let ink = self.ink.primary;
         self.canvas.text(label, &rect, style, align, ink);
+    }
+}
+
+impl Painter<'_, '_> {
+    /// The same in the color of an accent, for a button that asks once more.
+    pub fn capsule_on_accent(&mut self, rect: &RectF, label: &str, color: ColorRgba) {
+        let rect = self.canvas.on_pixels(rect);
+        self.canvas.fill(&rect, rect.h / 2.0, color);
+        let (style, align) = (TextStyle::Caption, TextAlign::Center);
+        self.canvas.plain_text(label, &rect, style, align, WHITE);
     }
 }
 

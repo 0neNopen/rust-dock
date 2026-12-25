@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForeground
 use crate::core::animation::Spring1D;
 use crate::core::events::Surface;
 use crate::core::geometry::{RectF, RectPx};
-use crate::platform::window::{EventQueue, MonitorInfo, OverlayWindow};
+use crate::platform::window::{cursor_position, EventQueue, MonitorInfo, OverlayWindow};
 use crate::ui::compositor::{Canvas, Glass, GlassSurface, Renderer};
 use crate::ui::shadow::{Depth, PaneShadow, Shade};
 
@@ -60,6 +60,25 @@ impl Placement {
             .min(rightmost)
             .max(SCREEN_MARGIN);
         RectF::new(x, self.bottom - height, width, height)
+    }
+
+    /// The same beside a point: below it and on its right, or on the other side where the
+    /// monitor has no room for that.
+    pub fn rect_beside(&self, (x, y): (f32, f32), width: f32, height: f32) -> RectF {
+        let rightmost = self.viewport_w() - SCREEN_MARGIN - width;
+        let lowest = self.bottom - height;
+        let left = if x > rightmost { x - width } else { x };
+        let above = Some(y - height).filter(|top| *top >= NUSA_ZONE_HEIGHT);
+        let top = match above {
+            Some(above) if y > lowest => above,
+            _ => y,
+        };
+        RectF::new(
+            left.min(rightmost).max(SCREEN_MARGIN),
+            top.min(lowest).max(NUSA_ZONE_HEIGHT),
+            width,
+            height,
+        )
     }
 }
 
@@ -231,6 +250,8 @@ pub struct PopoverWindow {
     /// `None` for the usual one, see `depth_of`.
     depth: Option<Depth>,
     reveal: Spring1D,
+    frame: RectPx,
+    /// The part of it that is there. See `limit_to`.
     bounds: RectPx,
     screen: RectPx,
     scale: f32,
@@ -271,6 +292,7 @@ impl PopoverWindow {
             shadow: None,
             depth: None,
             reveal: Spring1D::new(0.0, REVEAL_OMEGA, 0.004),
+            frame: RectPx::default(),
             bounds: RectPx::default(),
             screen: RectPx::default(),
             scale: 1.0,
@@ -299,6 +321,20 @@ impl PopoverWindow {
         self.bounds
     }
 
+    /// Limits the open window to a part of it, in window DIPs. The rest belongs to the
+    /// windows below, until the pane needs it.
+    pub fn limit_to(&mut self, part: &RectF) {
+        let part = part.to_px(self.dpi_scale);
+        self.window.set_region(&[part]);
+        self.bounds = part.offset(self.frame.left, self.frame.top);
+    }
+
+    /// Where the cursor is, in client pixels.
+    pub fn cursor(&self) -> Option<(i32, i32)> {
+        let (x, y) = cursor_position()?;
+        Some((x - self.frame.left, y - self.frame.top))
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -310,6 +346,15 @@ impl PopoverWindow {
     /// From 0 to 1, while the popover appears.
     pub fn opacity(&self) -> f32 {
         self.reveal.value()
+    }
+
+    /// Its top left corner, in monitor DIPs.
+    pub fn origin(&self) -> (f32, f32) {
+        let (x, y) = (
+            self.frame.left - self.screen.left,
+            self.frame.top - self.screen.top,
+        );
+        (x as f32 / self.dpi_scale, y as f32 / self.dpi_scale)
     }
 
     /// A pointer position in window DIPs.
@@ -328,16 +373,17 @@ impl PopoverWindow {
         // the screen, out of Nusa's zone.
         let left = screen.left + (rect.x * dpi_scale).round() as i32;
         let top = screen.top + (rect.y * dpi_scale - 0.01).ceil() as i32;
-        self.bounds = RectPx::new(
+        self.frame = RectPx::new(
             left,
             top,
             left + (rect.w * dpi_scale - 0.01).ceil() as i32,
             top + (rect.h * dpi_scale - 0.01).ceil() as i32,
         );
+        self.bounds = self.frame;
         self.screen = screen;
         self.scale = place.scale;
         self.dpi_scale = dpi_scale;
-        self.window.set_bounds(&self.bounds);
+        self.window.set_bounds(&self.frame);
 
         if self.surface.is_none() {
             self.surface = Some(renderer.create_surface(self.window.hwnd())?);
@@ -351,7 +397,7 @@ impl PopoverWindow {
         self.reveal.set_target(1.0);
         self.raise(place.dock);
         if let Some(surface) = &mut self.surface {
-            let (width, height) = (self.bounds.width() as u32, self.bounds.height() as u32);
+            let (width, height) = (self.frame.width() as u32, self.frame.height() as u32);
             renderer.resize_surface(surface, width, height, place.monitor.dpi)?;
         }
         Ok(())
@@ -406,7 +452,8 @@ impl PopoverWindow {
         self.window.set_visible(false);
         self.shadow = None;
         self.surface = None;
-        self.bounds = RectPx::default();
+        self.frame = RectPx::default();
+        self.bounds = self.frame;
         self.reveal.snap_to(0.0);
     }
 
@@ -444,7 +491,7 @@ impl PopoverWindow {
         if let Some(shadow) = &mut self.shadow {
             let on_screen = |pane: &Glass| {
                 let rect = pane.rect.to_px(self.dpi_scale);
-                let rect = rect.offset(self.bounds.left, self.bounds.top);
+                let rect = rect.offset(self.frame.left, self.frame.top);
                 (rect, pane.radius * self.dpi_scale)
             };
             let shade = Shade {
@@ -485,6 +532,32 @@ pub(crate) mod tests {
             bottom: height_px as f32 / monitor.dpi_scale() - 48.0 - 90.0 * scale,
             scale,
             dock: HWND::default(),
+        }
+    }
+
+    #[test]
+    fn a_menu_opens_beside_the_pointer_and_stays_in_sight() {
+        for dpi in [96, 120, 144] {
+            let place = place(dpi, 1200, 1.0);
+            let (w, h) = (236.0, 160.0);
+            let monitor = 1920.0 * 96.0 / dpi as f32;
+            // There is room below it and on its right.
+            let (x, y) = (monitor / 2.0, 300.0);
+            let rect = place.rect_beside((x, y), w, h);
+            assert_eq!((rect.x, rect.y, rect.w, rect.h), (x, y, w, h));
+            // At the lower end, it opens above, and never covers the dock.
+            let low = place.rect_beside((x, place.bottom - 20.0), w, h);
+            assert!((low.bottom() - (place.bottom - 20.0)).abs() < 0.01);
+            // On the right edge, it opens to the left.
+            let right = place.rect_beside((monitor - 30.0, 300.0), w, h);
+            assert!((right.right() - (monitor - 30.0)).abs() < 0.01);
+            for x in [0.0, 100.0, monitor - 1.0] {
+                for y in [0.0, 200.0, 250.0, 700.0, 5000.0] {
+                    let rect = place.rect_beside((x, y), w, h);
+                    assert!(rect.y >= NUSA_ZONE_HEIGHT && rect.bottom() <= place.bottom);
+                    assert!(rect.x >= SCREEN_MARGIN && rect.right() <= monitor);
+                }
+            }
         }
     }
 

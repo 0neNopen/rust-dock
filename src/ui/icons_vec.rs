@@ -505,6 +505,12 @@ impl Symbol {
                  A 2.4 2.4 0 0 0 7.4 21.2 H 16.6 A 2.4 2.4 0 0 0 19 18.8 V 8.4 \
                  Z M 13.4 2.8 V 8.4 H 19 M 8.8 12.8 H 15.2 M 8.8 16.6 H 13",
             )],
+            Self::Copy => vec![(
+                Line,
+                "R 8.6 8.6 12 12 2.6 M 5.4 15.4 A 2.4 2.4 0 0 1 3.4 13 V 5.8 \
+                 A 2.4 2.4 0 0 1 5.8 3.4 H 13 A 2.4 2.4 0 0 1 15.4 5.4",
+            )],
+            Self::Plus => vec![(Line, "M 12 4.8 V 19.2 M 4.8 12 H 19.2")],
             Self::Bin => vec![(
                 Line,
                 "M 3.8 6.6 H 20.2 M 9 6.4 V 4.8 A 1.8 1.8 0 0 1 10.8 3 H 13.2 \
@@ -734,7 +740,7 @@ impl Glyphs {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Symbol; 107] = [
+    pub(crate) const ALL: [Symbol; 109] = [
         Symbol::Launcher,
         Symbol::Wifi(0),
         Symbol::Wifi(1),
@@ -841,6 +847,8 @@ pub(crate) mod tests {
         Symbol::File,
         Symbol::Bin,
         Symbol::Moon,
+        Symbol::Copy,
+        Symbol::Plus,
         // Beyond the top of the scale.
         Symbol::Volume(9),
     ];

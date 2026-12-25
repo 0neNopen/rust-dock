@@ -4,7 +4,7 @@ use crate::config::VisibilityMode;
 use crate::core::animation::Spring1D;
 use crate::core::drop_map::{gap_at, DropIntent};
 use crate::core::events::{UiAction, WindowId};
-use crate::dock_store::{app_key, is_aumid_key, PinnedApp};
+use crate::dock_store::{app_key, is_aumid_key, same_key, PinnedApp};
 
 /// Resting icon size in unscaled DIPs. Size springs work in this unit.
 pub const ICON_REST: f32 = 44.0;
@@ -13,19 +13,29 @@ const SLIDE_OMEGA: f32 = 17.0;
 /// Pointer travel, in DIPs, that turns a press into a drag.
 const DRAG_THRESHOLD: f32 = 6.0;
 
+/// What runs a window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Process {
+    pub id: u32,
+    pub exe_path: String,
+    /// The family of the package that it belongs to.
+    pub package: Option<String>,
+    /// The window is an app of its own, which this program only shows: a browser with a
+    /// web app.
+    pub is_host: bool,
+}
+
 /// One taskbar-eligible window as reported by the window tracker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunningWindow {
     pub id: WindowId,
-    /// Groups the windows of one program.
-    pub app_key: String,
-    /// Tells apart the browser profiles and web apps that share one program.
+    /// The app that it belongs to, as it would be pinned. Its ID groups the windows.
+    pub app: PinnedApp,
+    /// Tells apart the browser profiles that share one program.
     pub window_key: Option<String>,
-    pub exe_path: String,
-    pub aumid: Option<String>,
-    pub app_name: String,
     pub title: String,
     pub minimized: bool,
+    pub process: Process,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,22 +43,27 @@ pub struct ItemWindow {
     pub id: WindowId,
     pub title: String,
     pub minimized: bool,
+    pub process: Process,
 }
 
 #[derive(Debug, Clone)]
 pub struct DockItem {
-    pub key: String,
-    pub name: String,
-    /// The program or shortcut that a launch opens.
-    pub launch_path: String,
-    pub aumid: Option<String>,
-    /// Whether it is a program at all. A shortcut can also be one to a document.
-    pub opens_files: bool,
+    pub app: PinnedApp,
     pub pinned: bool,
     /// Most recently used window first.
     pub windows: Vec<ItemWindow>,
     pub focused: bool,
     size: Spring1D,
+}
+
+impl DockItem {
+    pub fn key(&self) -> &str {
+        &self.app.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.app.display_name
+    }
 }
 
 /// What the pointer can be on.
@@ -193,7 +208,7 @@ impl DockState {
     }
 
     pub fn index_of(&self, key: &str) -> Option<usize> {
-        self.items.iter().position(|item| same_key(&item.key, key))
+        self.items.iter().position(|item| same_key(item.key(), key))
     }
 
     /// Rebuilds the row: pinned apps in their stored order, then running apps
@@ -210,18 +225,14 @@ impl DockState {
         let old = std::mem::take(&mut self.items);
         let size_of = |key: &str| {
             old.iter()
-                .find(|item| same_key(&item.key, key))
+                .find(|item| same_key(item.key(), key))
                 .map_or(Spring1D::new(ICON_REST, SIZE_OMEGA, 0.05), |item| item.size)
         };
 
         let mut items: Vec<DockItem> = pinned
             .iter()
             .map(|app| DockItem {
-                key: app.id.clone(),
-                name: app.display_name.clone(),
-                launch_path: app.launch_target().to_owned(),
-                aumid: app.aumid.clone(),
-                opens_files: app.is_program(),
+                app: app.clone(),
                 pinned: true,
                 windows: Vec::new(),
                 focused: false,
@@ -236,20 +247,16 @@ impl DockState {
         let known = old
             .iter()
             .filter(|item| !item.pinned)
-            .filter_map(|item| loose().find(|w| same_key(&w.app_key, &item.key)));
+            .filter_map(|item| loose().find(|w| same_key(&w.app.id, item.key())));
         for window in known.chain(loose()) {
             let running = &items[pinned.len()..];
-            if !running.iter().any(|i| same_key(&i.key, &window.app_key)) {
+            if !running.iter().any(|i| same_key(i.key(), &window.app.id)) {
                 items.push(DockItem {
-                    key: window.app_key.clone(),
-                    name: window.app_name.clone(),
-                    launch_path: window.exe_path.clone(),
-                    aumid: window.aumid.clone(),
-                    opens_files: true,
+                    app: window.app.clone(),
                     pinned: false,
                     windows: Vec::new(),
                     focused: false,
-                    size: size_of(&window.app_key),
+                    size: size_of(&window.app.id),
                 });
             }
         }
@@ -258,7 +265,7 @@ impl DockState {
                 Some(index) => items.get_mut(*index),
                 None => items[pinned.len()..]
                     .iter_mut()
-                    .find(|i| same_key(&i.key, &window.app_key)),
+                    .find(|i| same_key(i.key(), &window.app.id)),
             };
             if let Some(item) = item {
                 item.focused |= foreground == Some(window.id);
@@ -266,6 +273,7 @@ impl DockState {
                     id: window.id,
                     title: window.title.clone(),
                     minimized: window.minimized,
+                    process: window.process.clone(),
                 });
             }
         }
@@ -303,7 +311,7 @@ impl DockState {
 
     fn anchor(&self, target: DockTarget) -> Option<Anchor> {
         Some(match target {
-            DockTarget::App(index) => Anchor::App(self.items.get(index)?.key.clone()),
+            DockTarget::App(index) => Anchor::App(self.items.get(index)?.app.id.clone()),
             DockTarget::Launcher => Anchor::Launcher,
             DockTarget::Tray => Anchor::Tray,
             DockTarget::Controls => Anchor::Controls,
@@ -348,7 +356,7 @@ impl DockState {
             }
         }
         match target {
-            DockTarget::App(index) => self.items.get(index).map_or("", |item| &item.name),
+            DockTarget::App(index) => self.items.get(index).map_or("", DockItem::name),
             DockTarget::Launcher => "Launcher",
             DockTarget::Tray => "Hidden Icons",
             DockTarget::Controls => "Control Center",
@@ -370,6 +378,12 @@ impl DockState {
 
     pub fn set_label_width(&mut self, width: f32) {
         self.label_width = width;
+    }
+
+    /// The label has said enough, until the pointer comes to something else. It would be in
+    /// the way of what is shown now.
+    pub fn end_label(&mut self) {
+        self.label_done = true;
     }
 
     /// What a label is about: the app that would open the files that are held above the
@@ -394,13 +408,25 @@ impl DockState {
     pub fn click_action(&self, index: usize) -> Option<UiAction> {
         let item = self.items.get(index)?;
         Some(match item.windows.as_slice() {
-            [] => UiAction::Launch {
-                path: item.launch_path.clone(),
-                aumid: item.aumid.clone(),
-            },
+            [] => UiAction::Launch(item.app.clone()),
             [only] => UiAction::ToggleWindow(only.id),
-            _ => UiAction::OpenPreview(item.key.clone()),
+            _ => UiAction::OpenPreview(item.app.id.clone()),
         })
+    }
+
+    /// What a click with the wheel does: it opens another window of an app, whether it runs
+    /// already or not.
+    pub fn middle_click_action(&self, target: DockTarget) -> Option<UiAction> {
+        match target {
+            DockTarget::App(index) => {
+                let app = &self.items.get(index)?.app;
+                app.can_start().then(|| UiAction::Launch(app.clone()))
+            }
+            DockTarget::Controls => Some(UiAction::ToggleMute),
+            DockTarget::Launcher | DockTarget::Tray | DockTarget::Battery | DockTarget::Clock => {
+                None
+            }
+        }
     }
 
     /// The menu that a right click on a target opens.
@@ -408,7 +434,7 @@ impl DockState {
         match target {
             DockTarget::App(index) => {
                 let item = self.items.get(index)?;
-                Some(Popover::AppMenu(item.key.clone()))
+                Some(Popover::AppMenu(item.app.id.clone()))
             }
             DockTarget::Launcher => Some(Popover::PowerMenu),
             DockTarget::Tray | DockTarget::Controls | DockTarget::Battery | DockTarget::Clock => {
@@ -425,7 +451,7 @@ impl DockState {
             moved: false,
         });
         self.drop_slot = None;
-        self.label_done = true;
+        self.end_label();
     }
 
     pub fn is_pressed(&self) -> bool {
@@ -505,7 +531,7 @@ impl DockState {
             Some(DropIntent::OpenWith(index)) => self.items.get(index),
             _ => None,
         };
-        let opens_with = app.map(|app| (app.key.clone(), format!("Open with {}", app.name)));
+        let opens_with = app.map(|app| (app.app.id.clone(), format!("Open with {}", app.name())));
         let slot = match intent {
             Some(DropIntent::Pin(slot)) => Some(slot),
             _ => None,
@@ -756,25 +782,23 @@ impl DockState {
 
 /// The pin that a window belongs to, by the most specific match: the window's
 /// own AppUserModelID, then the program, then the target of a shortcut.
+///
+/// A web app is no window of its browser: it only belongs to a pin of its own.
 fn owning_pin(pinned: &[PinnedApp], window: &RunningWindow) -> Option<usize> {
     let find = |matches: &dyn Fn(&PinnedApp) -> bool| pinned.iter().position(matches);
     let window_key = window.window_key.as_deref();
-    find(&|pin| window_key.is_some_and(|key| same_key(&pin.id, key)))
-        .or_else(|| find(&|pin| same_key(&pin.id, &window.app_key)))
-        .or_else(|| {
-            find(&|pin| {
-                // Two different IDs are two different profiles or web apps.
-                let conflict = window_key.is_some() && is_aumid_key(&pin.id);
-                pin.launch_path.is_some()
-                    && !conflict
-                    && same_key(&app_key(&pin.exe_path, None), &window.app_key)
-            })
-        })
-}
-
-/// Windows paths and AUMIDs are case-insensitive.
-fn same_key(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    let own = find(&|pin| window_key.is_some_and(|key| same_key(&pin.id, key)))
+        .or_else(|| find(&|pin| same_key(&pin.id, &window.app.id)));
+    if own.is_some() || window.process.is_host {
+        return own;
+    }
+    find(&|pin| {
+        // Two different IDs are two different profiles.
+        let conflict = window_key.is_some() && is_aumid_key(&pin.id);
+        pin.launch_path.is_some()
+            && !conflict
+            && same_key(&app_key(&pin.exe_path, None), &window.app.id)
+    })
 }
 
 #[cfg(test)]
@@ -786,9 +810,8 @@ mod tests {
         PinnedApp {
             id: key.into(),
             exe_path: format!("C:\\{key}.exe"),
-            aumid: None,
             display_name: key.to_uppercase(),
-            launch_path: None,
+            ..PinnedApp::default()
         }
     }
 
@@ -811,13 +834,11 @@ mod tests {
     fn window(id: WindowId, key: &str) -> RunningWindow {
         RunningWindow {
             id,
-            app_key: key.into(),
+            app: pin(key),
             window_key: None,
-            exe_path: format!("C:\\{key}.exe"),
-            aumid: None,
-            app_name: key.to_uppercase(),
             title: format!("{key} window {id}"),
             minimized: false,
+            process: Process::default(),
         }
     }
 
@@ -829,7 +850,7 @@ mod tests {
     }
 
     fn keys(state: &DockState) -> Vec<&str> {
-        state.items().iter().map(|i| i.key.as_str()).collect()
+        state.items().iter().map(DockItem::key).collect()
     }
 
     fn settle(state: &mut DockState) {
@@ -875,11 +896,9 @@ mod tests {
         state.reconcile(&pins, &[], None);
         assert_eq!(
             state.click_action(0),
-            Some(UiAction::Launch {
-                path: "C:\\links\\notes.lnk".into(),
-                aumid: None
-            })
+            Some(UiAction::Launch(pins[0].clone()))
         );
+        assert_eq!(pins[0].launch_target(), "C:\\links\\notes.lnk");
         state.reconcile(&pins, &[window(1, "c:\\editor.exe")], Some(1));
         assert_eq!(state.items().len(), 1, "no second icon");
         assert!(state.items()[0].focused);
@@ -922,6 +941,49 @@ mod tests {
         assert_eq!(ids(&state), [[1, 2, 3, 4]]);
     }
 
+    /// A web app runs in the program of its browser, and is an app of its own nevertheless.
+    #[test]
+    fn a_web_app_is_never_swallowed_by_the_pin_of_its_browser() {
+        let exe = "C:\\browser.exe";
+        let web = |id: WindowId, key: &str| RunningWindow {
+            process: Process {
+                exe_path: exe.into(),
+                is_host: true,
+                ..Process::default()
+            },
+            ..window(id, key)
+        };
+        let (mail, store) = ("aumid:browser._crx_mail", "aumid:family!tiktok");
+        let windows = [
+            web(1, mail),
+            browser(2, Some("aumid:browser.userdata.profile6")),
+            web(3, store),
+            browser(4, None),
+        ];
+        let ids = |state: &DockState| -> Vec<Vec<WindowId>> {
+            let windows = |i: &DockItem| i.windows.iter().map(|w| w.id).collect();
+            state.items().iter().map(windows).collect()
+        };
+        // However the browser was pinned: as a program, or with one of its shortcuts.
+        for pinned in [pin("c:\\browser.exe"), shortcut("c:\\browser.lnk", exe)] {
+            let mut state = DockState::new(VisibilityMode::AlwaysVisible);
+            state.reconcile(std::slice::from_ref(&pinned), &windows, Some(1));
+            assert_eq!(keys(&state), [&*pinned.id, mail, store]);
+            assert_eq!(ids(&state), [vec![2, 4], vec![1], vec![3]]);
+            assert!(!state.items()[0].focused, "the web app is in front");
+            assert!(state.items()[1].focused);
+            // With a pin of its own, there is no second icon.
+            let own = shortcut(mail, "C:\\browser_proxy.exe");
+            state.reconcile(&[pinned.clone(), own], &windows, Some(1));
+            assert_eq!(keys(&state), [&*pinned.id, mail, store]);
+            assert_eq!(state.pinned_count(), 2);
+            assert_eq!(ids(&state), [vec![2, 4], vec![1], vec![3]]);
+        }
+        // Even if it had the same key as the program.
+        let odd = web(5, "c:\\browser.exe");
+        assert_eq!(owning_pin(&[shortcut("b", exe)], &odd), None);
+    }
+
     #[test]
     fn closing_apps_removes_unpinned_and_keeps_pinned() {
         let mut state = state(&["a"], &[window(1, "a"), window(2, "b")], Some(1));
@@ -950,19 +1012,43 @@ mod tests {
     }
 
     #[test]
+    fn a_middle_click_opens_another_window_and_mutes_on_the_island() {
+        let unknown = RunningWindow {
+            app: PinnedApp {
+                id: "aumid:private".into(),
+                ..PinnedApp::default()
+            },
+            ..window(9, "x")
+        };
+        let windows = [window(1, "b"), window(2, "b"), unknown];
+        let state = state(&["a", "b"], &windows, None);
+        for (index, name) in [(0, "a"), (1, "b")] {
+            let action = state.middle_click_action(App(index));
+            assert_eq!(action, Some(UiAction::Launch(pin(name))), "never a preview");
+        }
+        assert_eq!(
+            state.middle_click_action(App(2)),
+            None,
+            "nobody can open it"
+        );
+        assert_eq!(state.middle_click_action(App(7)), None);
+        assert_eq!(
+            state.middle_click_action(Controls),
+            Some(UiAction::ToggleMute)
+        );
+        for other in [Launcher, Tray, Battery, Clock] {
+            assert_eq!(state.middle_click_action(other), None);
+        }
+    }
+
+    #[test]
     fn click_actions_follow_the_window_count() {
         let state = state(
             &["a", "b"],
             &[window(1, "b"), window(2, "c"), window(3, "c")],
             None,
         );
-        assert_eq!(
-            state.click_action(0),
-            Some(UiAction::Launch {
-                path: "C:\\a.exe".into(),
-                aumid: None
-            })
-        );
+        assert_eq!(state.click_action(0), Some(UiAction::Launch(pin("a"))));
         assert_eq!(state.click_action(1), Some(UiAction::ToggleWindow(1)));
         assert_eq!(
             state.click_action(2),
@@ -1007,6 +1093,9 @@ mod tests {
             assert_eq!(state.tooltip(), Some(next));
             state.set_hovered(Some(target));
             assert_eq!(state.tooltip(), Some(target));
+            // The pill with the volume needs its place as well.
+            state.end_label();
+            assert_eq!(state.tooltip(), None);
         }
     }
 
@@ -1234,7 +1323,7 @@ mod tests {
         state.press(App(1), 74.0);
         assert!(!state.drag_to(77.0, &CENTERS));
         let action = state.release(Some(App(1)));
-        assert!(matches!(action, Some(UiAction::Launch { .. })));
+        assert!(matches!(action, Some(UiAction::Launch(_))));
         assert_eq!(state.release(Some(App(1))), None);
     }
 
@@ -1383,7 +1472,11 @@ mod tests {
         let profile = shortcut("profile", "C:\\Browser.EXE");
         let pins = [document, packaged, profile, pin("a")];
         state.reconcile(&pins, &[window(1, "b")], None);
-        let opens: Vec<_> = state.items().iter().map(|item| item.opens_files).collect();
+        let opens: Vec<_> = state
+            .items()
+            .iter()
+            .map(|item| item.app.is_program())
+            .collect();
         assert_eq!(opens, [false, true, true, true, true]);
     }
 

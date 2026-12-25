@@ -24,17 +24,15 @@ use windows::Win32::System::Com::StructuredStorage::{
     PropVariantToStringAlloc, PropVariantToUInt32,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
 use self::policy::IPolicyConfig;
 use super::audio_events::{AudioEvent, AudioWatch, OWN_CHANGE};
+use super::end_task::processes;
+use super::wide;
 use super::win_tracker::{app_of_process, lookup_app_name, take_shell_string};
 use super::worker::{Board, Outbox, Requests, Worker};
-use super::{from_wide, wide, OwnedHandle};
 use crate::core::events::WindowId;
 use crate::core::mixer_state::{
     AppVolume, IconSource, MixerChange, Output, OutputKind, Report, Roster,
@@ -231,29 +229,6 @@ fn host_of(pid: u32, processes: &HashMap<u32, (u32, String)>) -> u32 {
         }
     }
     pid
-}
-
-/// The parent and the file name of every process.
-fn processes() -> HashMap<u32, (u32, String)> {
-    let mut found = HashMap::new();
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: the snapshot is closed when it is dropped, and the entry has its size.
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return found;
-        };
-        let snapshot = OwnedHandle(snapshot);
-        let mut next = Process32FirstW(snapshot.0, &mut entry);
-        while next.is_ok() {
-            let name = from_wide(&entry.szExeFile).to_lowercase();
-            found.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
-            next = Process32NextW(snapshot.0, &mut entry);
-        }
-    }
-    found
 }
 
 /// Drivers and services of Windows open an output and may never play on it. Whoever

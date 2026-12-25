@@ -6,8 +6,9 @@ use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_F1, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 
 use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
@@ -16,7 +17,7 @@ const ALONE: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
 const CTRL_SHIFT: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0);
 
 /// The keys of everything above the dock. Their identifiers begin at 1.
-const KEYS: [(Key, VIRTUAL_KEY, HOT_KEY_MODIFIERS); 12] = [
+const KEYS: [(Key, VIRTUAL_KEY, HOT_KEY_MODIFIERS); 13] = [
     (Key::Escape, VK_ESCAPE, ALONE),
     (Key::Enter, VK_RETURN, ALONE),
     (Key::Up, VK_UP, ALONE),
@@ -30,6 +31,7 @@ const KEYS: [(Key, VIRTUAL_KEY, HOT_KEY_MODIFIERS); 12] = [
     // The same for whoever knows them from a browser.
     (Key::Tab, VK_TAB, MOD_CONTROL),
     (Key::BackTab, VK_TAB, CTRL_SHIFT),
+    (Key::Copy, VK_C, MOD_CONTROL),
 ];
 
 /// The identifier of the first hotkey from the settings.
@@ -45,6 +47,25 @@ pub fn event_of(id: usize) -> Option<AppEvent> {
     Some(AppEvent::Key(*key))
 }
 
+/// The same key, if it went down in a window of ours that has the focus.
+pub fn key_of(press: KeyPress) -> Option<Key> {
+    let is_it = |(_, code, modifiers): &&(Key, VIRTUAL_KEY, HOT_KEY_MODIFIERS)| {
+        let is_wanted = |modifier: HOT_KEY_MODIFIERS| modifiers.0 & modifier.0 != 0;
+        code.0 == press.code
+            && is_wanted(MOD_CONTROL) == press.ctrl
+            && is_wanted(MOD_SHIFT) == press.shift
+            && !press.alt
+            && !press.win
+    };
+    KEYS.iter().find(is_it).map(|(key, ..)| *key)
+}
+
+/// Whether it does nothing without another key.
+pub fn is_modifier(press: KeyPress) -> bool {
+    let keys = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    keys.iter().any(|key| key.0 == press.code)
+}
+
 /// Which keys something above the dock needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Watched {
@@ -57,6 +78,8 @@ pub enum Watched {
     Menu,
     /// The same, Tab for another page, and Delete for a single line.
     Hub,
+    /// The same, and `Ctrl+C` for a line that can be copied.
+    Clips,
 }
 
 impl Watched {
@@ -66,7 +89,8 @@ impl Watched {
             Self::Escape => key == Key::Escape,
             Self::Page => matches!(key, Key::Escape | Key::Backspace),
             Self::Menu => key.is_arrow() || matches!(key, Key::Escape | Key::Enter),
-            Self::Hub => key != Key::Backspace,
+            Self::Hub => !matches!(key, Key::Backspace | Key::Copy),
+            Self::Clips => key != Key::Backspace,
         }
     }
 }
@@ -312,6 +336,32 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F13, VK_F5};
 
     #[test]
+    fn a_key_means_the_same_in_a_window_with_the_focus() {
+        let press = |key: VIRTUAL_KEY| KeyPress {
+            code: key.0,
+            ..KeyPress::default()
+        };
+        let with = |key, ctrl, shift| KeyPress {
+            ctrl,
+            shift,
+            ..press(key)
+        };
+        assert_eq!(key_of(press(VK_ESCAPE)), Some(Key::Escape));
+        assert_eq!(key_of(press(VK_DOWN)), Some(Key::Down));
+        assert_eq!(key_of(press(VK_TAB)), Some(Key::Tab));
+        assert_eq!(key_of(with(VK_TAB, false, true)), Some(Key::BackTab));
+        assert_eq!(key_of(with(VK_TAB, true, true)), Some(Key::BackTab));
+        assert_eq!(key_of(with(VK_DOWN, true, false)), None);
+        assert_eq!(key_of(press(VK_F5)), None);
+        let alt = KeyPress {
+            alt: true,
+            ..press(VK_RETURN)
+        };
+        assert_eq!(key_of(alt), None);
+        assert!(is_modifier(press(VK_SHIFT)) && !is_modifier(press(VK_RETURN)));
+    }
+
+    #[test]
     fn hotkeys_are_read_from_the_settings() {
         let hotkey = |modifiers, key: VIRTUAL_KEY| Some(Hotkey { modifiers, key });
         let letter = |letter: char| VIRTUAL_KEY(letter as u16);
@@ -417,6 +467,13 @@ mod tests {
         watch.sync(window.hwnd(), Watched::Hub);
         assert_eq!(taken(), 11);
         assert!(!is_free(VK_DELETE) && !is_free(VK_TAB) && is_free(VK_BACK));
+        assert!(
+            is_free_with(VK_C, MOD_CONTROL),
+            "only for a line with a text"
+        );
+        watch.sync(window.hwnd(), Watched::Clips);
+        assert_eq!(taken(), 12);
+        assert!(!is_free_with(VK_C, MOD_CONTROL) && is_free(VK_BACK));
         watch.sync(window.hwnd(), Watched::Escape);
         assert_eq!(taken(), 1);
         watch.sync(window.hwnd(), Watched::Page);
@@ -478,11 +535,11 @@ mod tests {
     fn every_key_has_its_event() {
         assert_eq!(event_of(1), Some(AppEvent::Key(Key::Escape)));
         assert_eq!(event_of(8), Some(AppEvent::Key(Key::Delete)));
-        let keys: Vec<_> = (1..=12).filter_map(event_of).collect();
+        let keys: Vec<_> = (1..=13).filter_map(event_of).collect();
         assert_eq!(keys, KEYS.map(|(key, ..)| AppEvent::Key(key)));
         let shortcuts: Vec<_> = (16..=19).filter_map(event_of).collect();
         assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
-        for unknown in [0, 13, 15, 20, 99] {
+        for unknown in [0, 14, 15, 20, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

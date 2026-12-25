@@ -574,8 +574,11 @@ pub enum TextStyle {
     Kaomoji,
     /// A single character that no keyboard has.
     Sign,
-    /// The name below an icon. It is the only text that goes on in a second line.
+    /// The name below an icon. It and the next one are the only texts that go on in a
+    /// second line.
     App,
+    /// The whole name of something, in large letters.
+    FullName,
 }
 
 impl TextStyle {
@@ -596,6 +599,16 @@ impl TextStyle {
             Self::Kaomoji => theme::FONT_SIZE_KAOMOJI,
             Self::Sign => theme::FONT_SIZE_SIGN,
             Self::App => theme::FONT_SIZE_APP,
+            Self::FullName => theme::FONT_SIZE_FULL_NAME,
+        }
+    }
+
+    /// From one line to the next, for a text that may have two of them.
+    fn line_height(self) -> Option<f32> {
+        match self {
+            Self::App => Some(theme::LINE_HEIGHT_APP),
+            Self::FullName => Some(theme::LINE_HEIGHT_FULL_NAME),
+            _ => None,
         }
     }
 }
@@ -690,8 +703,8 @@ impl Fonts {
                 TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            if style == TextStyle::App {
-                let line = theme::LINE_HEIGHT_APP * scale;
+            if let Some(line) = style.line_height() {
+                let line = line * scale;
                 format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
                 format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, line * 0.8)?;
@@ -1412,18 +1425,21 @@ impl Renderer {
                 let being_dragged = layout.drag_icon.is_some_and(|(i, _)| i == index);
                 let opacity = if being_dragged { 0.3 } else { 1.0 };
                 canvas.icon(
-                    &item.key,
-                    &item.name,
+                    item.key(),
+                    item.name(),
                     &place_icon(&layout.icons[index]),
                     opacity,
                 );
-                if let Some(dot) = layout.dots[index] {
-                    let color = if dot.focused {
+                if let Some(dots) = &layout.dots[index] {
+                    let color = if dots.focused {
                         ink.dot_active
                     } else {
                         ink.dot_running
                     };
-                    canvas.dot(dot.cx, dot.cy, dot.diameter, color);
+                    let step = canvas.whole_pixels(dots.step);
+                    for x in dots.centers(step) {
+                        canvas.dot(x, dots.cy, dots.diameter, color);
+                    }
                 }
             }
             if let Some(indicator) = &layout.drop_indicator {
@@ -1431,7 +1447,7 @@ impl Renderer {
             }
             if let Some((index, rect)) = &layout.drag_icon {
                 let item = &state.items()[*index];
-                canvas.icon(&item.key, &item.name, rect, 0.95);
+                canvas.icon(item.key(), item.name(), rect, 0.95);
             }
             if let (Some(glass), Some(target)) = (&tooltip, state.tooltip()) {
                 canvas.glass(glass);
@@ -1899,6 +1915,11 @@ impl Canvas<'_> {
         }
     }
 
+    /// A length that is the same number of pixels everywhere.
+    pub fn whole_pixels(&self, length: f32) -> f32 {
+        self.on_pixels(&RectF::new(0.0, 0.0, length, length)).w
+    }
+
     pub fn dot(&self, cx: f32, cy: f32, diameter: f32, color: ColorRgba) {
         let radius = diameter / 2.0;
         let bounds = RectF::new(cx - radius, cy - radius, diameter, diameter);
@@ -1920,6 +1941,11 @@ impl Canvas<'_> {
     /// Width of a label in DIPs, at the scale of this canvas.
     pub fn label_width(&mut self, text: &str) -> f32 {
         self.text_width(text, TextStyle::Label)
+    }
+
+    /// Whether an icon is there, or known to be missing.
+    pub fn has_icon(&self, key: &str) -> bool {
+        self.bitmaps.contains(key) || self.missing.contains(key)
     }
 
     pub fn text_width(&mut self, text: &str, style: TextStyle) -> f32 {
@@ -2189,6 +2215,7 @@ impl Canvas<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn the_pictures_of_a_sheet_do_not_touch_each_other() {
@@ -2284,10 +2311,11 @@ pub(crate) mod tests {
     }
 
     use crate::config::{TextColorMode, VisibilityMode};
-    use crate::core::dock_state::RunningWindow;
+    use crate::core::dock_state::{Process, RunningWindow};
     use crate::core::events::Surface;
     use crate::core::geometry::RectPx;
     use crate::core::power_state::Battery;
+    use crate::dock_store::PinnedApp;
     use crate::platform::window::{EventQueue, OverlayWindow};
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::dock_layout::{compute_dock_layout, DockFrame, IslandRoom};
@@ -2330,16 +2358,21 @@ pub(crate) mod tests {
     }
 
     impl Renderer {
-        /// What this process has on the GPU, in bytes.
+        /// What this process has on the GPU, in bytes. The driver needs a moment to give back
+        /// what is free, so this is the lowest of some looks.
         pub(crate) fn video_memory(&self) -> u64 {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            unsafe {
-                let adapter = self.gpu.dxgi_device.GetAdapter().unwrap();
-                let adapter: IDXGIAdapter3 = adapter.cast().unwrap();
-                let segment = DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
-                adapter.QueryVideoMemoryInfo(0, segment, &mut info).unwrap();
-            }
-            info.CurrentUsage
+            let looks = (0..20).map(|_| {
+                std::thread::sleep(Duration::from_millis(4));
+                unsafe {
+                    let adapter = self.gpu.dxgi_device.GetAdapter().unwrap();
+                    let adapter: IDXGIAdapter3 = adapter.cast().unwrap();
+                    let segment = DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
+                    adapter.QueryVideoMemoryInfo(0, segment, &mut info).unwrap();
+                }
+                info.CurrentUsage
+            });
+            looks.min().unwrap()
         }
 
         /// Paints without presenting, so that the frame can be read back.
@@ -2407,13 +2440,15 @@ pub(crate) mod tests {
         let windows: Vec<_> = (1..=3)
             .map(|id| RunningWindow {
                 id,
-                app_key: format!("app{id}"),
+                app: PinnedApp {
+                    id: format!("app{id}"),
+                    display_name: format!("Application {id}"),
+                    ..PinnedApp::default()
+                },
                 window_key: None,
-                exe_path: String::new(),
-                aumid: None,
-                app_name: format!("Application {id}"),
                 title: String::new(),
                 minimized: false,
+                process: Process::default(),
             })
             .collect();
         let mut state = DockState::new(VisibilityMode::AlwaysVisible);

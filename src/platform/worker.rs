@@ -133,6 +133,11 @@ impl<R> Requests<R> {
         request.filter(|_| !self.signal.is_stopped())
     }
 
+    /// The same for a thread that has to do all that it was asked for before it ends.
+    pub fn next_to_finish(&self) -> Option<R> {
+        self.queue.recv().ok().flatten()
+    }
+
     /// Waits for the next request, but not longer than until `deadline`.
     pub fn next_until(&self, deadline: Option<Instant>) -> Wake<R> {
         let Some(deadline) = deadline else {

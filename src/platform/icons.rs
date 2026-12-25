@@ -28,17 +28,20 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
 use windows::Win32::UI::Shell::{
-    IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW,
-    SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SIIGBF_ICONONLY,
+    IShellItem2, IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW,
+    SHGetFileInfoW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+    SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, PostMessageW, DI_NORMAL, HICON,
+    DestroyIcon, DrawIconEx, GetClassLongPtrW, PostMessageW, SendMessageTimeoutW, DI_NORMAL,
+    GCLP_HICON, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
 };
 
 use super::hwnd;
 use super::win_tracker::{shell_path, take_shell_string};
 use super::window::WM_ICONS_READY;
 use crate::core::events::WindowId;
+use crate::dock_store::{is_aumid_key, PinnedApp};
 
 /// Upper bound for icon dimensions, in pixels.
 pub const MAX_ICON_PX: u32 = 512;
@@ -52,7 +55,27 @@ pub struct IconRequest {
     /// A program or a shortcut.
     pub path: String,
     pub aumid: Option<String>,
+    /// The file with the picture, if it is not in the program: `C:\\Web\\app.ico,0`.
+    pub icon: Option<String>,
+    /// A window with a picture of its own, which is better than that of the program.
+    pub window: Option<WindowId>,
     pub size: u32,
+}
+
+impl IconRequest {
+    /// `window` is one of the windows that the app has, if it is running.
+    pub fn new(app: &PinnedApp, window: Option<WindowId>, size: u32) -> Self {
+        // The program of a web app would have the picture of its browser.
+        let may_be_guest = app.launch_path.is_none() && is_aumid_key(&app.id);
+        Self {
+            key: app.id.clone(),
+            path: app.launch_target().to_owned(),
+            aumid: app.aumid.clone(),
+            icon: app.icon.clone(),
+            window: window.filter(|_| may_be_guest),
+            size,
+        }
+    }
 }
 
 /// Premultiplied, top-down BGRA pixels.
@@ -209,8 +232,71 @@ fn query_file_icon(path: &str, size: u32, flags: SHGFI_FLAGS) -> Option<IconImag
     }
 }
 
+/// The file and the number in `C:\\Web\\app.ico,0`. A negative number is the ID of a
+/// resource.
+fn split_location(location: &str) -> (&str, i32) {
+    let location = location.trim();
+    let split = location.rsplit_once(',');
+    let split = split.and_then(|(file, index)| Some((file, index.trim().parse().ok()?)));
+    let (file, index) = split.unwrap_or((location, 0));
+    (file.trim().trim_matches('"'), index)
+}
+
+/// A picture from a file that has several of them.
+fn located_icon(location: &str, size: u32) -> Option<IconImage> {
+    let (file, index) = split_location(location);
+    if file.is_empty() {
+        return None;
+    }
+    let mut icon = HICON::default();
+    // SAFETY: the out pointer is valid, and the icon is destroyed after its only use.
+    unsafe {
+        let file = HSTRING::from(file);
+        SHDefExtractIconW(&file, index, 0, Some(&mut icon), None, size)
+            .ok()
+            .ok()?;
+        if icon.is_invalid() {
+            return None;
+        }
+        let image = render_icon(icon, size);
+        let _ = DestroyIcon(icon);
+        image
+    }
+}
+
+/// The picture that a window shows in its caption and in Alt+Tab. It belongs to the
+/// window, which may be busy.
+fn window_icon(window: WindowId, size: u32) -> Option<IconImage> {
+    /// Nobody waits longer than this for an app that hangs.
+    const PATIENCE_MS: u32 = 200;
+    let window = hwnd(window);
+    let ask = |kind: u32| {
+        let mut icon = 0usize;
+        // SAFETY: the out pointer is valid. A stale window makes the call fail.
+        let answer = unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                PATIENCE_MS,
+                Some(&mut icon),
+            )
+        };
+        Some(icon).filter(|icon| answer.0 != 0 && *icon != 0)
+    };
+    // SAFETY: plain query.
+    let of_class = || Some(unsafe { GetClassLongPtrW(window, GCLP_HICON) }).filter(|i| *i != 0);
+    let icon = ask(ICON_BIG)
+        .or_else(|| ask(ICON_SMALL2))
+        .or_else(of_class)?;
+    // SAFETY: an icon that is gone by now is not drawn. It is not ours, so it stays.
+    unsafe { render_icon(HICON(icon as *mut c_void), size) }
+}
+
 /// # Safety
-/// `icon` must be a valid icon handle.
+/// `icon` must be an icon handle.
 unsafe fn render_icon(icon: HICON, size: u32) -> Option<IconImage> {
     let side = size as i32;
     let len = (size * size * 4) as usize;
@@ -466,9 +552,15 @@ fn extract_icon(request: &IconRequest) -> Option<IconImage> {
     let size = request.size.clamp(16, MAX_ICON_PX);
     let aumid = request.aumid.as_deref();
     let path = shell_path(&request.path, aumid);
+    // What only a browser shows has no picture of its own behind this path.
+    let is_guest = request.window.is_some() && aumid.is_none();
+    let own_icon = || shell_item_icon((!is_guest).then_some(&path)?, size);
     aumid
         .or_else(|| package_of(&request.path))
         .and_then(|aumid| unplated_icon(aumid, size))
+        .or_else(|| located_icon(request.icon.as_deref()?, size))
+        .or_else(own_icon)
+        .or_else(|| window_icon(request.window?, size))
         .or_else(|| shell_item_icon(&path, size))
         .or_else(|| shell_item_icon(&request.path, size))
         .or_else(|| file_info_icon(&request.path, size))
@@ -616,8 +708,103 @@ mod tests {
             key: key.into(),
             path: String::new(),
             aumid: None,
+            icon: None,
+            window: None,
             size: 64,
         }
+    }
+
+    #[test]
+    fn a_picture_in_a_file_has_a_number() {
+        for (location, expected) in [
+            ("C:\\Web\\Radio.ico,0", ("C:\\Web\\Radio.ico", 0)),
+            ("C:\\a.dll,-101", ("C:\\a.dll", -101)),
+            ("\"C:\\a b.dll\", 3", ("C:\\a b.dll", 3)),
+            ("C:\\a, b.ico", ("C:\\a, b.ico", 0)),
+            ("C:\\a.ico", ("C:\\a.ico", 0)),
+            ("", ("", 0)),
+        ] {
+            assert_eq!(split_location(location), expected);
+        }
+    }
+
+    /// The picture of a web app comes from its file or its window, and that of the browser
+    /// is only the last resort.
+    #[test]
+    fn a_web_app_brings_a_picture_of_its_own() {
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let explorer = "C:\\Windows\\explorer.exe";
+        let library = "C:\\Windows\\System32\\imageres.dll,-27";
+        let own = located_icon(library, 48).unwrap();
+        assert_eq!((own.width, own.height), (48, 48));
+        assert!(own.bgra.chunks_exact(4).any(|pixel| pixel[3] == 255));
+        assert_eq!(located_icon("C:\\missing.ico,0", 48), None);
+        let guest = IconRequest {
+            path: explorer.into(),
+            icon: Some(library.into()),
+            size: 48,
+            ..request("web")
+        };
+        assert_eq!(extract_icon(&guest), Some(contoured(own)));
+        let host = IconRequest {
+            icon: Some("C:\\missing.ico,0".into()),
+            ..guest.clone()
+        };
+        assert_eq!(
+            extract_icon(&host),
+            extract_icon(&IconRequest {
+                icon: None,
+                ..guest
+            })
+        );
+    }
+
+    #[test]
+    fn the_picture_of_a_window_is_the_one_that_it_has_set() {
+        use crate::core::events::Surface;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            LoadIconW, SendMessageW, IDI_WARNING, WM_SETICON,
+        };
+        let _live = crate::platform::live_test_lock();
+        let _ole = crate::platform::OleGuard::new().unwrap();
+        let window =
+            crate::platform::window::OverlayWindow::new(Surface::Popover, Default::default())
+                .unwrap();
+        let id = crate::platform::window_id(window.hwnd());
+        assert_eq!(window_icon(id, 32), None, "it has none yet");
+        let picture = unsafe {
+            let icon = LoadIconW(None, IDI_WARNING).unwrap();
+            let kind = WPARAM(ICON_BIG as usize);
+            SendMessageW(
+                window.hwnd(),
+                WM_SETICON,
+                Some(kind),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            render_icon(icon, 32)
+        };
+        assert!(picture.is_some());
+        assert_eq!(window_icon(id, 32), picture);
+        assert_eq!(window_icon(0, 32), None, "the window is gone");
+    }
+
+    #[test]
+    fn only_a_web_app_without_a_shortcut_asks_its_window() {
+        let app = |id: &str| PinnedApp {
+            id: id.into(),
+            exe_path: "C:\\b.exe".into(),
+            ..PinnedApp::default()
+        };
+        let asks = |app: &PinnedApp| IconRequest::new(app, Some(7), 64).window;
+        assert_eq!(asks(&app("c:\\b.exe")), None);
+        assert_eq!(asks(&app("aumid:b._crx_a")), Some(7));
+        let linked = PinnedApp {
+            launch_path: Some("C:\\a.lnk".into()),
+            ..app("aumid:b._crx_a")
+        };
+        assert_eq!(asks(&linked), None);
+        assert_eq!(IconRequest::new(&linked, None, 64).path, "C:\\a.lnk");
     }
 
     #[test]

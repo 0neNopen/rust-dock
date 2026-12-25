@@ -25,6 +25,7 @@ use windows::Win32::UI::Shell::{DragQueryFileW, IShellLinkW, ShellLink, HDROP};
 use super::from_wide;
 use super::win_tracker::{lookup_app_name, take_shell_string};
 use super::window::EventQueue;
+use crate::core::app_identity::is_packaged;
 use crate::core::drop_map::{DropIntent, DropMap, Payload};
 use crate::core::events::AppEvent;
 use crate::dock_store::{app_key, PinnedApp};
@@ -66,8 +67,7 @@ pub fn resolve_pin(path: &Path) -> Option<PinnedApp> {
             id: app_key(&file, None),
             display_name: lookup_app_name(&file, None),
             exe_path: file,
-            aumid: None,
-            launch_path: None,
+            ..PinnedApp::default()
         });
     }
     if !has_extension(path, "lnk") {
@@ -81,15 +81,13 @@ pub fn resolve_pin(path: &Path) -> Option<PinnedApp> {
 }
 
 pub(super) fn pin_from_shortcut(file: String, display_name: String, link: Shortcut) -> PinnedApp {
-    // Only packaged apps have an AUMID of the form `family!app`.
-    let packaged = link.aumid.as_deref().is_some_and(|id| id.contains('!'));
-    if packaged {
+    if link.aumid.as_deref().is_some_and(is_packaged) {
         return PinnedApp {
             id: app_key("", link.aumid.as_deref()),
             exe_path: file,
             aumid: link.aumid,
             display_name,
-            launch_path: None,
+            ..PinnedApp::default()
         };
     }
     let has_program = has_extension(Path::new(&link.target), "exe");
@@ -97,9 +95,8 @@ pub(super) fn pin_from_shortcut(file: String, display_name: String, link: Shortc
         return PinnedApp {
             id: app_key(&link.target, None),
             exe_path: link.target,
-            aumid: None,
             display_name,
-            launch_path: None,
+            ..PinnedApp::default()
         };
     }
     // Everything else opens through the shortcut, which keeps its arguments,
@@ -113,9 +110,9 @@ pub(super) fn pin_from_shortcut(file: String, display_name: String, link: Shortc
             .aumid
             .map_or_else(|| app_key(&file, None), |id| app_key("", Some(&id))),
         exe_path,
-        aumid: None,
         display_name,
         launch_path: Some(file),
+        ..PinnedApp::default()
     }
 }
 

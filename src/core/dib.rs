@@ -85,6 +85,55 @@ fn stride_of(width: u32, bits: u32) -> usize {
     (width as usize * bits as usize).div_ceil(32) * 4
 }
 
+/// The header of an ordinary picture whose last row comes first, with room for all of its
+/// pixels. One with alpha gets the longest header, because the others have no place for
+/// what that channel means.
+fn header(width: u32, height: u32, has_alpha: bool) -> Vec<u8> {
+    const SRGB: u32 = 0x7352_4742;
+    const FOR_PICTURES: u32 = 4;
+    let (length, bits, form) = if has_alpha {
+        (HEADER_V5, 32, BIT_FIELDS)
+    } else {
+        (HEADER, 24, RGB)
+    };
+    let one_plane = 1 | bits << 16;
+    let size = stride_of(width, bits) * height as usize;
+    let mut bytes = Vec::with_capacity(length + size);
+    for value in [length as u32, width, height, one_plane, form, size as u32] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.resize(HEADER, 0);
+    if has_alpha {
+        let channels = [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000];
+        for value in channels.into_iter().chain([SRGB]) {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.resize(HEADER_V5 - 16, 0);
+        bytes.extend(FOR_PICTURES.to_le_bytes());
+        bytes.resize(HEADER_V5, 0);
+    }
+    bytes
+}
+
+/// Makes a picture for the clipboard out of its rows, from the upper one on: blue, green
+/// and red of each pixel, and alpha if it has that. `None` if some of it is missing.
+pub fn from_rows((width, height): (u32, u32), has_alpha: bool, rows: &[u8]) -> Option<Vec<u8>> {
+    let bits = if has_alpha { 32 } else { 24 };
+    let row = width as usize * bits as usize / 8;
+    let is_whole = row > 0 && row.checked_mul(height as usize) == Some(rows.len());
+    let is_possible = is_whole && width <= LONGEST && height <= LONGEST;
+    if !is_possible {
+        return None;
+    }
+    let mut bytes = header(width, height, has_alpha);
+    let start = bytes.len();
+    for row in rows.chunks_exact(row).rev() {
+        bytes.extend(row);
+        bytes.resize(start + (bytes.len() - start).next_multiple_of(4), 0);
+    }
+    Some(bytes)
+}
+
 impl<'a> Dib<'a> {
     /// `None` if it is broken, or in a form that no app of today uses.
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
@@ -182,7 +231,7 @@ impl<'a> Dib<'a> {
 
     /// Whether some of it is transparent. Many apps leave a channel for that, and forget to
     /// fill it: then all of the picture would be invisible.
-    fn is_transparent(&self) -> bool {
+    pub fn is_transparent(&self) -> bool {
         if self.channels[3].mask == 0 {
             return false;
         }
@@ -204,30 +253,39 @@ impl<'a> Dib<'a> {
         if self.bits != 32 || self.is_transparent() {
             return None;
         }
-        let stride = stride_of(self.width, 24);
-        let mut bytes = Vec::with_capacity(HEADER + stride * self.height as usize);
-        for value in [
-            HEADER as u32,
-            self.width,
-            self.height,
-            1 | 24 << 16, // one plane, 24 bits
-            RGB,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ] {
-            bytes.extend(value.to_le_bytes());
-        }
+        let mut bytes = header(self.width, self.height, false);
         for y in (0..self.height).rev() {
-            for x in 0..self.width {
-                let (pixel, _) = self.at(x, y);
-                bytes.extend(&pixel[..3]);
-            }
+            self.add_row(y, false, &mut bytes);
             bytes.resize(bytes.len().next_multiple_of(4), 0);
         }
         Some(bytes)
+    }
+
+    /// Adds the pixels of a row to `bytes`, as `from_rows` takes them. The upper row is
+    /// number 0.
+    pub fn add_row(&self, y: u32, has_alpha: bool, bytes: &mut Vec<u8>) {
+        for x in 0..self.width {
+            let ([b, g, r, _], alpha) = self.at(x, y);
+            bytes.extend([b, g, r]);
+            bytes.extend(has_alpha.then_some(alpha));
+        }
+    }
+
+    /// Tells this picture from others. It is the same number in every form that shows the
+    /// same.
+    pub fn print(&self) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01B3;
+        let has_alpha = self.is_transparent();
+        let mix = |print: u64, value: u32| (print ^ u64::from(value)).wrapping_mul(PRIME);
+        let mut print = mix(mix(0xCBF2_9CE4_8422_2325, self.width), self.height);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let ([b, g, r, _], alpha) = self.at(x, y);
+                let alpha = if has_alpha { alpha } else { 255 };
+                print = mix(print, u32::from_le_bytes([b, g, r, alpha]));
+            }
+        }
+        print
     }
 
     /// Shrinks it until it fits into `room`. It never gets larger.
@@ -278,6 +336,11 @@ fn profile_end(bytes: &[u8], header: usize) -> Option<usize> {
     let (start, size) = (number(bytes, 112)? as usize, number(bytes, 116)? as usize);
     let end = start.checked_add(size).filter(|_| size > 0);
     Some(end.filter(|end| *end <= bytes.len()).unwrap_or(0))
+}
+
+/// How large the thumbnail of a picture will be, for one that nobody has read yet.
+pub fn thumbnail_size(size: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    fit(size, room).0
 }
 
 /// The size of a thumbnail, and how much of the picture it shows from its upper left corner
@@ -343,7 +406,7 @@ pub(crate) mod tests {
     }
 
     /// The same with a channel for alpha.
-    fn picture_v5(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Vec<u8> {
+    pub(crate) fn picture_v5(width: u32, height: u32, pixel: impl Fn(u32, u32) -> u32) -> Vec<u8> {
         let size = (width as i32, height as i32);
         let mut bytes = header(HEADER_V5, size, 32, BIT_FIELDS);
         let masks = [0x00FF_0000, 0xFF00, 0xFF, 0xFF00_0000];
@@ -364,6 +427,57 @@ pub(crate) mod tests {
     const G: Pixel = [0, 255, 0, 255];
     const R: Pixel = [0, 0, 255, 255];
     const K: Pixel = [0, 0, 0, 255];
+
+    /// What is written to a file and read again looks the same, to the last bit.
+    #[test]
+    fn a_picture_is_the_same_after_it_was_taken_apart() {
+        // Three pixels wide, so that the rows end in the middle of four bytes.
+        let color = |x: u32, y: u32| 0x0102_0304 * (x + 3 * y + 1);
+        let opaque = picture(3, 5, |x, y| 0xFF00_0000 | color(x, y));
+        let clear = picture_v5(3, 5, color);
+        for (bytes, has_alpha) in [(opaque, false), (clear, true)] {
+            let dib = Dib::parse(&bytes).unwrap();
+            assert_eq!(dib.is_transparent(), has_alpha);
+            let mut rows = Vec::new();
+            (0..dib.height).for_each(|y| dib.add_row(y, has_alpha, &mut rows));
+            assert_eq!(rows.len(), 15 * if has_alpha { 4 } else { 3 });
+            let again = from_rows((3, 5), has_alpha, &rows).unwrap();
+            let copy = Dib::parse(&again).unwrap();
+            assert_eq!((copy.width, copy.height), (3, 5));
+            assert_eq!(copy.length(), again.len(), "nothing is left over");
+            assert_eq!(copy.is_transparent(), has_alpha);
+            for y in 0..5 {
+                for x in 0..3 {
+                    let (one, other) = (dib.at(x, y), copy.at(x, y));
+                    assert!(one.0 == other.0 && (!has_alpha || one.1 == other.1));
+                }
+            }
+            assert_eq!(copy.print(), dib.print());
+            assert_eq!(copy.thumbnail((180, 54)), dib.thumbnail((180, 54)));
+        }
+        assert_eq!(
+            from_rows((3, 5), false, &[0; 44]),
+            None,
+            "one byte is missing"
+        );
+        assert_eq!(from_rows((0, 0), false, &[]), None);
+        assert_eq!(from_rows((40_000, 1), false, &[0; 120_000]), None);
+    }
+
+    #[test]
+    fn pictures_that_look_alike_have_the_same_print() {
+        let print = |bytes: &[u8]| Dib::parse(bytes).unwrap().print();
+        let one = picture(20, 10, |x, y| 0xFF00_0000 | x << 8 | y);
+        // Many apps forget to fill the fourth byte.
+        let other = picture(20, 10, |x, y| x << 8 | y);
+        let small = Dib::parse(&one).unwrap().without_alpha().unwrap();
+        assert_eq!(print(&one), print(&other));
+        assert_eq!(print(&one), print(&small));
+        let changed = picture(20, 10, |x, y| 0xFF00_0000 | x << 8 | y.min(8));
+        assert_ne!(print(&one), print(&changed));
+        let (flat, tall) = (picture(20, 10, |_, _| RED), picture(10, 20, |_, _| RED));
+        assert_ne!(print(&flat), print(&tall));
+    }
 
     #[test]
     fn the_same_picture_can_be_written_in_many_ways() {

@@ -3,20 +3,17 @@
 
 use std::ops::Range;
 
-use super::{Choice, Item};
+use super::field::SearchField;
+use super::{Choice, Item, Reply};
 use crate::core::events::Key;
 use crate::core::geometry::RectF;
 use crate::core::input_catalog::{self as catalog, Catalog};
-use crate::core::text_field;
-use crate::ui::compositor::{Rim, TextAlign, TextStyle};
+use crate::ui::compositor::{TextAlign, TextStyle};
 use crate::ui::emoji::Stamps;
 use crate::ui::icons_vec::Symbol;
 use crate::ui::list::{List, Note, Pointer, Row, Rows};
 use crate::ui::painter::{faded, Painter};
-use crate::ui::theme;
 
-/// More characters than any word has that finds something.
-const MAX_QUERY: usize = 48;
 const TITLE_ROW: f32 = 26.0;
 /// How much is left of a name that is no section now, because all of them are searched.
 const UNUSED: f32 = 0.45;
@@ -160,18 +157,10 @@ pub struct Places {
     pub list: RectF,
 }
 
-/// What a key has done.
-#[derive(Debug, PartialEq)]
-pub enum Reply {
-    Nothing,
-    Choose(Choice),
-    /// The user wants to type.
-    Search,
-}
-
 pub struct Shelf {
     catalog: Catalog,
     places: Places,
+    field: SearchField,
     list: List<Item>,
     /// All that is in the list, in this order.
     cells: Vec<catalog::Item>,
@@ -180,7 +169,6 @@ pub struct Shelf {
     names: Vec<(&'static str, RectF, usize)>,
     /// The section that is in sight, or that the user has asked for.
     section: usize,
-    query: String,
     /// What Enter chooses. The pointer and the arrow keys share it. Without one, the
     /// arrow keys go through the sections.
     chosen: Option<usize>,
@@ -194,15 +182,20 @@ impl Shelf {
         recent: &[catalog::Item],
         measure: impl FnMut(&str) -> f32,
     ) -> Self {
+        let hint = match catalog {
+            Catalog::Emoji => "Search emoji",
+            Catalog::Kaomoji => "Search kaomoji",
+            Catalog::Symbols => "Search symbols",
+        };
         let mut shelf = Self {
             catalog,
             places,
+            field: SearchField::new(places.field, places.scale, hint),
             list: List::new(places.list, places.scale),
             cells: Vec::new(),
             lines: Vec::new(),
             names: Vec::new(),
             section: 0,
-            query: String::new(),
             chosen: None,
         };
         shelf.sort(recent, measure);
@@ -275,21 +268,21 @@ impl Shelf {
     }
 
     pub fn is_searching(&self) -> bool {
-        !self.query.is_empty()
+        !self.field.is_empty()
     }
 
     /// Shows what fits to the typed text.
     fn search(&mut self) {
         self.cells.clear();
         self.lines.clear();
-        let found = self.catalog.search(&self.query);
+        let found = self.catalog.search(self.field.text());
         self.add(&found);
         self.refill();
     }
 
     /// Returns whether something looks different.
     pub fn insert(&mut self, text: &str) -> bool {
-        let is_new = text_field::insert(&mut self.query, text, MAX_QUERY);
+        let is_new = self.field.insert(text);
         if is_new {
             self.search();
         }
@@ -299,7 +292,7 @@ impl Shelf {
     /// Returns whether something looks different, and whether nothing is searched any
     /// more. The caller makes a new shelf then.
     pub fn delete(&mut self, whole_word: bool) -> (bool, bool) {
-        let is_new = text_field::delete(&mut self.query, whole_word);
+        let is_new = self.field.delete(whole_word);
         if is_new && self.is_searching() {
             self.search();
         }
@@ -314,20 +307,9 @@ impl Shelf {
         self.list.is_moving()
     }
 
-    /// The button that empties the field.
-    fn erase(&self) -> RectF {
-        const SIDE: f32 = 22.0;
-        let (field, side) = (self.places.field, SIDE * self.places.scale);
-        let gap = (field.h - side) / 2.0;
-        RectF::new(field.right() - gap - side, field.y + gap, side, side)
-    }
-
     pub fn hit_test(&self, x: f32, y: f32) -> Option<Item> {
-        if self.is_searching() && self.erase().contains(x, y) {
-            return Some(Item::Erase);
-        }
-        if self.places.field.contains(x, y) {
-            return Some(Item::Search);
+        if let Some(item) = self.field.hit_test(x, y) {
+            return Some(item);
         }
         let mut names = self.names.iter();
         let name = names.position(|(_, area, _)| area.contains(x, y));
@@ -456,7 +438,7 @@ impl Shelf {
         let rows = rows(self.catalog, &self.lines, &self.cells, self.chosen, stamps);
         self.list.draw(painter, &rows, pointer);
         self.draw_names(painter, pointer);
-        self.draw_field(painter, pointer, has_focus);
+        self.field.draw(painter, pointer, has_focus);
     }
 
     fn draw_names(&self, painter: &mut Painter, pointer: &Pointer<Item>) {
@@ -479,41 +461,6 @@ impl Shelf {
             painter
                 .canvas
                 .text(name, area, style, align, faded(color, share));
-        }
-    }
-
-    fn draw_field(&self, painter: &mut Painter, pointer: &Pointer<Item>, has_focus: bool) {
-        const CROSS: f32 = 8.0;
-        let (s, ink) = (painter.s, painter.ink);
-        let field = painter.canvas.on_pixels(&self.places.field);
-        let radius = field.h / 2.0;
-        painter.canvas.fill(&field, radius, ink.film);
-        painter.canvas.rim(&field, radius, Rim::Control);
-        if !has_focus && pointer.on(Item::Search).is_some() {
-            painter.canvas.fill(&field, radius, theme::CARD_HIGHLIGHT);
-        }
-        let symbol = painter.square(field.x + 17.0 * s, field.center_y(), 15.0);
-        painter.canvas.symbol(Symbol::Search, &symbol, ink.primary);
-
-        let erase = self.erase();
-        let left = field.x + 32.0 * s;
-        let room = RectF::new(left, field.y, erase.x - 4.0 * s - left, field.h);
-        let hint = match self.catalog {
-            Catalog::Emoji => "Search emoji",
-            Catalog::Kaomoji => "Search kaomoji",
-            Catalog::Symbols => "Search symbols",
-        };
-        let caret = has_focus.then_some(16.0);
-        painter.input(&self.query, hint, &room, TextStyle::Label, caret);
-        if self.is_searching() {
-            let (x, y) = (erase.center_x(), erase.center_y());
-            if let Some(is_pressed) = pointer.on(Item::Erase) {
-                painter.highlight_circle(x, y, erase.w / s, is_pressed);
-            }
-            let inset = (erase.w - CROSS * s) / 2.0;
-            painter
-                .canvas
-                .cross(&erase.inset(inset, inset), 1.4 * s, ink.primary);
         }
     }
 }
@@ -732,15 +679,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_field_with_text_can_be_emptied() {
+    fn a_shelf_is_searched_with_its_field() {
         let mut shelf = shelf(Catalog::Symbols);
-        let erase = shelf.erase();
+        assert_eq!(shelf.hit_test(60.0, 66.0), Some(Item::Search));
+        let erase = shelf.field.erase();
         let on_it = |shelf: &Shelf| shelf.hit_test(erase.center_x(), erase.center_y());
         assert_eq!(on_it(&shelf), Some(Item::Search));
         shelf.insert("a");
         assert_eq!(on_it(&shelf), Some(Item::Erase));
-        assert_eq!(shelf.hit_test(60.0, 66.0), Some(Item::Search));
-        assert_eq!(places().field.union(erase), places().field);
     }
 
     /// Windows shows a sequence that it does not know as several pictures side by side, and

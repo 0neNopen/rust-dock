@@ -3,7 +3,7 @@
 //! A thread of low priority reads them once after the start, and again whenever
 //! the launcher opens. The launcher shows the last list until then.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -19,19 +19,40 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_CommonStartMenu, FOLDERID_StartMenu, IEnumShellItems, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FOLDERID_CommonStartMenu, FOLDERID_LocalAppData, FOLDERID_StartMenu,
+    FOLDERID_System, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING,
 };
 
-use super::drag_drop::{pin_from_shortcut, read_shortcut};
-use super::known_folder;
+use super::drag_drop::{pin_from_shortcut, read_shortcut, Shortcut};
 use super::win_tracker::take_shell_string;
 use super::worker::{Board, Signal, Worker};
+use super::{file_name_lower, known_folder};
+use crate::core::app_identity::{is_ordinary, Identities};
 use crate::core::events::WindowId;
-use crate::dock_store::{app_key, PinnedApp};
+use crate::dock_store::{app_key, is_aumid_key, PinnedApp};
 
 /// All installed apps, sorted by name.
 pub type AppList = Arc<Vec<PinnedApp>>;
+
+/// What the Start Menu has.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Installed {
+    pub apps: AppList,
+    /// The same apps by the IDs of their windows.
+    pub identities: Arc<Identities>,
+}
+
+/// An app that was found, and what else its shortcut says.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    app: PinnedApp,
+    /// The AppUserModelID of its windows.
+    aumid: Option<String>,
+    /// Squirrel has installed it for this user.
+    is_squirrel: bool,
+}
+
 /// A shortcut, and when it was last changed.
 type Found = (PathBuf, Option<SystemTime>);
 
@@ -45,13 +66,20 @@ const PATIENCE: Duration = Duration::from_millis(100);
 /// Deeper than any Start Menu, in case that a folder contains itself.
 const MAX_DEPTH: u32 = 8;
 
+/// The shortcut of File Explorer has this ID, and no target path.
+const EXPLORER: &str = "Microsoft.Windows.Explorer";
+/// An app that removes others is no uninstaller.
+const UNINSTALL_TOOL: &str = "uninstall tool";
+
 /// Whether a shortcut opens an app, and not a manual, a web page or an
 /// uninstaller. Parts of Windows such as the Control Panel have no target path.
-fn opens_app(target: &str, arguments: &str) -> bool {
+fn opens_app(name: &str, target: &str, arguments: &str) -> bool {
     let lowercase = |part: Option<&std::ffi::OsStr>| {
         let part = part.map(|part| part.to_string_lossy().to_lowercase());
         part.unwrap_or_default()
     };
+    let name = name.trim().to_lowercase();
+    let is_beside_uninstaller = target.to_lowercase().contains("\\uninstall\\");
     let target = Path::new(target);
     let (stem, extension) = (lowercase(target.file_stem()), lowercase(target.extension()));
     let arguments = arguments.to_lowercase();
@@ -59,17 +87,110 @@ fn opens_app(target: &str, arguments: &str) -> bool {
     let removes_app = ["uninst", "uninstall", "uninstaller"].contains(&stem.as_str())
         || stem.strip_prefix("unins").is_some_and(is_numbered)
         || (stem == "msiexec" && arguments.contains("/x"))
-        || arguments.contains("uninstall");
+        || arguments.contains("uninstall")
+        || is_beside_uninstaller
+        || (name.starts_with("uninstall ") && name != UNINSTALL_TOOL);
     !removes_app && !DOCUMENTS.contains(&extension.as_str())
+}
+
+/// The old version of an app that is in the store now. Squirrel leaves its shortcut in the
+/// Start Menu, although nobody updates it any more.
+fn forget_left_overs(listed: &mut Vec<Listed>) {
+    let name = |app: &PinnedApp| app.display_name.trim().to_lowercase();
+    let packaged = listed.iter().filter(|item| item.app.package_id().is_some());
+    let packaged: HashSet<String> = packaged.map(|item| name(&item.app)).collect();
+    listed.retain(|item| !(item.is_squirrel && packaged.contains(&name(&item.app))));
+}
+
+/// A running program is known under its path. So is the app that starts it, even if its
+/// shortcut has arguments or an ID, unless several apps start the same program.
+fn name_by_program(listed: &mut [Listed]) {
+    let program_of = |item: &Listed| {
+        let is_own = item.aumid.as_deref().is_none_or(is_ordinary);
+        let is_starter = file_name_lower(&item.app.exe_path).ends_with("_proxy.exe");
+        let is_program = item.app.package_id().is_none() && item.app.is_program();
+        (is_own && is_program && !is_starter).then(|| app_key(&item.app.exe_path, None))
+    };
+    let mut names: HashMap<String, HashSet<String>> = HashMap::new();
+    for item in listed.iter() {
+        if let Some(program) = program_of(item) {
+            let name = item.app.display_name.trim().to_lowercase();
+            names.entry(program).or_default().insert(name);
+        }
+    }
+    for item in listed {
+        let program = program_of(item).filter(|program| names[program].len() == 1);
+        if let Some(program) = program {
+            item.app.id = program;
+        }
+    }
+}
+
+/// Programs of Windows that only start an app from its store, and the ID of that app. Who has
+/// pinned one of them has pinned the app.
+fn starters() -> Vec<(PathBuf, &'static str)> {
+    let system = known_folder(&FOLDERID_System);
+    let aliases = known_folder(&FOLDERID_LocalAppData);
+    let aliases = aliases.map(|folder| folder.join("Microsoft\\WindowsApps"));
+    // Windows still has the old Notepad. It opens as long as this is switched off.
+    let has_alias = |file: &str| aliases.is_some_and(|it| it.join(file).symlink_metadata().is_ok());
+    let notepad = has_alias("notepad.exe")
+        .then_some(("notepad.exe", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+    let calculator = ("calc.exe", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+    let files = std::iter::once(calculator).chain(notepad);
+    let whole = |(file, aumid)| Some((system.as_ref()?.join(file), aumid));
+    files.filter_map(whole).collect()
+}
+
+/// All apps, and what is known about their windows.
+fn arrange(mut listed: Vec<Listed>, starters: &[(PathBuf, &str)]) -> Installed {
+    forget_left_overs(&mut listed);
+    let before: Vec<String> = listed.iter().map(|item| item.app.id.clone()).collect();
+    name_by_program(&mut listed);
+    let apps = tidy(listed.iter().map(|item| item.app.clone()).collect());
+    let mut identities = Identities::default();
+    for (item, old) in listed.iter().zip(&before) {
+        // One of several alike was left out, but its windows still belong to the app.
+        let same = apps.iter().find(|app| app.id == item.app.id);
+        let same = same.or_else(|| apps.iter().find(|app| is_double(app, &item.app)));
+        let Some(app) = same else {
+            continue;
+        };
+        if let Some(aumid) = &item.aumid {
+            identities.add(aumid, app);
+            if !is_aumid_key(&app.id) {
+                identities.rename(&app_key("", Some(aumid)), app);
+            }
+        }
+        identities.rename(old, app);
+    }
+    for (program, aumid) in starters {
+        if let Some(app) = identities.get(aumid).cloned() {
+            identities.rename(&app_key(&program.to_string_lossy(), None), &app);
+        }
+    }
+    Installed {
+        apps: Arc::new(apps),
+        identities: Arc::new(identities),
+    }
+}
+
+/// The name and the program of an app. Nobody could tell apart two with the same.
+fn look(app: &PinnedApp) -> (String, String) {
+    let name = app.display_name.trim().to_lowercase();
+    (name, app_key(&app.exe_path, app.aumid.as_deref()))
+}
+
+fn is_double(a: &PinnedApp, b: &PinnedApp) -> bool {
+    look(a) == look(b)
 }
 
 /// Lists every app once, sorted by name. The first of several alike wins.
 fn tidy(mut apps: Vec<PinnedApp>) -> Vec<PinnedApp> {
-    let (mut ids, mut programs) = (HashSet::new(), HashSet::new());
+    let (mut ids, mut looks) = (HashSet::new(), HashSet::new());
     apps.retain(|app| {
-        let name = app.display_name.trim().to_lowercase();
-        let program = app_key(&app.exe_path, app.aumid.as_deref());
-        !name.is_empty() && ids.insert(app.id.clone()) && programs.insert((name, program))
+        let look = look(app);
+        !look.0.is_empty() && ids.insert(app.id.clone()) && looks.insert(look)
     });
     apps.sort_by_cached_key(|app| (app.display_name.to_lowercase(), app.id.clone()));
     apps
@@ -110,19 +231,46 @@ fn shown_name(path: &Path) -> Option<String> {
     name.or_else(|| Some(path.file_stem()?.to_str()?.to_owned()))
 }
 
-fn shortcut_app(path: &Path) -> Option<PinnedApp> {
-    let link = read_shortcut(path).ok()?;
+/// Whether Squirrel has installed the program behind a shortcut. It has an ID like
+/// `com.squirrel.Discord.Discord`, and its updater is beside it.
+fn is_squirrel(link: &Shortcut) -> bool {
+    let has_id = link.aumid.as_deref().is_some_and(|id| {
+        let id = id.to_lowercase();
+        id.starts_with("com.squirrel.")
+    });
+    let folder = Path::new(&link.target).parent();
+    has_id || folder.is_some_and(|folder| folder.join("Update.exe").is_file())
+}
+
+fn shortcut_app(path: &Path) -> Option<Listed> {
+    let mut link = read_shortcut(path).ok()?;
     let is_left_over = !link.target.is_empty() && !Path::new(&link.target).exists();
-    if is_left_over || !opens_app(&link.target, &link.arguments) {
+    let name = shown_name(path)?;
+    if is_left_over || !opens_app(&name, &link.target, &link.arguments) {
         return None;
     }
+    let is_explorer = |id: &str| id.eq_ignore_ascii_case(EXPLORER);
+    if link.target.is_empty() && link.aumid.as_deref().is_some_and(is_explorer) {
+        link.target = explorer_path();
+    }
+    let (aumid, is_squirrel) = (link.aumid.clone(), is_squirrel(&link));
     let file = path.to_str()?.to_owned();
-    let mut app = pin_from_shortcut(file.clone(), shown_name(path)?, link);
+    let mut app = pin_from_shortcut(file.clone(), name, link);
     if app.aumid.is_none() {
         // With its own icon and working directory, as from the Start Menu.
         app.launch_path = Some(file);
     }
-    Some(app)
+    Some(Listed {
+        app,
+        aumid,
+        is_squirrel,
+    })
+}
+
+/// File Explorer itself, which is in the folder of Windows.
+pub fn explorer_path() -> String {
+    let windows = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    format!("{windows}\\explorer.exe")
 }
 
 /// The Start Menu of all users comes first: programs put their own shortcuts there. Most
@@ -189,25 +337,28 @@ fn known_state(fingerprint: Option<u64>, is_complete: bool) -> Option<u64> {
 ///
 /// # Safety
 /// COM is initialized on this thread.
-unsafe fn packaged_app(item: &IShellItem) -> Option<PinnedApp> {
+unsafe fn packaged_app(item: &IShellItem) -> Option<Listed> {
     let name = |form| {
         let name = item.GetDisplayName(form).ok();
         name.map(|name| take_shell_string(name))
     };
     // Only the ID of a packaged app has the form `family!app`.
     let id = name(SIGDN_PARENTRELATIVEPARSING).filter(|id| id.contains('!'))?;
-    Some(PinnedApp {
-        id: app_key("", Some(&id)),
-        exe_path: String::new(),
+    Some(Listed {
+        app: PinnedApp {
+            id: app_key("", Some(&id)),
+            aumid: Some(id.clone()),
+            display_name: name(SIGDN_NORMALDISPLAY)?,
+            ..PinnedApp::default()
+        },
         aumid: Some(id),
-        display_name: name(SIGDN_NORMALDISPLAY)?,
-        launch_path: None,
+        is_squirrel: false,
     })
 }
 
 /// Adds the packaged apps. The same folder lists shortcuts, too, but without
 /// what is needed to group their windows with them.
-fn packaged_apps(signal: &Signal, apps: &mut Vec<PinnedApp>) -> Result<()> {
+fn packaged_apps(signal: &Signal, apps: &mut Vec<Listed>) -> Result<()> {
     // SAFETY: COM is initialized on this thread. The array has room for one item,
     // and all strings are owned.
     unsafe {
@@ -227,7 +378,7 @@ fn packaged_apps(signal: &Signal, apps: &mut Vec<PinnedApp>) -> Result<()> {
 }
 
 /// All apps, and whether the list has no gaps. `None` if the thread has to end.
-fn scan(shortcuts: &[Found], signal: &Signal) -> Option<(Vec<PinnedApp>, bool)> {
+fn scan(shortcuts: &[Found], signal: &Signal) -> Option<(Installed, bool)> {
     let mut apps = Vec::new();
     let packaged = packaged_apps(signal, &mut apps);
     if let Err(error) = &packaged {
@@ -239,19 +390,19 @@ fn scan(shortcuts: &[Found], signal: &Signal) -> Option<(Vec<PinnedApp>, bool)> 
         }
         apps.extend(shortcut_app(path));
     }
-    (!signal.is_stopped()).then(|| (tidy(apps), packaged.is_ok()))
+    (!signal.is_stopped()).then(|| (arrange(apps, &starters()), packaged.is_ok()))
 }
 
 /// Lists the installed apps in the background.
 pub struct LauncherIndex {
-    board: Arc<Board<AppList>>,
+    board: Arc<Board<Installed>>,
     worker: Worker<()>,
 }
 
 impl LauncherIndex {
     /// Begins at once. `window` is told when there is a new list.
     pub fn start(window: Option<WindowId>) -> Self {
-        let board = Arc::new(Board::new(AppList::default(), window));
+        let board = Arc::new(Board::new(Installed::default(), window));
         let output = board.clone();
         let worker = Worker::start("launcher-index", move |requests| {
             // SAFETY: the pseudo handle of this thread is always valid.
@@ -265,9 +416,9 @@ impl LauncherIndex {
                 if now.is_some() && now == last {
                     continue;
                 }
-                if let Some((apps, is_complete)) = scan(&shortcuts, &requests.signal) {
-                    tracing::debug!(count = apps.len(), "listed the installed apps");
-                    output.write(|list| *list = Arc::new(apps));
+                if let Some((installed, is_complete)) = scan(&shortcuts, &requests.signal) {
+                    tracing::debug!(count = installed.apps.len(), "listed the installed apps");
+                    output.write(|list| *list = installed);
                     last = known_state(now, is_complete);
                 }
             }
@@ -282,7 +433,7 @@ impl LauncherIndex {
         self.worker.send(());
     }
 
-    pub fn apps(&self) -> AppList {
+    pub fn installed(&self) -> Installed {
         self.board.read()
     }
 
@@ -311,9 +462,11 @@ mod tests {
             ("Control Panel", "", ""),
             ("Old Projects", "D:\\Old Projects", ""),
             ("Node.js", "D:\\Work\\node.js", ""),
+            // An app with this name, which removes others.
             ("Uninstall Tool", "C:\\Tools\\UninstallTool.exe", ""),
+            ("Uninstaller Pro", "C:\\Tools\\pro.exe", ""),
         ] {
-            assert!(opens_app(target, arguments), "{name}");
+            assert!(opens_app(name, target, arguments), "{name}");
         }
         for (name, target, arguments) in [
             ("Documentation", "C:\\VLC\\Documentation.url", ""),
@@ -329,8 +482,16 @@ mod tests {
                 "/x {8985}",
             ),
             ("Zoom entfernen", "C:\\Zoom\\Installer.exe", "/uninstall"),
+            // Nothing but the name, or nothing but the folder.
+            (
+                "Uninstall Zoom Workplace",
+                "C:\\Zoom\\bin\\Installer.exe",
+                "",
+            ),
+            ("UNINSTALL App", "C:\\App\\setup.exe", ""),
+            ("Zoom", "C:\\Zoom\\Uninstall\\Installer.exe", ""),
         ] {
-            assert!(!opens_app(target, arguments), "{name}");
+            assert!(!opens_app(name, target, arguments), "{name}");
         }
     }
 
@@ -338,10 +499,172 @@ mod tests {
         PinnedApp {
             id: id.to_owned(),
             exe_path: exe.to_owned(),
-            aumid: None,
             display_name: name.to_owned(),
-            launch_path: None,
+            ..PinnedApp::default()
         }
+    }
+
+    /// A shortcut of the Start Menu, as `shortcut_app` finds it.
+    fn listed(name: &str, target: &str, arguments: &str, aumid: Option<&str>) -> Listed {
+        let link = Shortcut {
+            target: target.into(),
+            arguments: arguments.into(),
+            aumid: aumid.map(str::to_owned),
+        };
+        let is_squirrel = is_squirrel(&link);
+        let file = format!("C:\\Menu\\{name}.lnk");
+        let mut app = pin_from_shortcut(file.clone(), name.into(), link);
+        if app.aumid.is_none() {
+            app.launch_path = Some(file);
+        }
+        Listed {
+            app,
+            aumid: aumid.map(str::to_owned),
+            is_squirrel,
+        }
+    }
+
+    fn of(listed: Vec<Listed>) -> Installed {
+        arrange(listed, &[])
+    }
+
+    /// `calc.exe` has been nothing but a starter since the calculator is in the store.
+    #[test]
+    fn a_pinned_starter_becomes_the_app_that_it_opens() {
+        let aumid = "Maker.Calculator_1a!App";
+        let store = PinnedApp {
+            id: app_key("", Some(aumid)),
+            aumid: Some(aumid.into()),
+            display_name: "Calculator".into(),
+            ..PinnedApp::default()
+        };
+        let store = Listed {
+            app: store,
+            aumid: Some(aumid.into()),
+            is_squirrel: false,
+        };
+        let program = "C:\\Windows\\System32\\calc.exe";
+        let starters = [(PathBuf::from(program), aumid)];
+        let installed = arrange(vec![store], &starters);
+        let app = installed.identities.renamed(&app_key(program, None));
+        assert_eq!(app.unwrap().aumid.as_deref(), Some(aumid));
+        // Whoever has removed the app keeps the pin as it is.
+        let without = arrange(Vec::new(), &starters).identities;
+        assert_eq!(without.renamed(&app_key(program, None)), None);
+    }
+
+    #[test]
+    fn the_starters_of_this_pc_are_programs() {
+        let starters = starters();
+        assert!(!starters.is_empty(), "the calculator always has one");
+        assert!(starters.iter().all(|(program, _)| program.is_file()));
+    }
+
+    fn list(installed: &Installed) -> Vec<(&str, &str)> {
+        let apps = installed.apps.iter();
+        apps.map(|app| (&*app.display_name, &*app.id)).collect()
+    }
+
+    /// Chrome puts arguments into its shortcut, and has one for all users and one for this
+    /// one. A pinned Chrome that is running is known under its path.
+    #[test]
+    fn a_browser_is_listed_once_and_under_its_program() {
+        let chrome = "C:\\Chrome\\chrome.exe";
+        let installed = of(vec![
+            listed(
+                "Google Chrome",
+                chrome,
+                "--source=start-menu",
+                Some("Chrome"),
+            ),
+            listed("Google Chrome", chrome, "--remote-debugging-port=1", None),
+            listed(
+                "Work",
+                chrome,
+                "--profile-directory=W",
+                Some("Chrome.UserData.W"),
+            ),
+            listed(
+                "Radio",
+                "C:\\Chrome\\chrome_proxy.exe",
+                "--app-id=r",
+                Some("Chrome._crx_r"),
+            ),
+            listed("Page", "C:\\Chrome\\chrome_proxy.exe", "https://a.b", None),
+        ]);
+        let expected = [
+            ("Google Chrome", "c:\\chrome\\chrome.exe"),
+            ("Page", "c:\\menu\\page.lnk"),
+            ("Radio", "aumid:chrome._crx_r"),
+            ("Work", "aumid:chrome.userdata.w"),
+        ];
+        assert_eq!(list(&installed), expected);
+        let name = |id: &str| Some(&*installed.identities.get(id)?.display_name);
+        assert_eq!(name("chrome"), Some("Google Chrome"));
+        assert_eq!(name("Chrome._crx_r"), Some("Radio"));
+        // Pins from before know it under the ID of its shortcut, or under that itself.
+        for old in ["aumid:chrome", "c:\\menu\\google chrome.lnk"] {
+            let app = installed.identities.renamed(old).unwrap();
+            assert_eq!(app.id, "c:\\chrome\\chrome.exe");
+        }
+        assert_eq!(installed.identities.renamed("aumid:chrome._crx_r"), None);
+    }
+
+    /// Several apps with one program each keep what tells them apart.
+    #[test]
+    fn apps_that_share_a_program_keep_their_own_keys() {
+        let (starter, notes) = ("C:\\WPS\\launch.exe", "C:\\Office\\ONENOTE.EXE");
+        let installed = of(vec![
+            listed("WPS Sheets", starter, "/et", Some("Kingsoft.Office.ET")),
+            listed("WPS Slides", starter, "/wpp", Some("Kingsoft.Office.WPP")),
+            listed(
+                "OneNote",
+                notes,
+                "",
+                Some("Microsoft.Office.ONENOTE.EXE.15"),
+            ),
+            listed(
+                "Sticky Notes",
+                notes,
+                "/memory",
+                Some("Microsoft.Office.Memory"),
+            ),
+        ]);
+        let expected = [
+            ("OneNote", "c:\\office\\onenote.exe"),
+            ("Sticky Notes", "aumid:microsoft.office.memory"),
+            ("WPS Sheets", "aumid:kingsoft.office.et"),
+            ("WPS Slides", "aumid:kingsoft.office.wpp"),
+        ];
+        assert_eq!(list(&installed), expected);
+    }
+
+    /// WhatsApp was a program once, and is in the store now.
+    #[test]
+    fn what_squirrel_has_left_behind_makes_room_for_the_app_of_the_store() {
+        let store = Listed {
+            app: PinnedApp {
+                aumid: Some("Whats_x!App".into()),
+                ..app("aumid:whats_x!app", "WhatsApp", "")
+            },
+            aumid: Some("Whats_x!App".into()),
+            is_squirrel: false,
+        };
+        let old = |name: &str, id: &str| {
+            let target = format!("C:\\Local\\{name}\\{name}.exe");
+            listed(name, &target, "", Some(id))
+        };
+        let left_over = old("WhatsApp", "com.squirrel.WhatsApp.WhatsApp");
+        let discord = old("Discord", "com.squirrel.Discord.Discord");
+        let installed = of(vec![store.clone(), left_over.clone(), discord.clone()]);
+        let names: Vec<_> = list(&installed).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["Discord", "WhatsApp"]);
+        assert!(installed.apps[1].aumid.is_some(), "the one of the store");
+        // Without that, it is the only one. And two real apps may share a name.
+        let installed = of(vec![left_over, discord]);
+        assert_eq!(installed.apps.len(), 2);
+        let desktop = listed("WhatsApp", "C:\\Other\\WhatsApp.exe", "", None);
+        assert_eq!(of(vec![store, desktop]).apps.len(), 2);
     }
 
     #[test]
@@ -462,13 +785,13 @@ mod tests {
     #[test]
     fn the_apps_of_this_pc_are_found() {
         let index = LauncherIndex::start(None);
-        assert!(index.apps().is_empty(), "nobody waits for it");
+        assert!(index.installed().apps.is_empty(), "nobody waits for it");
         let start = Instant::now();
-        while index.apps().is_empty() {
+        while index.installed().apps.is_empty() {
             assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(20));
         }
-        let apps = index.apps();
+        let Installed { apps, identities } = index.installed();
         let settings = |app: &&PinnedApp| {
             let aumid = app.aumid.as_deref().unwrap_or_default();
             aumid.starts_with("windows.immersivecontrolpanel_")
@@ -486,9 +809,13 @@ mod tests {
         let mut packaged = Vec::new();
         packaged_apps(&Signal::default(), &mut packaged).unwrap();
         assert!(packaged.len() > 5);
-        for app in &packaged {
-            assert!(apps.contains(app), "{app:?}");
+        for item in &packaged {
+            assert!(apps.contains(&item.app), "{item:?}");
         }
+        // File Explorer is the one that is pinned at the first start.
+        let explorer = identities.get(EXPLORER).unwrap();
+        assert_eq!(explorer.id, app_key(&explorer_path(), None));
+        assert!(explorer.is_program() && !explorer.can_elevate());
     }
 
     #[test]

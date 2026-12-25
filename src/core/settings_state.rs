@@ -196,7 +196,7 @@ impl Switch {
             Self::Launcher => "Launcher button on the dock",
             Self::FileSearch => "Find files and folders",
             Self::Clipboard => "Clipboard history",
-            Self::AutoPaste => "Paste on click",
+            Self::AutoPaste => "Paste emoji and symbols at once",
             Self::WinKey => "Replace Windows key shortcuts",
             Self::AudioWave => "Liquid music wave",
             Self::HardwareOsd => "Show what the Fn keys change",
@@ -218,11 +218,12 @@ impl Switch {
             Self::Battery => Some("Opens Battery & Power. Hidden on a PC without a battery."),
             Self::Media => Some("Off by default, because Nusa has media controls."),
             Self::FileSearch => Some("On the desktop, in Downloads and in Documents."),
-            Self::Clipboard => {
-                Some("25 texts and 5 pictures, only in memory. Skips what is marked as private.")
-            }
+            Self::Clipboard => Some(
+                "Pinned texts, notes and pictures stay after restart; \
+                 unpinned history stays only in memory.",
+            ),
             Self::AutoPaste => {
-                Some("Pastes into the app in front. Off, what you choose is only copied.")
+                Some("For emoji, kaomoji and symbols. The Clipboard tab only copies.")
             }
             Self::WinKey => Some(
                 "Replaces Win, Win+S, Win+X, Win+P, Win+A and Win+V.\n\

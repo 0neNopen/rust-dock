@@ -166,6 +166,43 @@ Not tried on the real thing: `125%` and `150%` (there are pictures of the hub dr
   - **Image Clipboard Capture:** Support `CF_DIB` / `CF_DIBV5` screenshots/images (up to `5` images capped `<= 12 MB` total RAM, crisp preview thumbnails dropped on close, zero disk writes, strictly checking all 4 privacy formats BEFORE reading text or image!).
   - **1-Click Auto-Paste (`clipboard_auto_paste = true` default):** Selecting any clip/image/emoji/kaomoji/symbol copies it, closes the popover, ensures `behind_popover` has foreground focus if search input was active, and sends synthetic `Ctrl+V` (`SendInput`, `OWN_KEY`) — or copy-only when `clipboard_auto_paste = false`.
   - **Offline Emoji (Direct2D `D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT` + `Segoe UI Emoji`), Kaomoji & Symbols Tabs:** Instant search filter bar, category pills, session `Recent` emojis, keyboard navigation, and zero idle GPU/CPU when closed.
+---
+
+### Phase 3D — True PWA Identity, Safe `End task`, Split-Pane Launcher & Persistent Pinned Clips *(Completed & Shipped on `main` — `931/931` tests, `1.80 MiB` binary)*
+
+**Phase 3D status (Tasks 24–26): Completed & Shipped on `main` (`931/931` tests, `1.80 MiB` binary).** No new config key, no new crate. What was built differently from the text below, or decided on the way, and why:
+- **24, TikTok:** Its window belongs to the `msedge.exe` that was running before, and that process has no package identity. The relaunch properties of the window are empty. Only its AppUserModelID says that it is TikTok, so its name, its icon and its start come from the Start Menu, by that ID (`core/app_identity.rs`). A pin of it opens the window of TikTok after about `0.4 s`.
+- **24, profiles:** `Brave.UserData.Profile6` stays below the icon of Brave, because it is Brave itself with other bookmarks. Web apps never do. `Lynk.id` opens as an ordinary tab of Chrome on the test PC, so it is a part of Chrome there.
+- **24, doubles:** `Google Chrome` was there twice because a pin knew it by its path and the index by the ID of its shortcut. Pins now take over the key of the index. `calc.exe` and `notepad.exe` only start the apps of the Store, and count as these.
+- **24, `End task`:** More than the text asks for: `37` protected programs instead of `10`, checked when the menu opens and again right before each process ends. Of programs that run something else each time (`python.exe`, `cmd.exe`, `java.exe`, …), only the process with the window goes. An app that runs as administrator has no such entry, because it would do nothing.
+- **24, wheel and middle click:** The pill comes also with `show_hardware_osd = false`, because nothing else would show the new volume. Turning up ends a mute.
+- **25, results:** Six per group on `All`, with `4 more ›` at the end of the title. Without that, `Settings` would be far below twenty apps. Names in which the letters are only scattered show up when nothing else fits. The tab `Files` follows `launcher_search_files`.
+- **25, the way to the card:** The pointer crosses other rows on its way to a button of the card. These are not chosen as long as its direction leads to the card, or the card would show another app by then.
+- **25, menu:** Its glass is denser above the launcher (`MENU_DENSITY = 0.36`). In the first pictures, its text was hard to read above colored icons.
+- **25, `App settings`:** Opens the list of all apps (`ms-settings:appsfeatures`), as the text says, and not the page of the one app.
+- **26, selection:** A click on a row selects it, and so do the arrow keys. The three buttons also show up on the row below the pointer, so that copying takes one click.
+- **26, `Clear`:** The first click removes what has no pin. If there are pins, it asks `Clear pins?` in red, and only the second click takes them, with their files.
+- **26, limits:** Pins have their own (`100` texts, `20` pictures), so that they never push the history out, and the other way around.
+- **26, order on the disk:** A deletion goes before everything that is written. Once in an earlier version, a deleted picture was still there half a second after the click. Most likely it waited for the list to be written: while the test PC was busy, about one of `600` small writes took one to two seconds. Now the file is gone after `1–5 ms`.
+- **26, height:** The pane is as high as its rows need, but it never gets lower below a pointer that clicks. The first version did, and the second of two quick clicks on a cross hit another row.
+- **26, switched off:** `enable_clipboard_history = false` keeps the pins on the disk. The text does not say it, and deleting somebody's notes with a switch would be a bad surprise.
+- **A test from Phase 3C was unreliable:** The one about the memory of the driver after hundreds of emoji failed in about one of six runs, because it read the memory `2 ms` too early. It waits now, and still fails every time with the defect that it is for.
+
+Measured with the release build beside Nusa and the dock of the user (`1920×1200`, `100%`). Zero child processes and zero WebView2 at all times:
+
+| | Working Set | Private | CPU in 5 s | GPU memory |
+| :--- | :--- | :--- | :--- | :--- |
+| Idle | `2.9 MB` | `0.8 MB` | `0 ms` | `30.4 MB` |
+| Idle after a restart with pins | `2.2 MB` | `0.6 MB` | `0 ms` | `30.4 MB` |
+| Launcher with two columns | `52.7 MB` | `26.8 MB` | `0 ms` (once `359 ms` while icons load) | `43.9 MB` |
+| 6 s after the launcher | `0.3 MB` | `0.1 MB` | `0 ms` | `38.2 MB` |
+| Clipboard hub with pins from the disk | `23.9 MB` | `10.2 MB` | `0 ms` | `34.8 MB` |
+| 6 s after the hub | `0.3 MB` | `0.1 MB` | `0 ms` | `32.3 MB` |
+
+The memory of the GPU while idle is that of the dock itself. The rest after the launcher is a cache of the driver, which the build of Phase 3C has as well (`39.3 MB`).
+
+Not tried on the real thing: `End task` on a web app inside the browser of the user (a small program that plays a browser with a web app took its place), `Restart` and `Shut down` (only unit tests, nobody pressed them in a running dock), `Run as administrator` and `App settings` (only shown, never clicked), `125%` and `150%`, and a second display. Four of `55` exits of a test dock took more than half a second, one of them more than four. While one of them was watched, the whole PC stood still for moments, and the thread for icons, whose end has not changed since Phase 3C, took the longest. The taskbar comes back before that.
+
 - **Task 24 (Phase 3D) — True PWA / Store Web-App Identity, Safe `End task`, Full Dock Context Menu & Quick Ergonomics (`platform/win_tracker.rs`, `core/dock_state.rs`, `platform/icons.rs`, `platform/launcher_index.rs`, `ui/glass_menu.rs`, `ui/compositor.rs`, `main.rs`):**
   - Promote distinct window `PKEY_AppUserModel_ID` + `PKEY_AppUserModel_Relaunch*` properties so Store Edge PWAs (`TikTok`) and Brave/Chrome PWAs (`Gemini Notebook`, `Academic Hub`, `Lynk.id`, `Firefox Private Browsing`) never merge into or show the host browser's icon/launch target; activate `family!app` AUMIDs via `IApplicationActivationManager::ActivateApplication`; filter `Uninstall *` / `\uninstall\` shortcuts & deduplicate Start Menu entries.
   - Add `New window`, `Run as administrator` (desktop apps), `Open file location`, and 2-click red **`End task`** (native Win32 process/package termination including background processes, strictly blocking `explorer.exe`/`ApplicationFrameHost.exe`/`rust-dock.exe` and never killing a PWA's host browser) to dock app context menu + middle-click app icon = `New window`.

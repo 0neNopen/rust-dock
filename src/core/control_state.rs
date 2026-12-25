@@ -33,6 +33,36 @@ impl Volume {
     }
 }
 
+/// How much one notch of the wheel changes the volume, in percents.
+const PERCENTS_PER_NOTCH: f32 = 2.0;
+
+/// Turns the wheel of a mouse into steps of the volume. A touchpad sends small parts of a
+/// notch, which add up.
+#[derive(Debug, Default)]
+pub struct VolumeWheel {
+    /// Less than one percent, that had no effect yet.
+    rest: f32,
+}
+
+impl VolumeWheel {
+    /// Returns what has to be changed. Up is louder, and ends the silence of the mute
+    /// button. Down is no reason to hear something again.
+    pub fn turn(&mut self, volume: Volume, notches: f32) -> Option<Change> {
+        if self.rest * notches < 0.0 {
+            self.rest = 0.0; // The other way now.
+        }
+        self.rest += notches * PERCENTS_PER_NOTCH;
+        let percents = self.rest.trunc();
+        self.rest -= percents;
+        if percents == 0.0 || (volume.muted && percents < 0.0) {
+            return None;
+        }
+        let before = (volume.level * 100.0).round();
+        let after = (before + percents).clamp(0.0, 100.0);
+        (after != before || volume.muted).then_some(Change::Volume(after / 100.0))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Brightness {
     /// Windows has not answered yet.
@@ -208,6 +238,59 @@ mod tests {
         let is_silent = |level, muted| Volume { level, muted }.is_silent();
         assert!(is_silent(0.0, false) && is_silent(0.0, true) && is_silent(0.8, true));
         assert!(!is_silent(0.01, false) && !is_silent(1.0, false));
+    }
+
+    fn at(percent: f32, muted: bool) -> Volume {
+        let level = percent / 100.0;
+        Volume { level, muted }
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_is_two_percent_of_the_volume() {
+        let turn = |volume, notches| VolumeWheel::default().turn(volume, notches);
+        let level = |percent: f32| Some(Change::Volume(percent / 100.0));
+        assert_eq!(turn(at(40.0, false), 1.0), level(42.0));
+        assert_eq!(turn(at(40.0, false), -1.0), level(38.0));
+        assert_eq!(turn(at(36.02, false), 1.0), level(38.0), "whole percents");
+        assert_eq!(turn(at(40.0, false), 3.0), level(46.0), "several at once");
+        // The scale has two ends.
+        assert_eq!(turn(at(99.0, false), 1.0), level(100.0));
+        assert_eq!(turn(at(1.0, false), -5.0), level(0.0));
+        assert_eq!(turn(at(100.0, false), 1.0), None);
+        assert_eq!(turn(at(0.0, false), -1.0), None);
+    }
+
+    #[test]
+    fn louder_ends_the_silence_and_quieter_keeps_it() {
+        let turn = |volume, notches| VolumeWheel::default().turn(volume, notches);
+        assert_eq!(turn(at(40.0, true), 1.0), Some(Change::Volume(0.42)));
+        assert_eq!(turn(at(100.0, true), 1.0), Some(Change::Volume(1.0)));
+        assert_eq!(turn(at(40.0, true), -1.0), None);
+    }
+
+    #[test]
+    fn the_small_steps_of_a_touchpad_add_up() {
+        let mut wheel = VolumeWheel::default();
+        let mut volume = at(40.0, false);
+        let mut turn = |notches| {
+            let change = wheel.turn(volume, notches);
+            if let Some(Change::Volume(level)) = change {
+                volume.level = level;
+            }
+            (change.is_some(), (volume.level * 100.0).round())
+        };
+        for _ in 0..3 {
+            assert_eq!(turn(0.125), (false, 40.0));
+        }
+        assert_eq!(turn(0.125), (true, 41.0));
+        // Nothing is left over when the fingers turn back.
+        assert_eq!(turn(0.375), (false, 41.0));
+        assert_eq!(turn(-0.125), (false, 41.0));
+        for _ in 0..2 {
+            assert_eq!(turn(-0.125), (false, 41.0));
+        }
+        assert_eq!(turn(-0.125), (true, 40.0));
+        assert_eq!(turn(0.0), (false, 40.0));
     }
 
     fn system() -> SystemStatus {

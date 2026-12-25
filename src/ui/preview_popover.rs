@@ -388,6 +388,7 @@ impl PreviewPopover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::dock_state::Process;
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::popover::tests::place;
 
@@ -485,6 +486,7 @@ mod tests {
             id: 0,
             title: "Window".to_owned(),
             minimized: true,
+            process: Process::default(),
         };
         let place = place(96, 1000, 1.0);
         popover

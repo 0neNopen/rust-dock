@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::config::{Config, VisibilityMode};
 use crate::core::dock_state::Popover;
 use crate::core::drop_map::DropIntent;
+use crate::dock_store::PinnedApp;
 
 /// An `HWND` value, kept as an integer so that core code stays platform-free.
 pub type WindowId = isize;
@@ -40,6 +41,8 @@ pub enum Key {
     Tab,
     /// The same with Shift, to the page before.
     BackTab,
+    /// `Ctrl+C`.
+    Copy,
 }
 
 impl Key {
@@ -148,6 +151,7 @@ pub enum AppEvent {
     PointerDown(Surface, i32, i32),
     PointerUp(Surface, i32, i32),
     ContextMenu(Surface, i32, i32),
+    MiddleClick(Surface, i32, i32),
     CaptureLost,
     /// A mouse button went down anywhere (raw input, popover open only).
     GlobalMouseDown,
@@ -210,10 +214,7 @@ pub enum AppEvent {
 /// What a click on the dock should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
-    Launch {
-        path: String,
-        aumid: Option<String>,
-    },
+    Launch(PinnedApp),
     ToggleWindow(WindowId),
     OpenPreview(String),
     /// The pinned app at `from` was dropped at index `to`.
@@ -227,4 +228,6 @@ pub enum UiAction {
     Toggle(Popover),
     /// The same for the page about the battery, which is a part of the Control Center.
     ToggleBattery,
+    /// Switches the sound off, or on again.
+    ToggleMute,
 }

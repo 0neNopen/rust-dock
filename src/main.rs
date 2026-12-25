@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -21,21 +21,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use rust_dock::config::{self, Config, WebSearch};
+use rust_dock::core::app_actions::{self, AppAction};
 use rust_dock::core::calendar::LocalTime;
-use rust_dock::core::clipboard_state::{ClipId, ClipboardState};
+use rust_dock::core::clipboard_state::{ClipId, ClipImage, ClipKind, ClipboardState};
 use rust_dock::core::contrast::{surroundings, AutoInk, Film};
-use rust_dock::core::control_state::{Change, ControlState, Volume};
+use rust_dock::core::control_state::{Change, ControlState, Volume, VolumeWheel};
 use rust_dock::core::dock_state::{
     DockItem, DockPhase, DockState, DockTarget, Popover, RunningWindow, ICON_REST,
 };
 use rust_dock::core::drop_map::{DropIntent, DropMap};
+use rust_dock::core::end_task::plan as end_plan;
 use rust_dock::core::events::{
-    AppEvent, Key, Shortcut, Surface, TimerId, TrayCommand, UiAction, WinKey, WindowId,
+    AppEvent, Key, KeyPress, Shortcut, Surface, TimerId, TrayCommand, UiAction, WinKey, WindowId,
 };
 use rust_dock::core::geometry::{RectF, RectPx};
 use rust_dock::core::input_catalog::{self, Catalog};
 use rust_dock::core::mixer_state::{MixerChange, MixerState};
-use rust_dock::core::osd::{Notice, Notices, SHOWN_FOR};
+use rust_dock::core::osd::{Notice, Notices, Outcome};
 use rust_dock::core::power_state::{Battery, PowerState};
 use rust_dock::core::settings_state::Tab;
 use rust_dock::core::spectrum::{Ripple, Stage};
@@ -46,16 +48,18 @@ use rust_dock::platform::audio_wave::AudioWave;
 use rust_dock::platform::backdrop::{Backdrop, Look, Seen};
 use rust_dock::platform::bluetooth_devices::{self, BluetoothDevices, Devices};
 use rust_dock::platform::clipboard;
-use rust_dock::platform::clipboard_history::ClipboardWatch;
+use rust_dock::platform::clipboard_history::{self, ClipboardWatch};
+use rust_dock::platform::clipboard_store::ClipboardStore;
 use rust_dock::platform::clock;
 use rust_dock::platform::display_project::DisplaySwitch;
 use rust_dock::platform::drag_drop::{resolve_pin, DropRegistration};
+use rust_dock::platform::end_task;
 use rust_dock::platform::flyout;
 use rust_dock::platform::fullscreen::{foreground_kind, probe_foreground, ForegroundKind};
 use rust_dock::platform::hand_off::{self, HandOff, Press};
-use rust_dock::platform::hotkeys::{KeyWatch, Shortcuts, Watched};
+use rust_dock::platform::hotkeys::{self, KeyWatch, Shortcuts, Watched};
 use rust_dock::platform::icons::{IconRequest, IconWorker};
-use rust_dock::platform::launcher_index::{AppList, LauncherIndex};
+use rust_dock::platform::launcher_index::{explorer_path, Installed, LauncherIndex};
 use rust_dock::platform::local_files::{FileList, LocalFiles};
 use rust_dock::platform::media::{Media, MediaCommand, MediaWatch};
 use rust_dock::platform::open_with::open_with;
@@ -90,7 +94,7 @@ use rust_dock::ui::dock_layout::{
 use rust_dock::ui::eyedropper::Eyedropper;
 use rust_dock::ui::glass_menu::{self, app_menu, power_menu, GlassMenu};
 use rust_dock::ui::hud_osd::HudOsd;
-use rust_dock::ui::launcher_popover::{self, LauncherPopover, Reaction};
+use rust_dock::ui::launcher_popover::{self, LauncherPopover, Reaction, Subject};
 use rust_dock::ui::popover::{readable_scale, Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
 use rust_dock::ui::preview_popover::{PopoverHit, PreviewPopover};
 use rust_dock::ui::project_popover::{self, ProjectPopover};
@@ -226,6 +230,8 @@ struct App {
     backdrop: Option<Backdrop>,
     /// Only while the settings want a history of the clipboard.
     clipboard_watch: Option<ClipboardWatch>,
+    /// The same for what was pinned there, which is on the disk.
+    pins: Option<ClipboardStore>,
     /// Only while the user picks a color from the screen.
     eyedropper: Option<Eyedropper>,
     /// Only while the settings want the pill for the keys. Then Windows' own is hidden.
@@ -258,6 +264,8 @@ struct App {
     control_center: ControlCenter,
     calendar: CalendarPopover,
     menu: GlassMenu,
+    /// What `menu` is about, if it is open above the launcher.
+    item_menu: Option<Subject>,
     project: ProjectPopover,
     clipboard: ClipboardPopover,
     launcher: LauncherPopover,
@@ -282,14 +290,17 @@ struct App {
     hand_off: Option<HandOff>,
     state: DockState,
     controls: ControlState,
+    volume_wheel: VolumeWheel,
     /// The battery, and what `vitals` has found.
     power: PowerState,
     /// Keeps the user's own thresholds of Energy Saver.
     saver_file: PathBuf,
     /// What was changed elsewhere, and is worth showing.
     notices: Notices,
-    /// The texts that were copied. They are here, and nowhere else.
+    /// What was copied. Without a pin, it is here and nowhere else.
     copies: ClipboardState,
+    /// The picture that the user wants to copy as soon as it was read from its file.
+    awaited: Option<ClipId>,
     playing: Media,
     found: Found,
     /// The ink on the dock, on what is open above it, and on the pill for the keys. Each
@@ -312,7 +323,7 @@ struct App {
     /// Pictures of the dock that are left to draw, see `AFTER_SHADOW`.
     encores: u8,
     /// What the launcher index has found.
-    installed: AppList,
+    installed: Installed,
     files: FileList,
     island: IslandContent,
     layout: DockLayoutSnapshot,
@@ -400,6 +411,7 @@ impl App {
             wave: None,
             backdrop: None,
             clipboard_watch: None,
+            pins: None,
             eyedropper: None,
             _power_watch: power_watch,
             launcher_index,
@@ -423,6 +435,7 @@ impl App {
             control_center,
             calendar,
             menu,
+            item_menu: None,
             project,
             clipboard,
             launcher,
@@ -439,10 +452,12 @@ impl App {
                 clock: DockClock::default(),
             },
             controls,
+            volume_wheel: VolumeWheel::default(),
             power,
             saver_file: config_path.with_file_name("energy-saver.toml"),
             notices: Notices::default(),
             copies: ClipboardState::default(),
+            awaited: None,
             playing: Media::default(),
             found: Found::default(),
             ink: AutoInk::default(),
@@ -457,7 +472,7 @@ impl App {
             last_wave: Instant::now(),
             display_is_on: true,
             encores: 0,
-            installed: AppList::default(),
+            installed: Installed::default(),
             files: FileList::default(),
             saved: config.clone(),
             config,
@@ -552,10 +567,11 @@ impl App {
             self.preview.window(),
             self.control_center.window(),
             self.calendar.window(),
-            self.menu.window(),
             self.project.window(),
             self.clipboard.window(),
             self.launcher.window(),
+            // Last, because it may open above the launcher.
+            self.menu.window(),
         ]
     }
 
@@ -609,6 +625,7 @@ impl App {
             Some(Popover::ControlCenter | Popover::Calendar | Popover::Launcher) => Watched::Escape,
             Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => Watched::Menu,
             Some(Popover::Clipboard) if self.clipboard.window().has_focus() => Watched::Nothing,
+            Some(Popover::Clipboard) if self.clipboard.shows_clips() => Watched::Clips,
             Some(Popover::Clipboard) => Watched::Hub,
         };
         self.keys.sync(window, keys);
@@ -863,7 +880,13 @@ impl App {
                 self.control_center.render(&mut self.renderer, &content)
             }
             Some(Popover::Calendar) => self.calendar.render(&mut self.renderer),
-            Some(Popover::Launcher) => self.launcher.render(&mut self.renderer),
+            Some(Popover::Launcher) => {
+                let launcher = self.launcher.render(&mut self.renderer);
+                launcher.and_then(|()| match self.item_menu {
+                    Some(_) => self.menu.render(&mut self.renderer),
+                    None => Ok(()),
+                })
+            }
             Some(Popover::PowerMenu | Popover::AppMenu(_)) => self.menu.render(&mut self.renderer),
             Some(Popover::Project) => self.project.render(&mut self.renderer),
             Some(Popover::Clipboard) => self.clipboard.render(&mut self.renderer, &self.copies),
@@ -954,23 +977,14 @@ impl App {
 
     /// Asks for what the dock and the launcher have to show, but do not have yet.
     fn request_icons(&mut self) {
-        let size = self.launcher.icon_pixels();
-        let listed = self.launcher.missing_icons(&self.renderer).into_iter();
-        let listed = listed.map(|app| IconRequest {
-            path: app.launch_target().to_owned(),
-            key: app.id,
-            aumid: app.aumid,
-            size,
-        });
+        let listed = self.launcher.missing_icons(&self.renderer);
         let items = self.state.items().iter();
         let missing = items.filter(|item| {
-            !self.renderer.has_icon(&item.key) || self.outdated_icons.contains(&item.key)
+            !self.renderer.has_icon(item.key()) || self.outdated_icons.contains(item.key())
         });
-        let on_dock = missing.map(|item| IconRequest {
-            key: item.key.clone(),
-            path: item.launch_path.clone(),
-            aumid: item.aumid.clone(),
-            size: self.icon_pixels,
+        let on_dock = missing.map(|item| {
+            let window = item.windows.first().map(|window| window.id);
+            IconRequest::new(&item.app, window, self.icon_pixels)
         });
         let playing = self.found.sounds.sounds().apps.iter();
         let playing = playing.filter_map(|app| app.icon.as_ref());
@@ -979,6 +993,8 @@ impl App {
             key: icon.key.clone(),
             path: icon.path.clone(),
             aumid: icon.aumid.clone(),
+            icon: None,
+            window: None,
             size: self.icon_pixels,
         });
         // The last one is served first: the dock, and then what is open above it from
@@ -1070,7 +1086,7 @@ impl App {
         let icon_pixels = icon_pixels(&self.frame, &self.monitor);
         if std::mem::replace(&mut self.icon_pixels, icon_pixels) != icon_pixels {
             let items = self.state.items().iter();
-            self.outdated_icons = items.map(|item| item.key.clone()).collect();
+            self.outdated_icons = items.map(|item| item.app.id.clone()).collect();
             self.forget_icons();
         }
         self.reconcile();
@@ -1147,16 +1163,26 @@ impl App {
     }
 
     /// Hears of what is copied only as long as the user wants a history of it. Without
-    /// one, nothing of it is left.
+    /// one, nothing of it is left, except for the pins on the disk.
     fn sync_clipboard_watch(&mut self) {
         let is_wanted = self.config.enable_clipboard_history;
         if !is_wanted {
             self.clipboard_watch = None;
+            self.pins = None;
+            self.awaited = None;
             self.copies.forget();
             if self.state.popover() == Some(&Popover::Clipboard) {
                 self.close_popover();
             }
-        } else if self.clipboard_watch.is_none() {
+            return;
+        }
+        if self.pins.is_none() {
+            let list = self.config_path.with_file_name("clipboard_pins.json");
+            let window = window_id(self.window.hwnd());
+            let (pins, copies) = ClipboardStore::open(list, Some(window));
+            (self.pins, self.copies) = (Some(pins), copies);
+        }
+        if self.clipboard_watch.is_none() {
             self.clipboard_watch = ClipboardWatch::start(self.window.hwnd())
                 .map_err(|error| tracing::error!(%error, "no history of the clipboard"))
                 .ok();
@@ -1424,9 +1450,14 @@ impl App {
                 bounds.height() as f32 / dpi,
             )
         });
-        if let Err(error) = self.osd.show(&self.renderer, &place, open, notice) {
+        if let Err(error) = self.osd.show(&mut self.renderer, &place, open, notice) {
             self.osd.hide();
             return self.recover_from(&error);
+        }
+        // It would show from below the pill.
+        if self.state.tooltip().is_some() {
+            self.state.end_label();
+            self.dirty = true;
         }
         let pill = self.osd.window();
         if !pill.is_open() {
@@ -1434,7 +1465,7 @@ impl App {
             self.osd_ink.start(self.ink.is_dark());
         }
         self.window
-            .start_timer(TimerId::HideOsd, SHOWN_FOR.as_millis() as u32);
+            .start_timer(TimerId::HideOsd, notice.shown_for().as_millis() as u32);
         self.render_osd();
     }
 
@@ -1587,10 +1618,11 @@ impl App {
                     self.render_popover();
                 }
             }
+            // What the menu is about stays marked.
+            AppEvent::PointerMove(Surface::Launcher, ..) if self.item_menu.is_some() => {}
             AppEvent::PointerMove(Surface::Launcher, x, y) => {
-                if self.launcher.moved(x, y) {
-                    self.render_popover();
-                }
+                let is_new = self.launcher.moved(x, y);
+                self.launcher_used(Reaction::of(is_new));
             }
             AppEvent::PointerLeave(Surface::Dock) => self.dock_pointer_left(),
             AppEvent::PointerLeave(Surface::Popover) => {
@@ -1624,7 +1656,11 @@ impl App {
                 }
             }
             // The selection stays, for the keys.
-            AppEvent::PointerLeave(Surface::Launcher) => {}
+            AppEvent::PointerLeave(Surface::Launcher) => {
+                if self.launcher.left() {
+                    self.render_popover();
+                }
+            }
             AppEvent::PointerMove(Surface::Eyedropper, x, y) => {
                 if let Some(eyedropper) = &mut self.eyedropper {
                     self.loupe_dirty |= eyedropper.moved(x, y);
@@ -1683,8 +1719,11 @@ impl App {
                 self.clipboard.press(x, y);
                 self.render_popover();
             }
+            // As with every menu, the first click beside it only closes it.
             AppEvent::PointerDown(Surface::Launcher, x, y) => {
-                self.launcher.press(x, y);
+                if self.close_item_menu().is_none() {
+                    self.launcher.press(x, y);
+                }
                 self.render_popover();
             }
             AppEvent::PointerUp(Surface::Dock, x, y) => {
@@ -1722,12 +1761,16 @@ impl App {
                 self.project_used(chosen);
             }
             AppEvent::PointerUp(Surface::Clipboard, x, y) => {
-                let chosen = self.clipboard.release(&mut self.renderer, x, y);
+                let (renderer, copies) = (&mut self.renderer, &self.copies);
+                let chosen = self.clipboard.release(renderer, x, y, copies);
                 self.clipboard_used(chosen);
             }
             AppEvent::PointerUp(Surface::Launcher, x, y) => {
                 let chosen = self.launcher.release(x, y);
-                self.launcher_used(chosen.map_or(Reaction::Changed, Reaction::Use));
+                self.launcher_used(match chosen {
+                    Some((action, choice)) => Reaction::Use(action, choice),
+                    None => Reaction::Changed,
+                });
             }
             AppEvent::ContextMenu(Surface::Dock, x, y) => {
                 let (x, y) = self.to_dips(x, y);
@@ -1737,7 +1780,21 @@ impl App {
                     None => self.close_popover(),
                 }
             }
-            AppEvent::PointerDown(Surface::Popover, ..) | AppEvent::ContextMenu(..) => {}
+            AppEvent::ContextMenu(Surface::Launcher, x, y) => {
+                let subject = self.launcher.subject(Some((x, y)));
+                self.open_item_menu(subject);
+            }
+            AppEvent::MiddleClick(Surface::Dock, x, y) => {
+                let (x, y) = self.to_dips(x, y);
+                let target = self.layout.hit_test(x, y);
+                let action = target.and_then(|target| self.state.middle_click_action(target));
+                if let Some(action) = action {
+                    self.perform(action);
+                }
+            }
+            AppEvent::PointerDown(Surface::Popover, ..)
+            | AppEvent::ContextMenu(..)
+            | AppEvent::MiddleClick(..) => {}
             // The dock may have it back already.
             AppEvent::CaptureLost if self.window.has_pointer() => {}
             AppEvent::CaptureLost => {
@@ -1855,9 +1912,9 @@ impl App {
                 }
             }
             AppEvent::ClipboardChanged => {
+                let room = self.thumbnail_room();
                 if let Some(watch) = &self.clipboard_watch {
-                    let scale = readable_scale(self.layout.scale) * self.monitor.dpi_scale();
-                    watch.changed(clipboard_popover::thumbnail_room(scale));
+                    watch.changed(room);
                 }
             }
             AppEvent::PixelsSeen => self.pixels_seen(),
@@ -1873,7 +1930,7 @@ impl App {
             }
             AppEvent::TimeChanged => self.sync_clock(),
             AppEvent::Key(Key::Escape) if self.eyedropper.is_some() => self.stop_eyedropper(),
-            AppEvent::Key(Key::Escape) => self.close_popover(),
+            AppEvent::Key(Key::Escape) => self.step_back(),
             AppEvent::Key(Key::Backspace) => self.turn_to(ControlView::Main),
             AppEvent::Key(key) if self.project.window().is_open() => {
                 let chosen = self.project.key(key);
@@ -1954,13 +2011,14 @@ impl App {
                 self.control_center.key_up();
             }
             AppEvent::Typed(Surface::Clipboard, c) => {
-                if self.clipboard.typed(c) {
+                if self.clipboard.typed(c, &self.copies) {
                     self.render_popover();
                 }
             }
             AppEvent::KeyDown(Surface::Clipboard, press) => {
-                match self.clipboard.edit(&mut self.renderer, press) {
-                    Some(Key::Escape) => self.close_popover(),
+                let (renderer, copies) = (&mut self.renderer, &self.copies);
+                match self.clipboard.edit(renderer, press, copies) {
+                    Some(Key::Escape) => self.step_back(),
                     Some(key) => self.clipboard_key(key),
                     None => self.render_popover(),
                 }
@@ -1970,10 +2028,13 @@ impl App {
                 self.launcher_used(Reaction::of(is_new));
             }
             AppEvent::KeyDown(_, press) => {
-                let reaction = self.launcher.key(press);
-                self.launcher_used(reaction);
+                if !self.item_menu_key(press) {
+                    let reaction = self.launcher.key(press);
+                    self.launcher_used(reaction);
+                }
             }
             AppEvent::Wheel(Surface::Launcher, notches) => {
+                self.close_item_menu(); // What it is about moves away.
                 let is_new = self.launcher.wheel(notches);
                 self.launcher_used(Reaction::of(is_new));
             }
@@ -1985,6 +2046,11 @@ impl App {
             AppEvent::Wheel(Surface::ControlCenter, notches) => {
                 let is_new = self.control_center.wheel(notches);
                 self.control_center_used(is_new, None);
+            }
+            AppEvent::Wheel(Surface::Dock, notches) => {
+                if self.state.hovered() == Some(DockTarget::Controls) {
+                    self.turn_volume(notches);
+                }
             }
             AppEvent::Wheel(..) => {}
             AppEvent::Deactivated(surface) => {
@@ -2008,7 +2074,7 @@ impl App {
             TimerId::PreviewIntent => {
                 let hovered = self.state.hovered().filter(|_| !self.state.is_pressed());
                 if let Some(DockTarget::App(index)) = hovered {
-                    let key = self.state.items()[index].key.clone();
+                    let key = self.state.items()[index].app.id.clone();
                     self.open_preview(&key);
                 }
             }
@@ -2129,7 +2195,7 @@ impl App {
         let has_windows = |index: usize| !self.state.items()[index].windows.is_empty();
         let key = match target {
             DockTarget::App(index) if has_windows(index) => {
-                Some(self.state.items()[index].key.clone())
+                Some(self.state.items()[index].app.id.clone())
             }
             _ => None,
         };
@@ -2233,8 +2299,13 @@ impl App {
             self.calendar.hide();
             self.popover_was_closed();
         }
-        let is_menu = matches!(popover, Some(Popover::PowerMenu | Popover::AppMenu(_)));
+        let is_menu = match popover {
+            Some(Popover::PowerMenu | Popover::AppMenu(_)) => true,
+            Some(Popover::Launcher) => self.item_menu.is_some(),
+            _ => false,
+        };
         if !is_menu && self.menu.window().has_gpu_resources() {
+            self.item_menu = None;
             self.menu.hide();
             self.popover_was_closed();
         }
@@ -2287,6 +2358,12 @@ impl App {
             }
             Some(popover @ Popover::Clipboard) => {
                 let place = self.popover_place(&popover, self.viewport().0 / 2.0);
+                let room = self.thumbnail_room();
+                if let Some(pins) = &mut self.pins {
+                    if !self.clipboard.window().is_open() {
+                        pins.show_all(&self.copies, room);
+                    }
+                }
                 let renderer = &mut self.renderer;
                 self.clipboard.show(renderer, &place, &self.copies)
             }
@@ -2331,8 +2408,13 @@ impl App {
         let popover = Popover::Preview(key.to_owned());
         let place = self.popover_place(&popover, self.rest_centers()[index]);
         let item = &self.state.items()[index];
-        self.preview
-            .show(&self.renderer, &place, &item.key, &item.name, &item.windows)
+        self.preview.show(
+            &self.renderer,
+            &place,
+            item.key(),
+            item.name(),
+            &item.windows,
+        )
     }
 
     fn preview_clicked(&mut self, x: i32, y: i32) {
@@ -2513,6 +2595,7 @@ impl App {
             self.render_popover();
         }
         self.receive_copies();
+        self.receive_pins();
         if let Some(displays) = &self.displays {
             if self.project.update(displays.read()) {
                 self.close_popover();
@@ -2520,20 +2603,35 @@ impl App {
                 self.render_popover();
             }
         }
-        let installed = self.launcher_index.apps();
+        let installed = self.launcher_index.installed();
         let files = self.local_files.as_ref().map(LocalFiles::files);
         let files = files.unwrap_or_default();
-        let has_new_apps = !Arc::ptr_eq(&installed, &self.installed);
+        let has_new_apps = !Arc::ptr_eq(&installed.apps, &self.installed.apps);
+        let has_new_files = files != self.files;
+        self.files = files;
         if has_new_apps {
             // Listing them leaves a lot of the shell behind.
             self.trim_soon();
+            self.apps_listed(installed);
         }
-        if has_new_apps || files != self.files {
-            (self.installed, self.files) = (installed, files);
-            if self.launcher.window().is_open() {
-                self.sync_popover();
+        if (has_new_apps || has_new_files) && self.launcher.window().is_open() {
+            self.sync_popover();
+        }
+    }
+
+    /// There is a new list of what is installed. It says as well which app the window of a
+    /// web app belongs to.
+    fn apps_listed(&mut self, installed: Installed) {
+        self.tracker.set_installed(installed.identities.clone());
+        if self.store.adopt(&installed.identities) {
+            if let Err(error) = self.store.save() {
+                tracing::error!(%error, "cannot save dock.json");
             }
+            self.reconcile();
         }
+        self.installed = installed;
+        self.refresh_windows(false);
+        self.dirty = true;
     }
 
     fn sync_island(&mut self) {
@@ -2610,7 +2708,7 @@ impl App {
     fn toggle_battery(&mut self) {
         if !self.config.enable_control_center {
             self.close_popover();
-            return win_tracker::launch_app(POWER_SETTINGS, None);
+            return win_tracker::open(POWER_SETTINGS);
         }
         let (page, first) = (ControlView::Battery, ControlView::Main);
         if self.control_center.window().is_open() && self.control_center.view() != page {
@@ -2772,7 +2870,7 @@ impl App {
         }
         // Everything else happens outside of the Control Center.
         self.close_popover();
-        let open = |target| win_tracker::launch_app(target, None);
+        let open = win_tracker::open;
         match control {
             Control::Screenshot => open("ms-screenclip:"),
             // For example with an account. Windows asks for it there.
@@ -2945,7 +3043,7 @@ impl App {
             config::ensure_exists(&self.config_path),
             self.config_path.parent(),
         ) {
-            (Ok(()), Some(folder)) => win_tracker::launch_app(&folder.to_string_lossy(), None),
+            (Ok(()), Some(folder)) => win_tracker::open(&folder.to_string_lossy()),
             (Ok(()), None) => {}
             (Err(error), _) => tracing::error!(%error, "cannot create config.toml"),
         }
@@ -2977,7 +3075,7 @@ impl App {
             &self.renderer,
             &place,
             self.store.pinned(),
-            self.installed.clone(),
+            self.installed.apps.clone(),
             self.config
                 .launcher_search_files
                 .then(|| self.files.clone()),
@@ -3014,29 +3112,24 @@ impl App {
                 self.render_popover();
             }
             Reaction::Close => self.close_popover(),
-            Reaction::Use(choice) => {
-                self.use_choice(choice);
-                self.close_popover();
+            Reaction::Menu => {
+                let subject = self.launcher.subject(None);
+                self.open_item_menu(subject);
             }
+            Reaction::Use(action, choice) => self.use_found(action, choice),
         }
     }
 
     fn use_choice(&mut self, choice: launcher_popover::Choice) {
         use launcher_popover::Choice;
         match choice {
-            Choice::Launch(app) => {
-                win_tracker::launch_app(app.launch_target(), app.aumid.as_deref());
-            }
+            Choice::Launch(app) => win_tracker::launch_app(&app),
             Choice::System(entry) => self.use_system_entry(entry),
-            Choice::OpenFile(path) => win_tracker::launch_app(&path.to_string_lossy(), None),
-            Choice::Copy(result) => {
-                if let Err(error) = clipboard::set_text(self.window.hwnd(), &result) {
-                    tracing::warn!(%error, "cannot copy the result");
-                }
-            }
+            Choice::OpenFile(path) => win_tracker::open(&path.to_string_lossy()),
+            Choice::Copy(result) => self.copy(&result),
             Choice::SearchWeb(query) => {
                 if let Some(url) = self.config.launcher_web_search.url(&query) {
-                    win_tracker::launch_app(&url, None);
+                    win_tracker::open(&url);
                 }
             }
         }
@@ -3044,9 +3137,7 @@ impl App {
 
     fn use_system_entry(&mut self, entry: &'static SystemEntry) {
         match &entry.action {
-            Action::Page(target) | Action::Tool(target, "") => {
-                win_tracker::launch_app(target, None);
-            }
+            Action::Page(target) | Action::Tool(target, "") => win_tracker::open(target),
             Action::Tool(program, arguments) => {
                 win_tracker::launch_program(std::slice::from_ref(program), arguments, false);
             }
@@ -3068,8 +3159,8 @@ impl App {
                     return Ok(());
                 };
                 let item = &self.state.items()[index];
-                let entries = app_menu(item.pinned, item.windows.len());
-                (self.rest_centers()[index], entries)
+                let actions = app_actions::on_dock(item, may_end(item));
+                (self.rest_centers()[index], app_menu(&actions))
             }
             _ => {
                 let button = self.layout.launcher.unwrap_or(self.layout.pill);
@@ -3077,7 +3168,7 @@ impl App {
             }
         };
         let place = self.popover_place(menu, anchor_x);
-        self.menu.show(&self.renderer, &place, entries)
+        self.menu.show(&self.renderer, &place, None, entries)
     }
 
     /// The pointer or a key did something in the open menu.
@@ -3085,51 +3176,162 @@ impl App {
         let Some(command) = chosen else {
             return self.render_popover();
         };
+        if let Some(subject) = self.close_item_menu() {
+            if let glass_menu::Command::App(action) = command {
+                self.use_found(action, subject.choice);
+            }
+            return;
+        }
         let app = match self.state.popover() {
             Some(Popover::AppMenu(key)) => self.state.index_of(key),
             _ => None,
         };
         let app = app.map(|index| self.state.items()[index].clone());
         self.close_popover();
-        match app {
-            Some(app) => self.run_app_command(command, app),
-            None => self.run_power_command(command),
+        match (command, app) {
+            (glass_menu::Command::App(action), Some(app)) => self.use_app(action, app),
+            _ => self.run_power_command(command),
         }
     }
 
-    fn run_app_command(&mut self, command: glass_menu::Command, app: DockItem) {
-        use glass_menu::Command;
-        match command {
-            Command::Launch => win_tracker::launch_app(&app.launch_path, app.aumid.as_deref()),
-            Command::TogglePin => {
-                let changed = if app.pinned {
-                    self.store.unpin(&app.key)
-                } else {
-                    self.store.pin(PinnedApp {
-                        id: app.key,
-                        // Only running apps can be pinned here.
-                        exe_path: app.launch_path,
-                        aumid: app.aumid,
-                        display_name: app.name,
-                        launch_path: None,
-                    })
-                };
-                if changed {
-                    self.save_pins();
+    /// Opens the menu of something in the launcher, which stays open below it and keeps the
+    /// focus. Without anything, it only closes the one that is open.
+    fn open_item_menu(&mut self, subject: Option<Subject>) {
+        self.close_item_menu();
+        let Some(subject) = subject else {
+            return;
+        };
+        let place = self.popover_place(&Popover::Launcher, 0.0);
+        let entries = app_menu(&subject.actions);
+        let corner = Some(subject.corner);
+        let shown = self.menu.show(&self.renderer, &place, corner, entries);
+        self.item_menu = Some(subject);
+        if let Err(error) = shown {
+            self.close_popover();
+            return self.recover_from(&error);
+        }
+        self.render_popover();
+    }
+
+    /// Returns what the menu was about.
+    fn close_item_menu(&mut self) -> Option<Subject> {
+        let subject = self.item_menu.take()?;
+        self.menu.hide();
+        self.render_popover();
+        Some(subject)
+    }
+
+    /// The launcher has the focus, so it gets the keys of the menu that is open above it.
+    /// Returns whether the menu has used one. Every other key closes it first.
+    fn item_menu_key(&mut self, press: KeyPress) -> bool {
+        if self.item_menu.is_none() || hotkeys::is_modifier(press) {
+            return self.item_menu.is_some();
+        }
+        match hotkeys::key_of(press) {
+            Some(Key::Escape) => {
+                self.close_item_menu();
+            }
+            // Whoever holds Enter has not read what the line asks.
+            Some(Key::Enter) if press.is_repeated => {}
+            Some(key) if key == Key::Enter || key.is_arrow() => {
+                let chosen = self.menu.key(key);
+                self.menu_used(chosen);
+            }
+            _ => {
+                self.close_item_menu();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Does something with what the launcher has found.
+    fn use_found(&mut self, action: AppAction, found: launcher_popover::Choice) {
+        use launcher_popover::Choice;
+        if let (AppAction::Pin | AppAction::Unpin, Choice::Launch(app)) = (action, &found) {
+            // The launcher stays open, and shows at once that it has worked.
+            self.set_pinned(app, action == AppAction::Pin);
+            return self.sync_popover();
+        }
+        match (action, found) {
+            (action, choice) if action.is_main() => self.use_choice(choice),
+            (action, Choice::Launch(app)) => self.use_installed(action, &app),
+            (AppAction::RunAsAdmin, Choice::System(entry)) => {
+                if let Some(file) = entry.action.elevated() {
+                    win_tracker::open_as_admin(file);
                 }
             }
-            Command::CloseWindows => {
-                let windows = app.windows.iter();
+            (AppAction::ShowInFolder, Choice::OpenFile(path)) => {
+                win_tracker::show_in_folder(&path.to_string_lossy());
+            }
+            (AppAction::CopyPath, Choice::OpenFile(path)) => self.copy(&path.to_string_lossy()),
+            _ => {}
+        }
+        self.close_popover();
+    }
+
+    /// Copies a text of the dock itself, and says so.
+    fn copy(&mut self, text: &str) {
+        let copied = clipboard::set_text(self.window.hwnd(), text);
+        if let Err(error) = &copied {
+            tracing::warn!(%error, "cannot copy a text");
+        }
+        self.show_notice(Notice::Clip(if copied.is_ok() {
+            Outcome::Copied
+        } else {
+            Outcome::Busy
+        }));
+    }
+
+    /// Does what the menu of an app on the dock offers.
+    fn use_app(&mut self, action: AppAction, item: DockItem) {
+        match action {
+            AppAction::CloseWindows(_) => {
+                let windows = item.windows.iter();
                 windows.for_each(|window| win_tracker::close_window(window.id));
             }
+            // The menu has asked twice. What must not be ended was never offered, and is
+            // refused here once more.
+            AppAction::EndTask => {
+                if let Some(plan) = end_plan(&item.windows) {
+                    end_task::end(plan);
+                }
+            }
+            _ => self.use_installed(action, &item.app),
+        }
+    }
+
+    /// Does what works with every app, whether it runs or not.
+    fn use_installed(&mut self, action: AppAction, app: &PinnedApp) {
+        match action {
+            AppAction::Open | AppAction::NewWindow => win_tracker::launch_app(app),
+            AppAction::RunAsAdmin if app.can_elevate() => win_tracker::launch_as_admin(app),
+            AppAction::ShowInFolder => {
+                if let Some(file) = app.location() {
+                    win_tracker::show_in_folder(file);
+                }
+            }
+            AppAction::AppSettings => win_tracker::open(app_actions::APP_SETTINGS),
+            AppAction::Pin | AppAction::Unpin => self.set_pinned(app, action == AppAction::Pin),
             _ => {}
+        }
+    }
+
+    fn set_pinned(&mut self, app: &PinnedApp, is_pinned: bool) {
+        let has_changed = if is_pinned {
+            self.store.pin(app.clone())
+        } else {
+            self.store.unpin(&app.id)
+        };
+        if has_changed {
+            self.save_pins();
         }
     }
 
     fn run_power_command(&mut self, command: glass_menu::Command) {
         use glass_menu::Command;
         match command {
-            Command::Open(target) => win_tracker::launch_app(target, None),
+            Command::Open(target) => win_tracker::open(target),
             Command::Terminal { as_admin } => {
                 win_tracker::launch_program(&["wt.exe", "powershell.exe"], "", as_admin);
             }
@@ -3141,7 +3343,7 @@ impl App {
             Command::Restart => system_controls::end_session(SessionEnd::Restart),
             Command::ShutDown => system_controls::end_session(SessionEnd::ShutDown),
             Command::ShowDesktop => system_controls::show_desktop(),
-            Command::Launch | Command::TogglePin | Command::CloseWindows => {}
+            Command::App(_) => {}
         }
     }
 
@@ -3160,7 +3362,7 @@ impl App {
             }
             Some(Choice::Settings) => {
                 self.close_popover();
-                win_tracker::launch_app("ms-settings:display", None);
+                win_tracker::open("ms-settings:display");
             }
             Some(Choice::Close) => self.close_popover(),
         }
@@ -3175,11 +3377,58 @@ impl App {
         };
         let mut is_new = false;
         for clip in watch.take() {
-            is_new |= self.copies.copy(clip, Instant::now());
+            is_new |= self.copies.copy(clip, SystemTime::now());
         }
-        if is_new && self.clipboard.window().is_open() {
-            self.clipboard.update(&mut self.renderer, &self.copies);
+        if is_new {
+            self.clips_changed();
+        }
+    }
+
+    /// The size that a thumbnail in the clipboard popover can have, in pixels.
+    fn thumbnail_room(&self) -> clipboard_history::Room {
+        let scale = readable_scale(self.layout.scale) * self.monitor.dpi_scale();
+        clipboard_popover::thumbnail_room(scale)
+    }
+
+    /// Brings the disk and the popover in line with what was copied and pinned.
+    fn clips_changed(&mut self) {
+        let room = self.thumbnail_room();
+        if let Some(pins) = &mut self.pins {
+            pins.follow(&self.copies, room);
+        }
+        if self.clipboard.window().is_open() {
+            self.clipboard.update(&self.copies);
             self.render_popover();
+        }
+    }
+
+    /// Takes the pictures that have come out of their files.
+    fn receive_pins(&mut self) {
+        let Some(pins) = &mut self.pins else {
+            return;
+        };
+        let Some(fetched) = pins.deliver(&mut self.copies) else {
+            return;
+        };
+        self.clips_changed();
+        for (id, image) in fetched {
+            if self.awaited != Some(id) {
+                continue;
+            }
+            self.awaited = None;
+            match image {
+                Some(image) => self.copy_clip(id, &ClipKind::Image(image)),
+                None => self.show_notice(Notice::Clip(Outcome::Missing)),
+            }
+        }
+    }
+
+    /// Escape leads out of the note that is typed, or else closes what is open.
+    fn step_back(&mut self) {
+        if self.clipboard.cancel_note() {
+            self.render_popover();
+        } else {
+            self.close_popover();
         }
     }
 
@@ -3197,28 +3446,77 @@ impl App {
             Some(Choice::Insert(catalog, item)) => return self.insert(catalog, item),
             Some(Choice::OpenGifs) => return self.hand_over(Press::Picker),
             Some(Choice::PickColor) => return self.start_eyedropper(),
-            Some(Choice::TogglePin(id)) => self.copies.toggle_pin(id),
+            Some(Choice::SaveNote) => return self.save_note(),
+            Some(Choice::TogglePin(id)) => {
+                let has_room = self.copies.toggle_pin(id);
+                if !has_room {
+                    self.show_notice(Notice::Clip(Outcome::NoRoom));
+                }
+                has_room
+            }
             Some(Choice::Delete(id)) => self.copies.delete(id),
             Some(Choice::Clear) => self.copies.clear(),
+            Some(Choice::ClearPins) => self.copies.clear() | self.copies.clear_pins(),
         };
         if is_new {
-            self.clipboard.update(&mut self.renderer, &self.copies);
+            self.clips_changed();
+        } else {
+            self.render_popover();
         }
-        self.render_popover();
     }
 
-    /// Puts something older on the clipboard. The popover stays if another app is in the
-    /// way, so the user can try it again.
+    /// The note becomes the first of the pins.
+    fn save_note(&mut self) {
+        let note = self.clipboard.note().unwrap_or_default();
+        if self.copies.add_note(note, SystemTime::now()).is_none() {
+            return self.show_notice(Notice::Clip(Outcome::NoRoom));
+        }
+        self.clipboard.note_saved(&self.copies);
+        self.clips_changed();
+    }
+
+    /// Puts something older on the clipboard, and nothing else: the user pastes it wherever
+    /// it belongs.
     fn copy_again(&mut self, id: ClipId) {
-        let (Some(watch), Some(clip)) = (&mut self.clipboard_watch, self.copies.get(id)) else {
+        let Some(clip) = self.copies.get(id) else {
             return;
         };
-        if let Err(error) = watch.copy_again(&clip.content) {
-            tracing::warn!(%error, "cannot copy it again");
-            return self.render_popover();
+        let is_in_a_file = |image: &ClipImage| image.dib().is_none();
+        if matches!(&clip.content, ClipKind::Image(image) if is_in_a_file(image)) {
+            // `receive_pins` goes on with it in a moment.
+            self.awaited = Some(id);
+            let room = self.thumbnail_room();
+            if let Some(pins) = &mut self.pins {
+                pins.fetch(id, room);
+            }
+            return;
         }
-        self.copies.copy_again(id, Instant::now());
-        self.paste();
+        let content = clip.content.clone();
+        self.copy_clip(id, &content);
+    }
+
+    /// The popover stays if another app is in the way, so the user can try it again.
+    fn copy_clip(&mut self, id: ClipId, content: &ClipKind) {
+        self.awaited = None;
+        let Some(watch) = &mut self.clipboard_watch else {
+            return;
+        };
+        let outcome = match watch.copy_again(content) {
+            Ok(()) if content.is_image() => Outcome::PictureCopied,
+            Ok(()) => Outcome::Copied,
+            Err(error) => {
+                tracing::warn!(%error, "cannot copy it again");
+                Outcome::Busy
+            }
+        };
+        if outcome != Outcome::Busy {
+            self.copies.copy_again(id, SystemTime::now());
+            if self.state.popover() == Some(&Popover::Clipboard) {
+                self.close_popover();
+            }
+            self.clips_changed();
+        }
+        self.show_notice(Notice::Clip(outcome));
     }
 
     /// The same for an emoji, a face or a symbol, which leaves no trace in the history.
@@ -3228,18 +3526,15 @@ impl App {
         };
         if let Err(error) = watch.copy_in_passing(item) {
             tracing::warn!(%error, "cannot copy it");
-            return self.render_popover();
+            return self.show_notice(Notice::Clip(Outcome::Busy));
         }
         self.clipboard.remember(catalog, item);
-        self.paste();
-    }
-
-    /// Closes the popover, and lets the app in front have what is on the clipboard now.
-    fn paste(&mut self) {
         if self.config.clipboard_auto_paste {
+            // The app in front gets it at once.
             self.hand_over(Press::Paste);
         } else {
             self.close_popover();
+            self.show_notice(Notice::Clip(Outcome::Copied));
         }
     }
 
@@ -3313,9 +3608,7 @@ impl App {
 
     fn perform(&mut self, action: UiAction) {
         match action {
-            UiAction::Launch { path, aumid } => {
-                win_tracker::launch_app(&path, aumid.as_deref());
-            }
+            UiAction::Launch(app) => win_tracker::launch_app(&app),
             UiAction::ToggleWindow(id) => {
                 self.close_popover();
                 win_tracker::activate_or_toggle_window(id);
@@ -3329,6 +3622,32 @@ impl App {
             UiAction::OpenTray => self.open_tray(),
             UiAction::Toggle(popover) => self.toggle(popover),
             UiAction::ToggleBattery => self.toggle_battery(),
+            UiAction::ToggleMute => {
+                if let Some(change) = Control::Mute.change(self.controls.status()) {
+                    self.change_system(change);
+                    self.show_volume();
+                }
+            }
+        }
+    }
+
+    /// The wheel was turned above the symbols of the island.
+    fn turn_volume(&mut self, notches: f32) {
+        let Some(volume) = self.controls.status().volume else {
+            return;
+        };
+        if let Some(change) = self.volume_wheel.turn(volume, notches) {
+            self.change_system(change);
+        }
+        // Also at the end of the scale, or nobody would know why nothing happens.
+        self.show_volume();
+    }
+
+    /// Shows the pill with the volume. Windows shows nothing for a change of ours, so the
+    /// setting for its own keys does not matter.
+    fn show_volume(&mut self) {
+        if let Some(volume) = self.controls.status().volume {
+            self.show_notice(Notice::Volume(volume));
         }
     }
 
@@ -3373,8 +3692,8 @@ impl App {
     }
 
     fn open_files(&self, app: usize, files: Vec<PathBuf>) {
-        if let Some(app) = self.state.items().get(app) {
-            open_with(&app.launch_path, app.aumid.as_deref(), files);
+        if let Some(item) = self.state.items().get(app) {
+            open_with(item.app.launch_target(), item.app.aumid.as_deref(), files);
         }
     }
 
@@ -3437,7 +3756,7 @@ impl App {
             }
             TrayCommand::OpenSettings => self.open_settings(Tab::General),
             TrayCommand::OpenConfig => match config::ensure_exists(&self.config_path) {
-                Ok(()) => win_tracker::launch_app(&self.config_path.to_string_lossy(), None),
+                Ok(()) => win_tracker::open(&self.config_path.to_string_lossy()),
                 Err(error) => tracing::error!(%error, "cannot create config.toml"),
             },
             TrayCommand::ReloadConfig => {
@@ -3627,15 +3946,21 @@ fn hide_taskbar() -> Option<TaskbarGuard> {
         .ok()
 }
 
+/// Whether the menu of an app offers to end it: nothing that Windows or other apps need, and
+/// nothing that Windows keeps from the dock, such as an app that runs as administrator.
+fn may_end(item: &DockItem) -> bool {
+    let mut processes = item.windows.iter().map(|window| &window.process);
+    end_plan(&item.windows).is_some()
+        && processes.all(|process| process.is_host || end_task::may_end(process.id))
+}
+
 /// A new dock starts with File Explorer, so that it is never empty.
 fn first_run_pins() -> Vec<PinnedApp> {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
-    let exe_path = format!("{windir}\\explorer.exe");
+    let exe_path = explorer_path();
     vec![PinnedApp {
         id: app_key(&exe_path, None),
         exe_path,
-        aumid: None,
         display_name: "File Explorer".to_owned(),
-        launch_path: None,
+        ..PinnedApp::default()
     }]
 }

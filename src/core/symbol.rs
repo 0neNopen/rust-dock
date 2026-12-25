@@ -125,4 +125,7 @@ pub enum Symbol {
     File,
     Bin,
     Moon,
+    /// Two sheets.
+    Copy,
+    Plus,
 }
