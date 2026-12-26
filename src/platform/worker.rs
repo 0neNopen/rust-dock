@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,8 @@ use windows::core::{Result, RuntimeType};
 use windows::Win32::Foundation::{ERROR_TIMEOUT, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, TerminateProcess,
+    THREAD_PRIORITY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_QUIT,
@@ -27,6 +28,48 @@ use crate::core::events::WindowId;
 /// How long the exit waits for a call into Windows that cannot be interrupted.
 /// The process ends right after that, and the thread with it.
 const PATIENCE: Duration = Duration::from_secs(2);
+
+/// Once the dock ends, all threads with nothing to finish have this long, and not each of
+/// them. Windows needs seconds to list all packaged apps, and nothing interrupts that.
+const TOGETHER: Duration = Duration::from_millis(40);
+/// Enough for a thread that only waits, also if others have taken all of the time.
+const A_MOMENT: Duration = Duration::from_millis(5);
+
+static ENDS: OnceLock<Instant> = OnceLock::new();
+
+/// The dock ends. From now on, nobody waits long for its threads.
+pub fn hurry() {
+    ENDS.get_or_init(Instant::now);
+}
+
+/// How long to wait for a thread that has nothing to finish and usually gets `usual`.
+pub fn patience(usual: Duration) -> Duration {
+    shortened(usual, ENDS.get().map(Instant::elapsed))
+}
+
+/// `ending` is for how long the dock has been ending.
+fn shortened(usual: Duration, ending: Option<Duration>) -> Duration {
+    ending.map_or(usual, |ending| {
+        usual.min(TOGETHER.saturating_sub(ending).max(A_MOMENT))
+    })
+}
+
+/// Ends the process if it is still there after a while, whatever it waits for. By then,
+/// everything has to be saved. Windows frees the rest, and the watchdog puts back what the
+/// dock has not.
+pub fn end_at_the_latest(after: Duration) {
+    let end = move || {
+        std::thread::sleep(after);
+        // SAFETY: the pseudo handle of this process is always valid.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    };
+    let thread = std::thread::Builder::new().name("exit".into());
+    if let Err(error) = thread.spawn(end) {
+        tracing::warn!(%error, "the exit may take longer");
+    }
+}
 
 /// A panic elsewhere must not spread through a shared value.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,6 +306,7 @@ pub struct Worker<R> {
     signal: Arc<Signal>,
     thread: Option<JoinHandle<()>>,
     patience: Duration,
+    has_to_finish: bool,
 }
 
 impl<R: Send + 'static> Worker<R> {
@@ -298,6 +342,7 @@ impl<R: Send + 'static> Worker<R> {
             signal,
             thread,
             patience: PATIENCE,
+            has_to_finish: false,
         }
     }
 }
@@ -307,6 +352,20 @@ impl<R> Worker<R> {
     pub fn with_patience(mut self, patience: Duration) -> Self {
         self.patience = patience;
         self
+    }
+
+    /// For one that saves something. It gets all of its time, also when the dock ends.
+    pub fn that_finishes(mut self) -> Self {
+        self.has_to_finish = true;
+        self
+    }
+
+    fn patience(&self) -> Duration {
+        if self.has_to_finish {
+            self.patience
+        } else {
+            patience(self.patience)
+        }
     }
 
     pub fn send(&self, request: R) {
@@ -326,7 +385,8 @@ impl<R> Drop for Worker<R> {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        self.signal.wait_while(self.patience, |flags| !flags.ended);
+        self.signal
+            .wait_while(self.patience(), |flags| !flags.ended);
         if lock(&self.signal.flags).ended {
             let _ = thread.join();
         } else {
@@ -544,6 +604,42 @@ mod tests {
         drop(worker);
         assert!(start.elapsed() < SOON);
         drop(release);
+    }
+
+    #[test]
+    fn all_threads_together_do_not_hold_up_an_exit() {
+        let ms = Duration::from_millis;
+        assert_eq!(shortened(ms(150), None), ms(150), "the dock goes on");
+        assert_eq!(shortened(ms(150), Some(ms(0))), TOGETHER);
+        assert_eq!(shortened(ms(20), Some(ms(0))), ms(20), "never longer");
+        assert_eq!(shortened(ms(150), Some(ms(30))), TOGETHER - ms(30));
+        // Whoever comes last has only to notice that it is over.
+        for late in [36, 40, 5000] {
+            assert_eq!(shortened(ms(300), Some(ms(late))), A_MOMENT);
+        }
+        // Ten of them, and each of them hangs.
+        let waited = (0..10).fold(ms(0), |all, _| all + shortened(ms(300), Some(all)));
+        assert!(waited <= ms(100), "{waited:?}");
+    }
+
+    /// The test starts itself again, as the program that hangs.
+    #[test]
+    fn a_dock_that_hangs_at_its_end_is_gone_soon() {
+        const ROLE: &str = "RUST_DOCK_TEST_HANGS";
+        if std::env::var_os(ROLE).is_some() {
+            end_at_the_latest(Duration::from_millis(50));
+            std::thread::sleep(LONG);
+            std::process::exit(1);
+        }
+        let start = Instant::now();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(ROLE, "yes")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(start.elapsed() < LONG / 2);
     }
 
     #[test]

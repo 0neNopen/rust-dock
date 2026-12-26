@@ -2,6 +2,7 @@
 
 **Target Stack:**
 - **Phase 1 & 2A (Shipped on `main` @ `b51c555`):** Rust (stable `x86_64-pc-windows-msvc`), `windows` (`0.62`), `windows-core` (`0.62`), `windows-future` (`0.3`), `windows-collections` (`0.3`), `windows-numerics` (`0.3`), `taffy` (`0.7`), `serde` + `serde_json` + `toml` (`0.8`), `tracing` + `tracing-subscriber`; `tempfile` for tests.
+- **Phase 4 Additions (no new crate, two more features of `windows`: `Win32_Storage_Xps` for `PrintWindow` and `Win32_Security_Cryptography`):** `core/open_windows.rs`, `core/switcher_state.rs` and `core/overview_state.rs` (which windows are open, how their cards share the screen, and which one is chosen), `ui/window_cards.rs`, `ui/switcher_popover.rs` and `ui/overview_window.rs` (glass `Alt+Tab` and Window Overview), `ui/tones.rs` (one ink for each place of a wide pane), `core/genie.rs` and `ui/genie_window.rs` (a window flows into its icon and out of it), `platform/snapshot.rs` and `platform/thumbnail.rs` (pictures of other windows), `platform/anim_guard.rs` and `platform/watchdog.rs` (the animation of Windows is off meanwhile, and comes back whatever ends the dock), and `platform/sealed.rs` (files that only the account of the user can read).
 - **Phase 3D Additions (no new crate, no new feature of `windows`):** `core/app_identity.rs` (which app a window belongs to), `core/end_task.rs` and `platform/end_task.rs` (what `End task` may end, and how), `core/app_actions.rs` (what can be done with an app or a result, in the same words everywhere), `ui/launcher_popover/card.rs` (the card beside the results), `platform/clipboard_store.rs` and `platform/png.rs` (pins on the disk, pictures as PNG with WIC), and `ui/clipboard_popover/field.rs` (search field and note).
 - **Phase 3C Additions (no new crate, no new feature of `windows`):** `ui/wave_window.rs` and `ui/glass_shape.rs` (a window of its own for the glass of the dock while music bends it, and its curved outline), `core/dib.rs` (pictures on the clipboard and their thumbnails), `core/input_catalog.rs` with three text files (emoji, kaomoji and symbols with their words), `core/text_field.rs` (one line that is typed into), `ui/clipboard_popover/history.rs` and `shelf.rs` (the tabs of the hub), `ui/emoji.rs` (a thread that draws emoji in color), and `platform/hand_off.rs` (presses `Ctrl+V` in the app that was in front).
 - **Phase 3B Additions (no new crate, one more feature of `windows`: `Win32_UI_Shell_Common`):** `core/power_state.rs`, `core/energy_saver.rs`, `platform/power_vitals.rs` and `ui/control_center/battery.rs` (battery on the dock, Energy Saver, `← Battery & Power`), `ui/clock_face.rs` (`Pixel Matrix` and `Flip Glass`), `core/contrast.rs`, `platform/screen.rs` and `platform/backdrop.rs` (ink that follows the light), `core/drop_map.rs` and `platform/open_with.rs` (files on an app), `core/clipboard_state.rs`, `platform/clipboard_history.rs`, `ui/clipboard_popover.rs` and `ui/list.rs` (clipboard history), and `platform/pixel_probe.rs` and `ui/eyedropper.rs` (`Pick color`).
@@ -37,6 +38,9 @@ To sustain `< 30 MB` idle RAM alongside `nusa.exe` (~18 MB) on an 8 GB Intel Iri
 │ Shadow window: click-through, neutral DropShadow around rounded hole(s) │
 │ so translucent glass never darkens inside its own shadow                │
 ├─────────────────────────────────────────────────────────────────────────┤
+│ Genie window (only while a window is on its way): click-through, above  │
+│ all apps and below everything that is always on top, also below Nusa    │
+├─────────────────────────────────────────────────────────────────────────┤
 │ Desktop and app windows, composed live by dwm.exe                       │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -61,8 +65,8 @@ Clear glass needs a backdrop that still contains the text and colors behind it. 
    - In Phase 2, the Dock window expands from 2 panes (`pill`, `tooltip`) to 3 panes (`main_pill`, `control_island_pill`, `tooltip`) — sharing ONE swapchain and ONE `OverlayWindow` when `control_pill_style = "detached"`!
    - The **Modular Liquid-Glass Control Center** (`ui/control_center.rs`) uses `N` independent `GlassPane`s (one per floating pill/squircle card: utility pills, connectivity pills, quick toggles, optional media card, brightness slider pill, volume slider pill, footer pill) inside ONE `OverlayWindow` + ONE `GlassSurface`, so empty gaps between cards are 100% transparent to the sharp desktop behind!
 2. **Lazy GPU Lifecycle (0 MB Idle GPU for Popovers):**
-   - `PreviewPopover`, `ControlCenterPopover`, `CalendarPopover`, `GlassMenu`, `ProjectPopover`, `ClipboardPopover`, and `LauncherPopover` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
-   - Only one top-level popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, `Clipboard`, or `Launcher`) may be open at a time (opening one automatically closes the others cleanly). There is one exception since Phase 3D: the menu of an item opens above the launcher, which stays open and keeps the focus. `App::item_menu` knows what it is about.
+   - `PreviewPopover`, `ControlCenterPopover`, `CalendarPopover`, `GlassMenu`, `ProjectPopover`, `ClipboardPopover`, `LauncherPopover`, `SwitcherPopover`, and `OverviewWindow` allocate `GlassSurface` + `PaneShadow` **only on `show()`** and drop them (`None`) immediately on `hide()`.
+   - Only one top-level popover (`Preview`, `ControlCenter`, `Calendar`, `GlassMenu`, `Project`, `Clipboard`, `Launcher`, `Switcher`, or `Overview`) may be open at a time (opening one automatically closes the others cleanly). There is one exception since Phase 3D: the menu of an item opens above the launcher, which stays open and keeps the focus. `App::item_menu` knows what it is about.
 3. **On-Demand Native Settings GUI (`ui/settings_window.rs` — 0 MB Idle RAM):**
    - Regular movable Win32 window (`WS_OVERLAPPEDWINDOW` or custom DWM-framed dark/light glass window) drawn with Direct2D/DirectWrite — **ZERO WebView2**.
    - Created lazily on user request (`Settings` button / tray menu) and **completely destroyed (`DestroyWindow` + all state dropped)** on `WM_CLOSE` → `+0.0 MB` RAM when closed, `+4..8 MB` temporary while open.
@@ -126,9 +130,10 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Frame Pacing Across Windows:** Each swap chain that calls `Present(1)` waits for its own vsync, so Dock + Settings together would drop to 30 fps. Only the last window drawn for a frame waits (`Renderer::set_waiting`), the others use `Present(0)`.
 - **One Picture for Many Messages:** An event only marks what has changed (`dirty`, `popover_dirty`, `settings_dirty`). The loop first takes every message that has come in (for at most `8 ms`, `LONGEST_BATCH`), and then draws once. Drawing after every message made each letter wait for a vsync of its own: after 12 quickly typed letters the launcher was `370–450 ms` behind, and now it is `8–45 ms`. Only a popover that opens is drawn at once, because a window has to be visible before it may take the focus.
 - **Modern Standby Sleep Safety (`platform/system_controls.rs`):** Always check `GetPwrCapabilities` before calling `SetSuspendState(false, false, false)`. On Modern Standby (`AoAc == true`) or S3-less laptops where Hibernate is enabled, `SetSuspendState` silently performs S4 Hibernate (feeling like a shutdown). Use `WM_SYSCOMMAND(SC_MONITORPOWER, 2)` on those systems so Windows enters instant S0 sleep.
-- **Opt-In Windows Key Hook (`platform/win_key.rs`, `intercept_win_key = false` default):** Never install `WH_KEYBOARD_LL` by default. Only when the user turns on `intercept_win_key` in Settings, a dedicated thread runs `SetWindowsHookExW(WH_KEYBOARD_LL)`. It inspects strictly `VK_LWIN`/`VK_RWIN` and the chord keys (`S`, `X`, `P`, `A`, `V`), and posts `WM_WIN_KEY` to the dock. A unit test makes sure that no other file sets a hook.
-  - **No hook where it could disturb:** `App::sync_win_key` ends the thread (`UnhookWindowsHookEx` + join, `< 1 ms`) when the setting goes off, while an app fills the screen, while the user has hidden the dock, while Settings records a hotkey, and first of all in `App::drop`.
-  - **The Windows key itself always goes on to Windows**, so it can never be stuck. An unassigned key (`0xE8`) before its release keeps Start closed. Only the five letters are swallowed, together with their repetitions and their release.
+- **Opt-In Keyboard Hook (`platform/win_key.rs`, `intercept_win_key = false` and `replace_alt_tab = false` by default):** Never install `WH_KEYBOARD_LL` by default. Only when the user turns on one of the two in Settings, a dedicated thread runs `SetWindowsHookExW(WH_KEYBOARD_LL)`, and there is one thread for both. It inspects strictly `VK_LWIN`/`VK_RWIN` with the chord keys (`S`, `X`, `P`, `A`, `V`, and `Tab` since Phase 4), and `Alt` with `Tab`, and posts `WM_WIN_KEY` or `WM_SWITCH_KEY` to the dock. A unit test makes sure that no other file sets a hook.
+  - **No hook where it could disturb:** `App::sync_key_hook` ends the thread (`UnhookWindowsHookEx` + join, `< 1 ms`) when both settings are off, while an app fills the screen, while the user has hidden the dock, while Settings records a hotkey, and first of all in `App::drop`.
+  - **The Windows key itself always goes on to Windows**, so it can never be stuck, and so does `Alt`. An unassigned key (`0xE8`) before its release keeps Start closed, and the menu bar of the app in front as well. Only the five letters and `Tab` are swallowed, together with their repetitions and their release. `Win+Ctrl+Left`, `Right` and `D` stay with Windows, and so does `Ctrl+Alt+Tab`.
+  - **While the switcher is open**, all keys but the modifiers, the volume, the music and `PrtScn` belong to it, or the app behind it would take them for shortcuts: `W` closes a window there, but `Alt+F4` would close the app. `App::look_at_alt` looks at `Alt` every `70 ms` as long as the switcher is there, and only then. The hook sees nothing while the PC is locked or while Windows asks about an administrator. Without that look, a switcher whose `Alt` was let go there would stay on the screen forever.
   - **Ask `GetAsyncKeyState` whether the Windows key is down** instead of remembering it: the hook sees nothing while the PC is locked (`Win+L`), and would take an `S` for `Win+S` afterwards.
   - The callback never waits, logs or stores a key. Between two keys it knows only whether the Windows key was pressed alone, and which of the five letters are still down. The dock marks the keys that it presses itself (`OWN_KEY`).
   - Without a Control Center (`enable_control_center = false`), `Win+A` stays with Windows, and so does `Win+V` without a clipboard history (`enable_clipboard_history = false`). While an app that runs as administrator is in front, Windows shows its keys to no hook of a normal process, so all shortcuts stay with Windows there.
@@ -152,15 +157,23 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - Always compare `DWMWA_EXTENDED_FRAME_BOUNDS` against BOTH `rcMonitor` and `rcWork` BEFORE checking `IsZoomed && WS_CAPTION` (`platform/fullscreen.rs`).
 - Exclude desktop (`Progman`, `WorkerW`), own HWNDs, `nusa.exe`, and transient shell overlays (`SHELL_CLASSES`).
 
-### Rule 3: Crash-Safe Windows Taskbar Hiding & Grounded Bottom Layout
+### Rule 3: Crash-Safe Windows Taskbar Hiding, Crash-Safe `iMinAnimate` & Grounded Bottom Layout
 - `TaskbarGuard` hides `Shell_TrayWnd` ONLY after the detached trampoline watchdog (`rust-dock-watchdog.exe --taskbar-watchdog <dock_pid>`) signals `Ready`.
 - Bring `Shell_TrayWnd` back with `SW_SHOWNA`: `SW_SHOW` gives it the focus, which hides a dodging dock and takes the keyboard away from Settings.
 - Always restores `Shell_TrayWnd` on clean exit, panic hook, `WM_QUERYENDSESSION`/`WM_ENDSESSION` (re-recording `HIDDEN = true` if shutdown is cancelled), and process crash/kill (`< 60 ms`).
+- **One watchdog with two duties (`platform/watchdog.rs`, since Phase 4):** The taskbar and the animation of Windows (`Duty::Taskbar`, `Duty::Animation`). There is an event of Windows for each, so the watchdog knows what is left to do when the dock is gone, and does nothing if the dock has done it. It starts with whatever needs it first, so with `minimize_animation = true` it also runs while the taskbar is visible.
+- **`iMinAnimate` belongs to the user (`platform/anim_guard.rs`):** The dock turns it off only while it plays the animation itself, or people would see both. `SPI_SETANIMATION` without `SPIF_UPDATEINIFILE` changes it for this session and writes nothing to the profile. It comes back when the switch in the settings goes off, while an app fills the screen, with Energy Saver, while the dock is hidden by the user, at a clean exit, in the panic hook, at the end of the session, and through the watchdog.
+  - The watchdog is told first, and the value is changed after that. Without a watchdog, nothing is changed and Windows animates as usual.
+  - A dock whose watchdog was ended as well leaves a `0` behind. The next one looks into the profile (`MinAnimate`), sees that the user has it on, and puts that back at its end.
+  - **It is one switch for minimizing, maximizing and restoring.** Windows has no other. So while the dock animates, a window that is maximized is at its place at once.
+  - After `taskkill /T /F`: the taskbar was back after `40–48 ms` (4 of 4), and `iMinAnimate` after `45–53 ms` (6 of 6).
 - **Work-area note:** `rust-dock` intentionally does NOT mutate global `SPI_SETWORKAREA` (which risks corrupting app window placement if crashed). For full-height maximized windows with zero 48px bottom gap, pair `hide_windows_taskbar = true` with Windows' native *"Automatically hide the taskbar"* setting — `rust-dock` then sits grounded at `bottom_margin_dip` (default `6.0 DIP`) from the physical screen bottom while maximized apps use the full 1920×1200 display.
 
 ### Rule 4: Accurate Windows 11 Running Window Tracking (`SetWinEventHook` + `DWMWA_CLOAKED`)
 - Filter `IsWindowVisible`, `GW_OWNER == 0`, `!WS_EX_TOOLWINDOW` (unless `WS_EX_APPWINDOW`), `DWMWA_CLOAKED == 0`, excluding `nusa.exe` and `rust-dock.exe` (including `SettingsWindow` if desired or keeping `SettingsWindow` clean).
 - `EVENT_OBJECT_LOCATIONCHANGE` subscribed strictly to the foreground thread (`follow_foreground`).
+- **Where a minimized window was (`core/genie.rs`, Phase 4):** Windows does not say it, so the dock remembers `DWMWA_EXTENDED_FRAME_BOUNDS` of each window whenever one comes to the front, was moved, or the list is read again. `GetWindowPlacement` answers for a window that was minimized before the dock started. No timer.
+- **The button that minimizes a window (Phase 4):** `EVENT_SYSTEM_CAPTURESTART` tells of every press that takes the pointer, and `EVENT_SYSTEM_CAPTUREEND` of its end. So the dock knows of a press on `—` (`DWMWA_CAPTION_BUTTON_BOUNDS`) before the window goes, without any hook for the mouse. It listens only while it plays the animation. An app that draws its own buttons elsewhere, a tap on a touchpad and a shortcut give no such warning.
 - **The program of a window is not its app (`core/app_identity.rs`, Phase 3D).** A browser runs its own windows, those of its profiles, and all web apps that were installed with it. TikTok from the Microsoft Store is a window of the `msedge.exe` that was running before, and that process has no package identity. Only the AppUserModelID of the window (`SHGetPropertyStoreForWindow`, `PKEY_AppUserModel_ID`) tells them apart. So `own_app` looks at the window first:
   - `family!app` is an app of the Store, `*_crx_*` a web app of a browser, and `*PrivateBrowsing*` the private windows of Firefox. Each of them gets a key of its own (`aumid:…`), its own icon, its own name and its own pin. A pin of the browser never takes such a window.
   - Any other ID only counts if the Start Menu has an app with it, or if the window says how to start it again (`PKEY_AppUserModel_RelaunchCommand` with another program or with `--app`) and has a name for that.
@@ -171,6 +184,7 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 
 ### Rule 5: Bounded Async WinRT, System APIs & Strict LIFO Teardown
 - **LIFO drop order in `main.rs`:** `App::drop` restores taskbar immediately and closes active popovers/Settings window before workers (`icon_worker`, `system_worker`, `launcher_indexer`), hooks, `DropTarget`, `TrayIcon`, `OutsideClickWatch`, `Renderer`, `OverlayWindow`s, `TaskbarGuard`, `OleUninitialize`, and `SingleInstanceMutex`.
+- **An exit takes less than `200 ms` (`platform/worker.rs`, Phase 4):** `App::drop` first gives back what belongs to the user (taskbar, animation), hides the dock, removes the hook, and saves the settings, the pins and the thresholds of Energy Saver. These threads are waited for as long as they need (`Worker::that_finishes`). All others have nothing to finish, and share `40 ms` from then on (`worker::hurry`), instead of a patience for each of them: Windows needs seconds to list all packaged apps or to read a large icon, and nothing interrupts that. Outside of an exit, `IconWorker` waits `150 ms` at most. `120 ms` after everything is saved, the process ends itself (`worker::end_at_the_latest`), whatever it still waits for. Measured in 20 exits, right after the start and in the middle of an animation as well: the dock was out of sight after `14–48 ms`, and the process had ended after `54–163 ms` in 19 of them. In the other one, the disk of the PC stood still for `1.4 s`, and the process ended after `710 ms`. Nothing in the dock can change that: it had ended itself after `123 ms`, but Windows keeps a process until a thread that waits in the kernel has its answer (seen in the reasons for waiting of its threads: `WrPageIn`, `WrResource`). So the window goes first, and not with the last field of `App`.
 - **Bounded WinRT Async (`windows-future`):** NEVER block the UI message loop on WinRT `IAsyncOperation` (`Radio::GetRadiosAsync`, `Radio::SetStateAsync`, SMTC). Run on a dedicated lightweight worker thread with `AsyncOperationCompletedHandler` + `Condvar::wait_timeout` (e.g. 2–3s timeout) + `op.Cancel()` on shutdown.
 - **Core Audio (`IAudioEndpointVolume`):** Initialize COM audio endpoint on-demand or via lightweight notification callback (zero polling!); handle default audio device changes (`IMMNotificationClient`) cleanly without crashing when headphones plug/unplug.
 - **WMI Brightness (`WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`):** Execute on the system worker thread (never on the UI thread, as WMI COM calls take 10–40ms); debounce slider drags (`~30ms`) and gracefully hide/disable brightness slider if WMI returns unsupported (desktop/external monitors).
@@ -193,7 +207,8 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Never `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` for that.** The dock would disappear from every recording and every shared screen for as long, and flicker there.
 - **A copy waits for the next frame of `dwm.exe`** (`13–16 ms`, however small it is, with about `1 ms` CPU), so only a worker thread may ask for one. `HALFTONE` averages `4 × 4` pixels on the way.
 - **Nobody looks on a timer.** A look follows a change: another window in front, a foreground window that moves or changes its size, a new display, theme or wallpaper, the dock that comes up, a popover or pill that opens, and the pointer that reaches the dock (another tab of a browser is another page, but Windows tells nobody). The dock looks as soon as it has been quiet for `150 ms`, once more after `350 ms` (the animation of the window is over) and after `900 ms` (an app that has just started has painted something), and then not at all. A pane that is about to open looks at its own place, because nothing of it is there yet.
-- **Hysteresis:** The average of the relative luminance below the tint turns the ink dark above `0.60` and light below `0.46`. In between, the ink stays. A pane has one ink for all of it: if it covers a white window and a dark one at the same time, the ink suits the larger one, and text above the other one is harder to read.
+- **Hysteresis:** The average of the relative luminance below the tint turns the ink dark above `0.60` and light below `0.46`. In between, the ink stays. The dock and the small panes have one ink for all of it: if one covers a white window and a dark one at the same time, the ink suits the larger one, and text above the other one is harder to read.
+- **A wide pane has one ink for each place (`ui/tones.rs`, Phase 4).** `Alt+Tab` and the Window Overview cover half of the screen, with several windows behind them. So the worker keeps the light in cells (`LightMap`) instead of an average, and each name, symbol and field asks for its own place. Where both kinds are behind one name, the ink that is lost above fewer cells wins. These two panes also blur at least `14 DIP`, or the text of the windows behind them would run through the names.
 - Measured with two real windows, one white and one dark, that took turns `120` times every `350 ms`: the ink was right at the end of every turn and never went back and forth. It begins to change after about `200 ms` and is done after about `400 ms`. GDI objects and handles stay the same.
 - **The net of the eyedropper is as large as the screen**, so the shell would take it for an app in full screen, lower the taskbar and hold back notifications. The window property `NonRudeHWND` tells it otherwise, and has to be there before the window is shown.
 - **The loupe never covers the pixels that it shows.** It stands beside the pointer and changes sides at the edges. A quick pointer can still reach the place of the loupe, so the click hides it, waits for one frame (`DwmFlush`) and only then reads the pixel: right in `30` of `30` such clicks, about `60 ms` after the click. The click counts when the button goes up, so no app below gets half of it.
@@ -212,7 +227,8 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Only in memory, unless the user pins it:** At most `25` texts with `256 KB` each and `1.9 MB` together, and one entry for the same text. Longer texts are left out, because half of one would be of no use. An entry is overwritten when it is forgotten (`PrivateText`), and each text gets all its room at once, because one that grows leaves copies of itself behind. What Windows needs to hand texts over and to draw them is out of reach.
 - **Pictures (`core/dib.rs`, since Phase 3C):** At most `5` besides the texts, with `8 MB` each and `12 MB` together, thumbnails included. The oldest one that is not pinned makes room, so there may be fewer than five. A text wins if an app copies both, because many apps add a picture of their text. They are kept as Windows has them (`CF_DIB` / `CF_DIBV5`, the form that the app itself has written), with one exception: a picture above `8 MB` whose alpha channel is not used is kept with `24` bits, or a screenshot of the whole screen (`9.2 MB`) would never fit. Another app has written the header, so every number in it is checked before anything is read. Their memory is overwritten as well.
 - **What is pinned stays (Phase 3D, `platform/clipboard_store.rs`):** Texts and notes are in `%APPDATA%\rust-dock\clipboard_pins.json`, and each picture is a PNG in the folder `clipboard_pins` beside it. Nothing else of the clipboard ever gets to the disk (`nothing_without_a_pin_is_ever_written_down`) or into the log.
-  - **A pinned text is plain text in the profile of the user.** Whoever can read their files can read it, as with any note. So the settings say what stays, and nothing gets there without a click on the pin or on `Save`.
+  - **Only the Windows account of the user can read it (`platform/sealed.rs`, Phase 4).** The list and every picture are sealed with `CryptProtectData` (DPAPI, scope of the user, no window of Windows) and begin with `RDCP1\0`. A copy on another PC or for another account is noise. It is no protection against programs that run as the same user: Windows opens it for them as well. So the settings still say what stays, and nothing gets there without a click on the pin or on `Save`.
+  - **Pins of Phase 3D are taken over.** A list that begins with `{` is read as it is, and all of it is sealed at once, at the first start: the pictures first and the list last. If the PC stops in between, the next start goes on, because the list is still plain. There is no way back: a dock of Phase 3D cannot read a sealed list and shows no pins. It leaves the file alone until something is pinned, and copies it to `clipboard_pins.json.corrupt` first. Every buffer with plain text is overwritten after it was sealed or read (`wipe`).
   - **Limits of their own:** `100` texts with `1.9 MB`, and `20` pictures with `24 MB` before they become PNG. They take no room from the history, and nothing pushes them out. When it is full, the pin says so on the pill of the OSD and nothing is lost.
   - **A pinned picture leaves the memory** as soon as its file is written. Its thumbnail comes from the file when the popover opens, and all of it only for a moment when it is copied again. The pixels are the same to the last bit (`platform/png.rs`, WIC, no crate).
   - **A thread does the work, and only once there is some** (`clipboard-pins`). At the start of the dock, only the list is read. Whoever has pins has no additional thread while the dock is idle.
@@ -237,6 +253,19 @@ Every rule below was validated empirically on Windows 11 26H2 (`windows-rs 0.62`
 - **Programs that run something else each time** (`python.exe`, `cmd.exe`, `java.exe`, `node.exe` and others, `RUNNERS`): Only the process with the window goes. Another one of the same name may do something that nobody wants to lose.
 - **An app that runs as administrator** has no `End task`: Windows does not let the dock end it (`may_end`), and nobody is offered something that does not happen.
 
+### Rule 10: A Window on Its Way (`core/genie.rs`, `ui/genie_window.rs`, `platform/snapshot.rs`, Phase 4)
+- **Its picture comes from `dwm.exe` and not from the app.** `DwmRegisterThumbnail` draws the window into a cloaked window of ours that is on no screen, and `PrintWindow(PW_RENDERFULLCONTENT)` copies that one. So an app that hangs holds up nothing, one that runs as administrator is no exception, and a window that is minimized already still has its last picture. It takes `25–60 ms` and has a thread of its own, because the call can wait up to `90 ms` while `dwm.exe` is busy.
+  - Of a window that must not be copied (`SetWindowDisplayAffinity`), there is only the outline, and of one that began minimized only a small gray card. A card of glass with the icon and the name takes their place.
+- **Windows tells of a minimized window when it is no longer on the screen.** `EVENT_SYSTEM_MINIMIZESTART` arrives between `10 ms` before and `35 ms` after the last frame with the window. A picture that is taken only then comes too late: the first version showed the window, nothing for one to three frames, and the whole window once more before it began to flow.
+  - **A click on the dock:** Everything gets ready while the button of the mouse is down. The window is told to go only when its picture is above it.
+  - **A click on `—`:** The picture is above the window as soon as it is there, while the button is still down (`GenieWindow::cover`). Both look the same, so nobody sees it, and it lets every click through. It goes `250 ms` after the button was let go if nothing has come of it. In the real frames, `16` of `16` clicks of `80` and `110 ms` had no gap at all, and `6` of `8` very quick ones of `65 ms`. The other two had one frame without the window.
+  - **Without a warning** (a tap, a shortcut, a button that an app draws itself): The window has gone, and the stream joins about `0.1 s` later at a quarter of its way, and gets visible within three frames. It never shows the whole window again.
+- **Where it is:** The window of the stream is above all apps and below everything that is always on top (`OverlayWindow::place_above_apps`), so it runs behind the glass and the icons of the dock, and never above the notch of Nusa, also from a window that fills the screen. `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` lets every click through. There is never more than one stream. Several windows at once (`Win+D`, `Win+M`) go as Windows does it.
+- **The glass of the dock keeps a trace.** `dwm.exe` does not blur the backdrop again when a window below it is destroyed, so the last picture stayed behind the icon as a blue haze until something else changed there. Some empty frames before the window goes are the cure (`Stage::Clearing`): `0` of `34` with a trace, and also `0` of `6` where another window cut the stream short. A change of the opacity of the glass instead still failed in 2 of 9.
+- **The curve:** The picture is cut into rows. First the lower edge is pulled to the icon and the sides bend into a funnel, then the rows fall through it. Each row takes its pixels from a copy that is about as narrow as the row is on the screen, or text would flicker. All of that is one call of Direct2D per copy (`ID2D1SpriteBatch`).
+- **The way back:** The window comes back below its picture shortly before that is in its place, and the picture stays until the window has painted itself. A click in the middle of the way turns it around, and the window is told once what it has to do (`Cue`).
+- **Nothing stays:** The window, its swap chain and its pictures exist only from the press to the last frame.
+
 ---
 
 ## 3. Target Directory & Module Layout
@@ -260,6 +289,7 @@ D:\rust-dock\
     ├── core/
     │   ├── mod.rs
     │   ├── geometry.rs                 # RectF (DIPs) & RectPx (pixels)
+    │   ├── genie.rs                    # (Phase 4) How a window flows into its icon & back: funnel, timing, bounce, where windows were
     │   ├── events.rs                   # Unified AppEvent, UiAction & Phase 2 system/settings events
     │   ├── animation.rs                # Spring1D & cosine wave magnification math
     │   ├── app_actions.rs              # (Phase 3D) What can be done with an app or a result, for all menus & the card
@@ -267,7 +297,7 @@ D:\rust-dock\
     │   ├── dock_state.rs               # Pinned + running reconciliation, hover, auto-hide, popovers
     │   ├── calendar.rs                 # Pure-Rust monthly calendar grid math (zero date crates)
     │   ├── clipboard_state.rs          # (Phase 3B) The last 25 texts & 5 pictures, pins & notes, search, limits; overwritten when forgotten
-    │   ├── contrast.rs                 # (Phase 3B) Luminance, hysteresis & where to look around a pane
+    │   ├── contrast.rs                 # (Phase 3B) Luminance, hysteresis & where to look around a pane; (Phase 4) ink for each place
     │   ├── control_state.rs            # Control Center state (Wi-Fi/BT/Vol/Bright/Media)
     │   ├── dib.rs                      # (Phase 3C) Pictures of the clipboard: checked headers & thumbnails
     │   ├── drop_map.rs                 # (Phase 3B) Files above an icon: open with it, or pin beside it
@@ -276,11 +306,14 @@ D:\rust-dock\
     │   ├── input_catalog.rs            # (Phase 3C) Emoji, kaomoji & symbols: sections, search, what was used last
     │   ├── input_catalog/              #            emoji.txt, kaomoji.txt, symbols.txt (built in)
     │   ├── mixer_state.rs              # (Phase 3A) Outputs & app volumes, own changes ahead of Windows
+    │   ├── open_windows.rs             # (Phase 4) All open windows by last use, and how their cards share the screen
     │   ├── osd.rs                      # (Phase 3A) Which change is worth a pill, and what it says
+    │   ├── overview_state.rs           # (Phase 4) Window Overview: filter & choice
     │   ├── power_state.rs              # (Phase 3B) Battery, power mode & memory, own wishes ahead of Windows
     │   ├── spectrum.rs                 # (Phase 3A) Radix-2 FFT -> 20 bands, loudness, drums, silence, when to listen
     │   ├── text_field.rs               # (Phase 3C) One line that is typed into; a note may keep its line breaks
     │   ├── launcher_state.rs           # (Phase 2B) Fuzzy matcher, inline calculator, grid; (Phase 3D) tabs, groups & best match
+    │   ├── switcher_state.rs           # (Phase 4) Alt+Tab: which window is next, and when the glass appears
     │   ├── system_catalog.rs           # (Phase 3A+) Windows settings, tools & session actions with synonyms
     │   ├── symbol.rs                   # (Phase 3A+) Names of all symbols, drawn by ui/icons_vec.rs
     │   ├── password.rs                 # (Phase 3A+) Password that is overwritten when it is dropped
@@ -297,6 +330,11 @@ D:\rust-dock\
     │   ├── compositor.rs               # Multi-pane Composition + D3D11/D2D1/DWrite renderer
     │   ├── shadow.rs                   # Click-through hollow PaneShadow (single & per-card tile)
     │   ├── preview_popover.rs          # DwmRegisterThumbnail live-preview popover
+    │   ├── window_cards.rs             # (Phase 4) Cards with live pictures, for Alt+Tab & the overview
+    │   ├── switcher_popover.rs         # (Phase 4 opt-in) Clear Glass Alt+Tab
+    │   ├── overview_window.rs          # (Phase 4) Clear Glass Window Overview (Alt+` / Win+Tab) with a filter
+    │   ├── genie_window.rs             # (Phase 4) Click-through window for a window that flows into its icon or out of it
+    │   ├── tones.rs                    # (Phase 4) The ink for each place of a wide pane
     │   ├── control_center.rs           # Modular Liquid-Glass Control Center popover
     │   ├── control_center/
     │   │   ├── page.rs                 # (Phase 3A) Header & footer of a page around its list
@@ -327,13 +365,17 @@ D:\rust-dock\
     └── platform/
         ├── mod.rs
         ├── clock.rs                    # Minute-aligned local clock & date formatter (0% idle CPU)
-        ├── hotkeys.rs                  # RegisterHotKey (Alt+Space, Alt+X, Alt+P, Alt+V) & popover KeyWatch
-        ├── win_key.rs                  # (Phase 3A+ opt-in) The only keyboard hook: Win, Win+S/X/P/A/V
+        ├── hotkeys.rs                  # RegisterHotKey (Alt+Space, Alt+X, Alt+P, Alt+V, Alt+`) & popover KeyWatch
+        ├── win_key.rs                  # (Phase 3A+ opt-in) The only keyboard hook: Win, Win+S/X/P/A/V/Tab, and Alt+Tab (Phase 4)
         ├── worker.rs                   # Lightweight background threads: with requests, or with messages
         ├── window.rs                   # PerMonitorV2 overlay HWND, SetWindowRgn, mouse Raw Input
         ├── win_tracker.rs              # SetWinEventHook + EnumWindows + DWMWA_CLOAKED + AUMID; starts & closes apps
         ├── end_task.rs                 # (Phase 3D) Ends an app with all of its processes
-        ├── taskbar.rs                  # Crash-safe Shell_TrayWnd hide/restore + detached watchdog
+        ├── taskbar.rs                  # Crash-safe Shell_TrayWnd hide/restore
+        ├── anim_guard.rs               # (Phase 4) Crash-safe iMinAnimate: off while the dock animates windows itself
+        ├── watchdog.rs                 # Detached process that puts the taskbar & the animation back after a crash
+        ├── snapshot.rs                 # (Phase 4) The picture of another window, also of a minimized one
+        ├── thumbnail.rs                # (Phase 4) Live pictures of other windows (DwmRegisterThumbnail)
         ├── icons.rs                    # Background high-res icon extractor (Shell + unplated UWP)
         ├── fullscreen.rs               # Chromium/Electron-safe fullscreen + dodge-active detector
         ├── drag_drop.rs                # Files from Explorer (IDropTarget): open with an app, or pin
@@ -358,6 +400,7 @@ D:\rust-dock\
         ├── clipboard.rs                # Text & pictures to and from the clipboard
         ├── clipboard_history.rs        # (Phase 3B) Hears what is copied, and skips what is private
         ├── clipboard_store.rs          # (Phase 3D) What is pinned, on the disk: one list, and a PNG for each picture
+        ├── sealed.rs                   # (Phase 4) Files that only the Windows account of the user can read (DPAPI)
         ├── png.rs                      # (Phase 3D) Pictures to and from PNG with WIC
         ├── hand_off.rs                 # (Phase 3C) Ctrl+V or Win+. in the app that was in front
         └── airpods_ble.rs              # (Phase 3) Passive Apple Continuity 0x004C BLE battery parser

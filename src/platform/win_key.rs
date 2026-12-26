@@ -1,8 +1,10 @@
-//! The Windows key opens the launcher of the dock instead of Start, if the user wants that.
+//! The Windows key opens the launcher of the dock instead of Start, and Alt+Tab its
+//! switcher, if the user wants that.
 //!
-//! Windows has no other way for it than a hook that sees every key. So there is one only
-//! while the setting is on and nothing covers the screen, and it looks at nothing but the
-//! Windows key and the five letters that go with it. It stores no key and writes none down.
+//! Windows has no other way for either than a hook that sees every key. So there is one
+//! only while one of the settings is on and nothing covers the screen. It looks at nothing
+//! but the Windows key with the six keys that go with it, and Alt with Tab. It stores no
+//! key and writes none down.
 
 use std::cell::Cell;
 
@@ -10,8 +12,10 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU, VK_P, VK_RWIN, VK_S,
-    VK_SHIFT, VK_V, VK_X,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_A, VK_BROWSER_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_LAUNCH_APP2, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_P, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_S, VK_SHIFT,
+    VK_SNAPSHOT, VK_TAB, VK_UP, VK_V, VK_W, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
@@ -20,39 +24,51 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::hwnd;
 use super::system_controls::{press_unassigned_key, OWN_KEY};
-use super::window::WM_WIN_KEY;
+use super::window::{WM_SWITCH_KEY, WM_WIN_KEY};
 use super::worker::MessageThread;
-use crate::core::events::{AppEvent, WinKey, WindowId};
+use crate::core::events::{AppEvent, SwitchKey, WinKey, WindowId};
 
-/// What the dock has for a letter.
-const LETTERS: [(VIRTUAL_KEY, WinKey); 5] = [
+/// What the dock has for a key that is pressed together with the Windows key.
+const LETTERS: [(VIRTUAL_KEY, WinKey); 6] = [
     (VK_S, WinKey::Launcher),
     (VK_X, WinKey::PowerMenu),
     (VK_P, WinKey::Project),
     (VK_A, WinKey::ControlCenter),
     (VK_V, WinKey::Clipboard),
+    (VK_TAB, WinKey::Overview),
 ];
 
-/// What the user can switch off in the dock. Its letter stays with Windows then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the dock does instead of Windows. The rest stays with Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Offer {
+    /// The Windows key, and the keys that go with it.
+    pub win_key: bool,
+    /// The user can switch off these two in the dock. Their letters stay with Windows then.
     pub control_center: bool,
     pub clipboard: bool,
+    /// Alt+Tab.
+    pub switcher: bool,
 }
 
 impl Offer {
+    /// Whether there is anything to look for.
+    pub fn is_anything(self) -> bool {
+        self.win_key || self.switcher
+    }
+
     fn has(self, opened: WinKey) -> bool {
         match opened {
             WinKey::ControlCenter => self.control_center,
             WinKey::Clipboard => self.clipboard,
-            WinKey::Launcher | WinKey::PowerMenu | WinKey::Project => true,
+            WinKey::Launcher | WinKey::PowerMenu | WinKey::Project | WinKey::Overview => true,
         }
     }
 
-    /// The place of a letter in `LETTERS`.
-    fn letter(self, key: VIRTUAL_KEY) -> Option<usize> {
-        let mut letters = LETTERS.iter();
-        letters.position(|(letter, opened)| *letter == key && self.has(*opened))
+    /// What a key opens together with the Windows key.
+    fn letter(self, key: VIRTUAL_KEY) -> Option<WinKey> {
+        let mut letters = LETTERS.iter().filter(|_| self.win_key);
+        let (_, opened) = letters.find(|(letter, opened)| *letter == key && self.has(*opened))?;
+        Some(*opened)
     }
 }
 
@@ -79,6 +95,31 @@ enum Verdict {
     Open(WinKey),
     /// It opens this and goes on, because Windows has seen how it went down.
     OpenAndPass(WinKey),
+    /// Nobody gets it, because it is for the switcher. The second value tells whether the
+    /// key is held and only repeats itself.
+    Switch(SwitchKey, bool),
+    /// Alt goes up, which ends the switcher. Windows has seen how it went down.
+    Commit,
+}
+
+/// The keys that went down for nobody but the dock and are not up yet, and when they last
+/// went down. Nobody presses more of them at once.
+#[derive(Debug, Clone, Copy, Default)]
+struct Taken([Option<(VIRTUAL_KEY, u32)>; 6]);
+
+impl Taken {
+    /// Forgets a key. Returns when it last went down.
+    fn remove(&mut self, key: VIRTUAL_KEY) -> Option<u32> {
+        let is_it = |taken: &Option<(VIRTUAL_KEY, u32)>| taken.is_some_and(|(k, _)| k == key);
+        let (_, time) = self.0.iter_mut().find(|taken| is_it(taken))?.take()?;
+        Some(time)
+    }
+
+    fn add(&mut self, key: VIRTUAL_KEY, time: u32) {
+        // The first place is lost only if all of them are taken.
+        let free = self.0.iter().position(Option::is_none).unwrap_or(0);
+        self.0[free] = Some((key, time));
+    }
 }
 
 /// All that is known between two keys.
@@ -86,8 +127,9 @@ enum Verdict {
 struct Watch {
     /// The Windows key went down, and nothing else after it.
     is_alone: bool,
-    /// The letters that were taken and are not up yet, and when they last went down.
-    taken: [Option<u32>; LETTERS.len()],
+    /// Alt+Tab was pressed, and Alt is still down.
+    is_switching: bool,
+    taken: Taken,
 }
 
 impl Watch {
@@ -100,50 +142,130 @@ impl Watch {
         is_held: impl Fn(VIRTUAL_KEY) -> bool,
     ) -> Verdict {
         let Stroke { key, is_down, time } = stroke;
-        let has_modifier = || [VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(&is_held);
-        if key == VK_LWIN || key == VK_RWIN {
-            if !is_down {
-                let is_alone = std::mem::take(&mut self.is_alone);
-                return if is_alone {
-                    Verdict::OpenAndPass(WinKey::Launcher)
-                } else {
-                    Verdict::Pass
-                };
+        match key {
+            VK_LWIN | VK_RWIN => return self.judge_win(key, is_down, offer, is_held),
+            VK_LMENU | VK_RMENU => {
+                // Not if it goes down: whatever was open before is not any more.
+                let ends = std::mem::take(&mut self.is_switching) && !is_down;
+                self.is_alone = false;
+                return if ends { Verdict::Commit } else { Verdict::Pass };
             }
-            // Otherwise it only repeats itself.
-            if !is_held(key) {
-                self.is_alone = !has_modifier();
-            }
-            return Verdict::Pass;
+            _ => {}
         }
-        let index = offer.letter(key);
+        let last = self.taken.remove(key);
         if !is_down {
-            let taken = index.and_then(|index| self.taken[index].take());
-            return taken.map_or(Verdict::Pass, |_| Verdict::Swallow);
+            return last.map_or(Verdict::Pass, |_| Verdict::Swallow);
         }
         self.is_alone = false;
-        let Some(index) = index else {
-            return Verdict::Pass;
+        self.is_switching &= is_held(VK_MENU);
+        // It repeats itself until it goes up, also without Alt or the Windows key.
+        let is_repeated = last.is_some_and(|last| time.wrapping_sub(last) < REPEATS_WITHIN);
+        let verdict = if self.is_switching {
+            self.judge_switching(key, is_repeated, is_held(VK_SHIFT))
+        } else if is_repeated {
+            Verdict::Swallow
+        } else if is_held(key) {
+            // An app that has seen it go down waits until it goes up.
+            Verdict::Pass
+        } else {
+            self.judge_chord(key, offer, is_held)
         };
-        // It repeats itself until it goes up, also without the Windows key.
-        let last = self.taken[index].take();
-        if last.is_some_and(|last| time.wrapping_sub(last) < REPEATS_WITHIN) {
-            self.taken[index] = Some(time);
-            return Verdict::Swallow;
+        if verdict != Verdict::Pass {
+            self.taken.add(key, time);
         }
-        // An app that has seen it go down waits until it goes up.
-        let is_chord = (is_held(VK_LWIN) || is_held(VK_RWIN)) && !is_held(key);
-        if !is_chord || has_modifier() {
-            return Verdict::Pass;
-        }
-        self.taken[index] = Some(time);
-        Verdict::Open(LETTERS[index].1)
+        verdict
     }
+
+    fn judge_win(
+        &mut self,
+        key: VIRTUAL_KEY,
+        is_down: bool,
+        offer: Offer,
+        is_held: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> Verdict {
+        if !is_down {
+            let is_alone = std::mem::take(&mut self.is_alone);
+            return if is_alone {
+                Verdict::OpenAndPass(WinKey::Launcher)
+            } else {
+                Verdict::Pass
+            };
+        }
+        // Otherwise it only repeats itself.
+        if !is_held(key) {
+            let has_modifier = [VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(is_held);
+            self.is_alone = offer.win_key && !has_modifier;
+        }
+        Verdict::Pass
+    }
+
+    /// A key that goes down while nothing is open.
+    fn judge_chord(
+        &mut self,
+        key: VIRTUAL_KEY,
+        offer: Offer,
+        is_held: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> Verdict {
+        let has_win = is_held(VK_LWIN) || is_held(VK_RWIN);
+        let (shift, ctrl, alt) = (is_held(VK_SHIFT), is_held(VK_CONTROL), is_held(VK_MENU));
+        // Ctrl+Alt+Tab is another shortcut of Windows, and AltGr is Ctrl and Alt.
+        if offer.switcher && key == VK_TAB && alt && !ctrl && !has_win {
+            self.is_switching = true;
+            return self.judge_switching(key, false, shift);
+        }
+        match offer.letter(key) {
+            Some(opened) if has_win && !(shift || ctrl || alt) => Verdict::Open(opened),
+            _ => Verdict::Pass,
+        }
+    }
+
+    /// A key that goes down while the switcher is open.
+    fn judge_switching(&mut self, key: VIRTUAL_KEY, is_repeated: bool, shift: bool) -> Verdict {
+        let meant = match key {
+            VK_TAB if shift => SwitchKey::Previous,
+            VK_TAB | VK_RIGHT => SwitchKey::Next,
+            VK_LEFT => SwitchKey::Previous,
+            VK_UP => SwitchKey::Up,
+            VK_DOWN => SwitchKey::Down,
+            // Each of these is meant once, however long it is held.
+            VK_DELETE | VK_W if !is_repeated => SwitchKey::Close,
+            VK_ESCAPE if !is_repeated => SwitchKey::Cancel,
+            key if is_for_windows(key) => return Verdict::Pass,
+            // The app behind the switcher would take it for a shortcut, such as Alt+F4.
+            _ => return Verdict::Swallow,
+        };
+        self.is_switching = meant != SwitchKey::Cancel;
+        Verdict::Switch(meant, is_repeated)
+    }
+}
+
+/// Keys that mean nothing to the app in front: the modifiers, those for the volume and the
+/// music, and the one that takes a picture of the screen.
+fn is_for_windows(key: VIRTUAL_KEY) -> bool {
+    let is_modifier = matches!(
+        key,
+        VK_LSHIFT | VK_RSHIFT | VK_SHIFT | VK_LCONTROL | VK_RCONTROL | VK_CONTROL | VK_CAPITAL
+    );
+    is_modifier || key == VK_SNAPSHOT || (VK_BROWSER_BACK.0..=VK_LAUNCH_APP2.0).contains(&key.0)
+}
+
+/// Whether Alt is down. Never while the PC is locked, or while Windows asks about an
+/// administrator: nobody else sees the keys there.
+pub fn is_alt_held() -> bool {
+    // SAFETY: no preconditions. The highest bit tells whether the key is down.
+    unsafe { GetAsyncKeyState(VK_MENU.0.into()) < 0 }
 }
 
 /// What the `wParam` of `WM_WIN_KEY` stands for.
 pub fn event_of(code: usize) -> Option<AppEvent> {
     WinKey::ALL.get(code).copied().map(AppEvent::WinKey)
+}
+
+/// What the parameters of `WM_SWITCH_KEY` stand for.
+pub fn switch_event_of(code: usize, is_repeated: isize) -> Option<AppEvent> {
+    let key = SwitchKey::ALL.get(code).copied()?;
+    let is_repeated = is_repeated != 0;
+    Some(AppEvent::Switch { key, is_repeated })
 }
 
 /// `None` for a key that the dock has pressed itself.
@@ -177,16 +299,16 @@ thread_local! {
     static HOOKED: Cell<Option<Hooked>> = const { Cell::new(None) };
 }
 
-/// Replaces the Windows key for as long as this value exists.
+/// Takes the keys of an offer from Windows for as long as this value exists.
 ///
 /// The hook has a thread of its own, because every key of the PC waits for it.
-pub struct WinKeyHook {
+pub struct KeyHook {
     offer: Offer,
     _thread: MessageThread,
 }
 
-impl WinKeyHook {
-    /// `window` gets `WM_WIN_KEY`.
+impl KeyHook {
+    /// `window` gets `WM_WIN_KEY` and `WM_SWITCH_KEY`.
     pub fn start(window: WindowId, offer: Offer) -> Self {
         let hooked = Hooked {
             window,
@@ -214,7 +336,7 @@ fn serve(hooked: Hooked) {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), Some(module.into()), 0);
         let hook = match hook {
             Ok(hook) => hook,
-            Err(error) => return tracing::error!(%error, "the Windows key stays as it is"),
+            Err(error) => return tracing::error!(%error, "the keys stay with Windows"),
         };
         // Windows calls the hook in here.
         while GetMessageW(&mut MSG::default(), None, 0, 0).0 > 0 {}
@@ -239,7 +361,7 @@ unsafe extern "system" fn on_key(code: i32, message: WPARAM, data: LPARAM) -> LR
     unsafe { CallNextHookEx(None, code, message, data) }
 }
 
-/// Opens what the key stands for. Returns whether nobody else may get it.
+/// Tells the dock what the key stands for. Returns whether nobody else may get it.
 fn is_taken(stroke: Stroke) -> bool {
     let Some(mut hooked) = HOOKED.get() else {
         return false;
@@ -248,20 +370,24 @@ fn is_taken(stroke: Stroke) -> bool {
     let is_held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
     let verdict = hooked.watch.judge(stroke, hooked.offer, is_held);
     HOOKED.set(Some(hooked));
-    let (opened, is_taken) = match verdict {
+    let (message, code, is_repeated) = match verdict {
         Verdict::Pass => return false,
         Verdict::Swallow => return true,
-        Verdict::Open(opened) => (opened, true),
-        Verdict::OpenAndPass(opened) => (opened, false),
+        Verdict::Open(opened) | Verdict::OpenAndPass(opened) => {
+            (WM_WIN_KEY, opened as usize, false)
+        }
+        Verdict::Switch(key, is_repeated) => (WM_SWITCH_KEY, key as usize, is_repeated),
+        Verdict::Commit => (WM_SWITCH_KEY, SwitchKey::Commit as usize, false),
     };
-    // Windows sees this one before the Windows key goes up, and leaves Start closed.
+    // Windows sees this one before the Windows key goes up, and leaves Start closed. The
+    // same goes for Alt and the menu bar of the app in front.
     press_unassigned_key();
     // SAFETY: posting never waits, and fails harmlessly if the window is gone.
     unsafe {
         let window = Some(hwnd(hooked.window));
-        let _ = PostMessageW(window, WM_WIN_KEY, WPARAM(opened as usize), LPARAM(0));
+        let _ = PostMessageW(window, message, WPARAM(code), LPARAM(is_repeated.into()));
     }
-    is_taken
+    !matches!(verdict, Verdict::OpenAndPass(_) | Verdict::Commit)
 }
 
 #[cfg(test)]
@@ -278,7 +404,7 @@ mod tests {
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_F23, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_RSHIFT, VK_SPACE, VK_TAB,
+        VK_F23, VK_F4, VK_LCONTROL, VK_RSHIFT, VK_SPACE, VK_VOLUME_UP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, PM_REMOVE, WM_NULL,
@@ -292,17 +418,28 @@ mod tests {
             "Shift" => VK_RSHIFT,
             "Ctrl" => VK_LCONTROL,
             "Alt" => VK_LMENU,
+            "RAlt" => VK_RMENU,
             "Tab" => VK_TAB,
+            "Esc" => VK_ESCAPE,
+            "Del" => VK_DELETE,
             "Left" => VK_LEFT,
+            "Right" => VK_RIGHT,
+            "Up" => VK_UP,
+            "Down" => VK_DOWN,
             "Space" => VK_SPACE,
+            "F4" => VK_F4,
             "F23" => VK_F23,
+            "Louder" => VK_VOLUME_UP,
+            "Print" => VK_SNAPSHOT,
             letter => VIRTUAL_KEY(letter.bytes().next().unwrap().into()),
         }
     }
 
     const EVERYTHING: Offer = Offer {
+        win_key: true,
         control_center: true,
         clipboard: true,
+        switcher: true,
     };
 
     /// A keyboard, and behind the hook Windows with an app that somebody types into.
@@ -314,8 +451,12 @@ mod tests {
         held: HashSet<u16>,
         /// Whether Windows would open Start now, if its key went up.
         is_alone: bool,
+        /// Whether the app would go into its menu bar now, if Alt went up.
+        is_alt_alone: bool,
         /// What the dock opened.
         opened: Vec<WinKey>,
+        /// What the switcher of the dock was told, and whether the key only repeated itself.
+        switched: Vec<(SwitchKey, bool)>,
         /// What Windows did, such as `Start` or `Win+E`.
         did: Vec<String>,
         typed: String,
@@ -329,16 +470,21 @@ mod tests {
                 time: u32::MAX - 100, // It starts again every 49 days.
                 held: HashSet::new(),
                 is_alone: false,
+                is_alt_alone: false,
                 opened: Vec::new(),
+                switched: Vec::new(),
                 did: Vec::new(),
                 typed: String::new(),
             }
         }
 
-        fn has_win(&self) -> bool {
-            [VK_LWIN, VK_RWIN]
-                .iter()
-                .any(|key| self.held.contains(&key.0))
+        fn has(&self, keys: [VIRTUAL_KEY; 2]) -> bool {
+            keys.iter().any(|key| self.held.contains(&key.0))
+        }
+
+        /// The dock presses a key that nobody knows, so nothing was pressed alone.
+        fn end_alone(&mut self) {
+            (self.is_alone, self.is_alt_alone) = (false, false);
         }
 
         /// Presses and releases keys: `+Win +E -E -Win`. One that is held repeats itself.
@@ -353,11 +499,12 @@ mod tests {
         fn stroke(&mut self, name: &str, is_down: bool) {
             let key = code(name);
             let time = self.time;
+            let held = &self.held;
             let is_held = |key: VIRTUAL_KEY| match key {
-                VK_SHIFT => self.held.contains(&VK_RSHIFT.0),
-                VK_CONTROL => self.held.contains(&VK_LCONTROL.0),
-                VK_MENU => self.held.contains(&VK_LMENU.0),
-                key => self.held.contains(&key.0),
+                VK_SHIFT => held.contains(&VK_RSHIFT.0),
+                VK_CONTROL => held.contains(&VK_LCONTROL.0),
+                VK_MENU => held.contains(&VK_LMENU.0) || held.contains(&VK_RMENU.0),
+                key => held.contains(&key.0),
             };
             let stroke = Stroke { key, is_down, time };
             match self.watch.judge(stroke, self.offer, is_held) {
@@ -365,29 +512,45 @@ mod tests {
                 Verdict::Swallow => return,
                 Verdict::Open(opened) => {
                     self.opened.push(opened);
-                    self.is_alone = false;
-                    return;
+                    return self.end_alone();
                 }
                 Verdict::OpenAndPass(opened) => {
                     self.opened.push(opened);
-                    self.is_alone = false;
+                    self.end_alone();
+                }
+                Verdict::Switch(key, is_repeated) => {
+                    self.switched.push((key, is_repeated));
+                    return self.end_alone();
+                }
+                Verdict::Commit => {
+                    self.switched.push((SwitchKey::Commit, false));
+                    self.end_alone();
                 }
             }
-            let is_win = name.ends_with("Win");
+            let (is_win, is_alt) = (name.ends_with("Win"), name.ends_with("Alt"));
+            let is_modifier = ["Shift", "Ctrl"].contains(&name);
             if !is_down {
                 self.held.remove(&key.0);
                 if is_win && std::mem::take(&mut self.is_alone) {
                     self.did.push("Start".to_owned());
+                } else if is_alt && std::mem::take(&mut self.is_alt_alone) {
+                    self.did.push("Menu bar".to_owned());
                 }
             } else {
                 let is_new = self.held.insert(key.0);
                 if is_win {
                     self.is_alone |= is_new;
-                } else if self.has_win() {
-                    self.is_alone = false;
-                    self.did.push(format!("Win+{name}"));
-                } else if name.len() == 1 {
-                    self.typed.push_str(name);
+                } else if is_alt {
+                    self.is_alt_alone |= is_new;
+                } else {
+                    self.end_alone();
+                    if self.has([VK_LWIN, VK_RWIN]) {
+                        self.did.push(format!("Win+{name}"));
+                    } else if self.has([VK_LMENU, VK_RMENU]) && !is_modifier {
+                        self.did.push(format!("Alt+{name}"));
+                    } else if name.len() == 1 {
+                        self.typed.push_str(name);
+                    }
                 }
             }
         }
@@ -425,8 +588,9 @@ mod tests {
     }
 
     #[test]
-    fn five_letters_open_what_the_dock_has_for_them() {
+    fn six_keys_open_what_the_dock_has_for_them() {
         for (letter, opened) in [
+            ("Tab", WinKey::Overview),
             ("S", WinKey::Launcher),
             ("X", WinKey::PowerMenu),
             ("P", WinKey::Project),
@@ -458,7 +622,7 @@ mod tests {
         let letters = ('B'..='Z')
             .filter(|c| !"SXPV".contains(*c))
             .map(String::from);
-        let others = ["Tab", "Left", "Space"].map(String::from);
+        let others = ["Left", "Right", "Space"].map(String::from);
         for key in digits.chain(letters).chain(others) {
             for strokes in [
                 format!("+Win +{key} -{key} -Win"),
@@ -476,7 +640,7 @@ mod tests {
     #[test]
     fn a_second_modifier_makes_it_a_shortcut_of_windows() {
         for modifier in ["Shift", "Ctrl", "Alt"] {
-            for letter in ["S", "X", "P", "A", "V"] {
+            for letter in ["S", "X", "P", "A", "V", "Tab"] {
                 let chord = format!("Win+{letter}");
                 for strokes in [
                     format!("+Win +{modifier} +{letter} -{letter} -{modifier} -Win"),
@@ -494,6 +658,11 @@ mod tests {
             ] {
                 assert!(played(&strokes).0.is_empty(), "{strokes}");
             }
+        }
+        // The desktops of Windows.
+        for key in ["Left", "Right", "D", "F4"] {
+            let (opened, did, _) = played(&format!("+Win +Ctrl +{key} -{key} -Ctrl -Win"));
+            assert!(opened.is_empty() && did.contains(&format!("Win+{key}")));
         }
         // The key for Copilot.
         let (opened, ..) = played("+Win +Shift +F23 -F23 -Shift -Win");
@@ -561,6 +730,178 @@ mod tests {
         }
     }
 
+    /// What the switcher is told, for each key.
+    fn switched(strokes: &str) -> Vec<(SwitchKey, bool)> {
+        let mut desk = Desk::new();
+        desk.play(strokes);
+        assert!(desk.held.is_empty(), "{strokes}: {:?}", desk.held);
+        // Neither the app in front nor Windows notices any of it.
+        assert!(desk.did.is_empty(), "{strokes}: {:?}", desk.did);
+        assert!(desk.typed.is_empty() && desk.opened.is_empty(), "{strokes}");
+        desk.switched
+    }
+
+    #[test]
+    fn alt_and_tab_go_through_the_windows() {
+        use SwitchKey::{Cancel, Close, Commit, Down, Next, Previous, Up};
+        for (strokes, expected) in [
+            ("+Alt +Tab -Tab -Alt", &[Next, Commit] as &[_]),
+            ("+RAlt +Tab -Tab -RAlt", &[Next, Commit]),
+            // Whoever is fast lets go of Alt first.
+            ("+Alt +Tab -Alt -Tab", &[Next, Commit]),
+            ("+Alt +Tab -Tab +Tab -Tab -Alt", &[Next, Next, Commit]),
+            ("+Alt +Shift +Tab -Tab -Shift -Alt", &[Previous, Commit]),
+            ("+Shift +Alt +Tab -Tab -Alt -Shift", &[Previous, Commit]),
+            (
+                "+Alt +Tab -Tab +Shift +Tab -Tab -Shift -Alt",
+                &[Next, Previous, Commit],
+            ),
+            (
+                "+Alt +Tab -Tab +Right -Right +Left -Left +Up -Up +Down -Down -Alt",
+                &[Next, Next, Previous, Up, Down, Commit],
+            ),
+            (
+                "+Alt +Tab -Tab +Del -Del +W -W -Alt",
+                &[Next, Close, Close, Commit],
+            ),
+            ("+Alt +Tab -Tab +Esc -Esc -Alt", &[Next, Cancel]),
+            ("+Alt +Tab +Esc -Alt -Esc -Tab", &[Next, Cancel]),
+            // It begins again while Alt is still held.
+            (
+                "+Alt +Tab -Tab +Esc -Esc +Tab -Tab -Alt",
+                &[Next, Cancel, Next, Commit],
+            ),
+        ] {
+            let expected: Vec<_> = expected.iter().map(|key| (*key, false)).collect();
+            assert_eq!(switched(strokes), expected, "{strokes}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_held_goes_on_but_closes_only_one_window() {
+        use SwitchKey::{Cancel, Close, Commit, Next};
+        assert_eq!(
+            switched("+Alt +Tab +Tab +Tab -Tab -Alt"),
+            [(Next, false), (Next, true), (Next, true), (Commit, false)]
+        );
+        // Tab repeats itself until it goes up, and the app must not see that.
+        assert_eq!(
+            switched("+Alt +Tab +Tab -Alt +Tab +Tab -Tab"),
+            [(Next, false), (Next, true), (Commit, false)]
+        );
+        assert_eq!(
+            switched("+Alt +Tab -Tab +Del +Del +Del -Del +W +W -W -Alt"),
+            [
+                (Next, false),
+                (Close, false),
+                (Close, false),
+                (Commit, false)
+            ]
+        );
+        assert_eq!(
+            switched("+Alt +Tab -Tab +Esc +Esc +Esc -Esc -Alt"),
+            [(Next, false), (Cancel, false)]
+        );
+    }
+
+    /// Alt+F4 would close the app behind the switcher.
+    #[test]
+    fn the_app_in_front_gets_nothing_while_the_switcher_is_open() {
+        use SwitchKey::{Commit, Next};
+        let through = [(Next, false), (Commit, false)];
+        for key in ["F4", "Space", "E", "S", "0"] {
+            for strokes in [
+                format!("+Alt +Tab -Tab +{key} +{key} -{key} -Alt"),
+                format!("+Alt +Tab -Tab +{key} -Alt -{key}"),
+            ] {
+                assert_eq!(switched(&strokes), through, "{strokes}");
+            }
+        }
+        // The volume and a picture of the screen are for Windows.
+        for key in ["Louder", "Print"] {
+            let mut desk = Desk::new();
+            desk.play(&format!("+Alt +Tab -Tab +{key} -{key} -Alt"));
+            assert_eq!(desk.did, [format!("Alt+{key}")]);
+            assert_eq!(desk.switched, through);
+        }
+    }
+
+    #[test]
+    fn every_other_shortcut_with_alt_stays_as_it_is() {
+        for key in ["F4", "Esc", "Space", "Left", "Del", "W", "E", "Print"] {
+            let (_, did, typed) = played(&format!("+Alt +{key} -{key} -Alt"));
+            assert_eq!(did, [format!("Alt+{key}")]);
+            assert!(typed.is_empty());
+        }
+        assert_eq!(played("+Alt -Alt").1, ["Menu bar"]);
+        // Ctrl+Alt+Tab stays open without a key, and AltGr is Ctrl and Alt.
+        for strokes in [
+            "+Ctrl +Alt +Tab -Tab -Alt -Ctrl",
+            "+Alt +Ctrl +Tab -Tab -Ctrl -Alt",
+            "+Ctrl +RAlt +Tab -Tab -RAlt -Ctrl",
+            "+Win +Alt +Tab -Tab -Alt -Win",
+            "+Tab -Tab",
+            "+Shift +Tab -Tab -Shift",
+        ] {
+            let mut desk = Desk::new();
+            desk.play(strokes);
+            assert!(desk.switched.is_empty(), "{strokes}");
+            assert!(desk.opened.is_empty() && desk.held.is_empty(), "{strokes}");
+        }
+        // The app has seen it go down, and has to see it go up.
+        let mut desk = Desk::new();
+        desk.play("+Tab +Alt +Tab -Tab -Alt");
+        assert!(desk.switched.is_empty() && desk.held.is_empty());
+    }
+
+    /// The PC was locked, or a question of Windows about an administrator came up.
+    #[test]
+    fn alt_that_went_up_unseen_ends_the_switcher() {
+        let mut desk = Desk::new();
+        desk.play("+Alt +Tab -Tab");
+        desk.held.clear();
+        desk.play("+E -E +W -W +Del -Del");
+        assert_eq!(desk.typed, "EW");
+        assert_eq!(desk.switched, [(SwitchKey::Next, false)]);
+        desk.play("+Alt -Alt");
+        assert_eq!(desk.did, ["Menu bar"], "nothing to go to any more");
+        assert_eq!(desk.switched.len(), 1);
+        desk.play("+Alt +Tab -Tab -Alt");
+        assert_eq!(desk.switched.len(), 3);
+    }
+
+    #[test]
+    fn each_of_the_two_settings_works_without_the_other() {
+        let mut desk = Desk::new();
+        desk.offer = Offer {
+            switcher: false,
+            ..EVERYTHING
+        };
+        desk.play("+Alt +Tab -Tab -Alt +Win -Win +Win +Tab -Tab -Win");
+        assert_eq!(desk.did, ["Alt+Tab"]);
+        assert!(desk.switched.is_empty());
+        assert_eq!(desk.opened, [WinKey::Launcher, WinKey::Overview]);
+
+        let mut desk = Desk::new();
+        desk.offer = Offer {
+            win_key: false,
+            ..EVERYTHING
+        };
+        desk.play("+Alt +Tab -Tab -Alt +Win -Win +Win +Tab -Tab -Win +Win +S -S -Win");
+        assert_eq!(desk.did, ["Start", "Win+Tab", "Win+S"]);
+        assert!(desk.opened.is_empty());
+        assert_eq!(desk.switched.len(), 2);
+
+        assert!(EVERYTHING.is_anything() && desk.offer.is_anything());
+        assert!(!Offer::default().is_anything());
+        let parts = Offer {
+            win_key: false,
+            switcher: false,
+            ..EVERYTHING
+        };
+        assert!(!parts.is_anything(), "nothing to hook for");
+    }
+
     #[test]
     fn the_keys_of_the_dock_itself_do_not_count() {
         let key = |own| KBDLLHOOKSTRUCT {
@@ -589,6 +930,14 @@ mod tests {
             assert_eq!(event_of(key as usize), Some(AppEvent::WinKey(key)));
         }
         assert_eq!(event_of(WinKey::ALL.len()), None);
+        for key in SwitchKey::ALL {
+            for is_repeated in [false, true] {
+                let event = AppEvent::Switch { key, is_repeated };
+                let found = switch_event_of(key as usize, isize::from(is_repeated));
+                assert_eq!(found, Some(event));
+            }
+        }
+        assert_eq!(switch_event_of(SwitchKey::ALL.len(), 0), None);
     }
 
     /// How often Windows has called the hook.
@@ -636,7 +985,7 @@ mod tests {
             ..EVERYTHING
         };
         for offer in [EVERYTHING, less] {
-            let hook = WinKeyHook::start(window_id(window.hwnd()), offer);
+            let hook = KeyHook::start(window_id(window.hwnd()), offer);
             assert_eq!(hook.offer(), offer);
             assert!(is_seen_within(soon));
             let start = Instant::now();
@@ -645,9 +994,9 @@ mod tests {
             assert!(!is_seen_within(moment), "it is gone");
         }
         // Also if it goes before it was there.
-        drop(WinKeyHook::start(window_id(window.hwnd()), EVERYTHING));
+        drop(KeyHook::start(window_id(window.hwnd()), EVERYTHING));
         assert!(!is_seen_within(moment));
-        // No key but the Windows key opens anything.
+        // A key that nobody knows opens nothing.
         let mut message = MSG::default();
         // SAFETY: a standard message loop.
         unsafe {
@@ -656,10 +1005,8 @@ mod tests {
             }
         }
         let events = std::iter::from_fn(|| queue.pop());
-        assert_eq!(
-            events.filter(|e| matches!(e, AppEvent::WinKey(_))).count(),
-            0
-        );
+        let opens = |e: &AppEvent| matches!(e, AppEvent::WinKey(_) | AppEvent::Switch { .. });
+        assert_eq!(events.filter(opens).count(), 0);
     }
 
     /// Nothing else in the dock may look at the keys or the mouse of other apps.

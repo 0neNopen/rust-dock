@@ -10,7 +10,9 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, RECT,
     WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_AppUserModel_RelaunchCommand,
     PKEY_AppUserModel_RelaunchDisplayNameResource, PKEY_AppUserModel_RelaunchIconResource,
@@ -24,6 +26,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, IShellItem, IShellItem2,
@@ -32,19 +35,22 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetAncestor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, CHILDID_SELF,
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GW_OWNER,
-    OBJID_WINDOW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
+    EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTURESTART,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, OBJID_WINDOW,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WPF_RESTORETOMAXIMIZED,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 
 use super::window::{
-    WIN_EVENT_FLYOUT, WIN_EVENT_FOREGROUND, WIN_EVENT_MOVED, WIN_EVENT_TASKBAR, WIN_EVENT_WINDOWS,
-    WM_WIN_EVENTS,
+    cursor_position, rect_px, MonitorInfo, WIN_EVENT_FLYOUT, WIN_EVENT_FOREGROUND,
+    WIN_EVENT_LET_GO, WIN_EVENT_MINIMIZED, WIN_EVENT_MOVED, WIN_EVENT_PRESSED, WIN_EVENT_TASKBAR,
+    WIN_EVENT_WINDOWS, WM_WIN_EVENTS,
 };
 use super::{
     file_name_lower, flyout, hwnd, open_process_for_query, process_image_path, window_class,
@@ -55,6 +61,7 @@ use crate::core::app_identity::{
 };
 use crate::core::dock_state::{Process, RunningWindow};
 use crate::core::events::WindowId;
+use crate::core::geometry::RectPx;
 use crate::dock_store::{app_key, same_key, PinnedApp};
 
 const FRAME_CLASS: &str = "ApplicationFrameWindow";
@@ -480,6 +487,19 @@ thread_local! {
     static PENDING: Cell<u32> = const { Cell::new(0) };
     static FOREGROUND: Cell<WindowId> = const { Cell::new(0) };
     static TRACKED: RefCell<HashSet<WindowId>> = RefCell::new(HashSet::new());
+    static MINIMIZED: RefCell<Vec<WindowId>> = const { RefCell::new(Vec::new()) };
+    static PRESSED: Cell<WindowId> = const { Cell::new(0) };
+    static HELD: Cell<WindowId> = const { Cell::new(0) };
+}
+
+/// The window whose button to minimize it was pressed since the last call.
+pub fn take_pressed() -> Option<WindowId> {
+    Some(PRESSED.take()).filter(|id| *id != 0)
+}
+
+/// The windows on the dock that were minimized since the last call, whoever did that.
+pub fn take_minimized() -> Vec<WindowId> {
+    MINIMIZED.take()
 }
 
 /// The `WIN_EVENT_*` bits collected since the last call.
@@ -510,6 +530,10 @@ fn notify(bits: u32) {
     }
 }
 
+fn is_tracked(id: WindowId) -> bool {
+    TRACKED.with_borrow(|tracked| tracked.contains(&id))
+}
+
 unsafe extern "system" fn on_win_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -526,14 +550,30 @@ unsafe extern "system" fn on_win_event(
     let id = window_id(window);
     let bits = match event {
         EVENT_SYSTEM_FOREGROUND => WIN_EVENT_FOREGROUND | WIN_EVENT_WINDOWS,
+        EVENT_SYSTEM_CAPTURESTART => {
+            // Whatever is pressed gets the pointer until it is let go. It may be a part of
+            // the window.
+            // SAFETY: a read-only query on a handle that may already be stale.
+            let id = window_id(unsafe { GetAncestor(window, GA_ROOT) });
+            if is_tracked(id) && is_on_minimize_button(id) {
+                PRESSED.set(id);
+                HELD.set(id);
+                WIN_EVENT_PRESSED
+            } else {
+                0
+            }
+        }
+        EVENT_SYSTEM_CAPTUREEND if HELD.take() != 0 => WIN_EVENT_LET_GO,
+        EVENT_SYSTEM_MINIMIZESTART if is_tracked(id) => {
+            MINIMIZED.with_borrow_mut(|minimized| minimized.push(id));
+            WIN_EVENT_MINIMIZED | WIN_EVENT_WINDOWS | WIN_EVENT_MOVED
+        }
         EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
             WIN_EVENT_WINDOWS | WIN_EVENT_MOVED
         }
         EVENT_SYSTEM_MOVESIZEEND => WIN_EVENT_MOVED,
         EVENT_OBJECT_LOCATIONCHANGE if id == FOREGROUND.get() => WIN_EVENT_MOVED,
-        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_NAMECHANGE
-            if TRACKED.with_borrow(|tracked| tracked.contains(&id)) =>
-        {
+        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_NAMECHANGE if is_tracked(id) => {
             WIN_EVENT_WINDOWS
         }
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => {
@@ -578,6 +618,8 @@ pub struct WinEventHooks {
     /// Move and size events of the foreground process only. System-wide, they
     /// would fire for every cursor movement.
     location: Option<HWINEVENTHOOK>,
+    /// Only while somebody wants to know it.
+    presses: Option<HWINEVENTHOOK>,
 }
 
 impl WinEventHooks {
@@ -598,9 +640,22 @@ impl WinEventHooks {
         let mut this = Self {
             hooks,
             location: None,
+            presses: None,
         };
         this.follow_foreground();
         this
+    }
+
+    /// Also reports `WIN_EVENT_PRESSED` and `WIN_EVENT_LET_GO`, or does not any more.
+    /// Windows tells of each press then, but nobody follows the pointer.
+    pub fn watch_presses(&mut self, is_wanted: bool) {
+        if is_wanted != self.presses.is_some() {
+            let (first, last) = (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND);
+            let new = is_wanted.then(|| hook(first, last, 0, 0)).flatten();
+            if let Some(old) = std::mem::replace(&mut self.presses, new) {
+                unhook(old);
+            }
+        }
     }
 
     /// Points the move and size hook at the current foreground window.
@@ -653,12 +708,118 @@ impl Drop for WinEventHooks {
         self.hooks
             .drain(..)
             .chain(self.location.take())
+            .chain(self.presses.take())
             .for_each(unhook);
         TARGET.set(0);
         PENDING.set(0);
         FOREGROUND.set(0);
         TRACKED.with_borrow_mut(HashSet::clear);
+        MINIMIZED.take();
+        PRESSED.set(0);
+        HELD.set(0);
     }
+}
+
+/// The first of the three buttons in a title bar. `buttons` is where all of them are, seen
+/// from the corner of the window.
+fn minimize_button(window: &RectPx, buttons: &RectPx) -> RectPx {
+    let first = RectPx {
+        right: buttons.left + buttons.width() / 3,
+        ..*buttons
+    };
+    first.offset(window.left, window.top)
+}
+
+/// Whether the pointer is on the button that minimizes a window. An app that draws its own
+/// buttons somewhere else has bad luck: its window is minimized as well, but the dock does
+/// not know that a moment before.
+fn is_on_minimize_button(id: WindowId) -> bool {
+    let (mut whole, mut buttons) = (RECT::default(), RECT::default());
+    // SAFETY: valid out pointers of the given size. A stale window is an error.
+    let is_known = unsafe {
+        let asked = DwmGetWindowAttribute(
+            hwnd(id),
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&raw mut buttons).cast(),
+            size_of::<RECT>() as u32,
+        );
+        asked.is_ok() && GetWindowRect(hwnd(id), &mut whole).is_ok()
+    };
+    let button = minimize_button(&rect_px(&whole), &rect_px(&buttons));
+    is_known && cursor_position().is_some_and(|(x, y)| button.contains(x, y))
+}
+
+fn placement(id: WindowId) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid out pointer, and the length is set. A stale window is an error.
+    unsafe { GetWindowPlacement(hwnd(id), &mut placement) }.ok()?;
+    Some(placement)
+}
+
+/// How large a window is when it is not minimized, in pixels.
+pub fn restored_size(id: WindowId) -> Option<(f32, f32)> {
+    let place = rect_px(&placement(id)?.rcNormalPosition);
+    Some((place.width() as f32, place.height() as f32))
+}
+
+/// What people see of a window, without the invisible border around it. `None` while it is
+/// minimized.
+pub fn visible_frame(id: WindowId) -> Option<RectPx> {
+    let mut frame = RECT::default();
+    // SAFETY: valid out pointer of the given size. A stale window is an error.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd(id),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut frame).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .ok()?;
+    }
+    (!is_minimized(id)).then(|| rect_px(&frame))
+}
+
+/// Where a minimized window comes back to. Better ask what was seen of it before: this is
+/// for one that was minimized before the dock was there.
+pub fn resting_place(id: WindowId, monitor: &MonitorInfo) -> Option<RectPx> {
+    let placement = placement(id)?;
+    if placement.flags.contains(WPF_RESTORETOMAXIMIZED) {
+        return Some(monitor.work);
+    }
+    // SAFETY: read-only queries on a handle that may be stale.
+    let border = unsafe {
+        let is_sizable = GetWindowLongPtrW(hwnd(id), GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
+        let dpi = GetDpiForWindow(hwnd(id)).max(96);
+        let metric = |index| GetSystemMetricsForDpi(index, dpi);
+        // Only its last pixel is seen.
+        let whole = metric(SM_CXSIZEFRAME) + metric(SM_CXPADDEDBORDER) - 1;
+        if is_sizable {
+            whole
+        } else {
+            0
+        }
+    };
+    let place = rect_px(&placement.rcNormalPosition);
+    // It is counted from the corner of the room beside the taskbar.
+    let (x, y) = (
+        monitor.work.left - monitor.bounds.left,
+        monitor.work.top - monitor.bounds.top,
+    );
+    let place = RectPx {
+        left: place.left + border,
+        right: place.right - border,
+        bottom: place.bottom - border,
+        ..place
+    };
+    Some(place.offset(x, y))
+}
+
+pub fn is_minimized(id: WindowId) -> bool {
+    // SAFETY: a stale window is not iconic.
+    unsafe { IsIconic(hwnd(id)) }.as_bool()
 }
 
 pub fn activate_window(id: WindowId) {
@@ -674,17 +835,12 @@ pub fn activate_window(id: WindowId) {
     }
 }
 
-/// Taskbar behavior: the focused window is minimized, any other is activated.
-pub fn activate_or_toggle_window(id: WindowId) {
-    let window = hwnd(id);
-    // SAFETY: a stale window makes these calls fail harmlessly.
+/// The window goes a few frames later.
+pub fn minimize_window(id: WindowId) {
+    // SAFETY: a stale window makes this call fail harmlessly.
     unsafe {
-        if foreground_window() == Some(id) && !IsIconic(window).as_bool() {
-            let _ = ShowWindowAsync(window, SW_MINIMIZE);
-            return;
-        }
+        let _ = ShowWindowAsync(hwnd(id), SW_MINIMIZE);
     }
-    activate_window(id);
 }
 
 /// Asks a window to close. The app may still prompt the user.
@@ -891,6 +1047,9 @@ pub fn launch_program(programs: &'static [&'static str], arguments: &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::live_test_lock;
+    use crate::platform::window::OverlayWindow;
+    use std::rc::Rc;
     use windows::Win32::Foundation::ERROR_CANCELLED;
 
     /// The next program is for PCs without the first one, not for a user who has
@@ -925,6 +1084,43 @@ mod tests {
             exe_name: exe.into(),
             own_process: false,
         }
+    }
+
+    /// Windows counts the buttons from the corner of the window, and the invisible border
+    /// belongs to it.
+    #[test]
+    fn the_first_of_the_three_buttons_minimizes_a_window() {
+        let window = RectPx::new(300, 200, 1100, 700);
+        let buttons = RectPx::new(655, 1, 793, 31);
+        let button = minimize_button(&window, &buttons);
+        assert_eq!(button, RectPx::new(955, 201, 1001, 231));
+        assert!(button.contains(956, 202) && button.contains(1000, 230));
+        assert!(!button.contains(1001, 210), "this one maximizes it");
+        assert!(!button.contains(954, 210) && !button.contains(960, 231));
+
+        // A window of another app that has no buttons there.
+        let nothing = minimize_button(&window, &RectPx::default());
+        assert!(!nothing.contains(300, 200));
+    }
+
+    /// The picture above a window has to go again if nothing comes of the press.
+    #[test]
+    fn the_dock_hears_when_the_button_of_a_window_is_let_go() {
+        let _live = live_test_lock();
+        let window = OverlayWindow::click_through(Rc::default()).unwrap();
+        TARGET.set(window_id(window.hwnd()));
+        let let_go = || {
+            let (hook, event) = (HWINEVENTHOOK::default(), EVENT_SYSTEM_CAPTUREEND);
+            let (object, child) = (OBJID_WINDOW.0, CHILDID_SELF as i32);
+            // SAFETY: as Windows calls it, and the window is alive.
+            unsafe { on_win_event(hook, event, window.hwnd(), object, child, 0, 0) };
+            take_pending_events()
+        };
+        assert_eq!(let_go(), 0, "it was some other button");
+        HELD.set(7);
+        assert_eq!(let_go(), WIN_EVENT_LET_GO);
+        assert_eq!(let_go(), 0, "only once");
+        TARGET.set(0);
     }
 
     #[test]

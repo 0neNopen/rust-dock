@@ -29,26 +29,26 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindow,
     GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, KillTimer, LoadCursorW, RegisterClassExW,
     RegisterWindowMessageW, RemovePropW, SetCursor, SetForegroundWindow, SetPropW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HTCAPTION, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MA_ACTIVATE, MA_NOACTIVATE, RI_MOUSE_BUTTON_4_DOWN,
-    RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE, WHEEL_DELTA, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE,
+    GW_HWNDNEXT, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, MA_ACTIVATE,
+    MA_NOACTIVATE, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, SC_KEYMENU, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WA_INACTIVE, WHEEL_DELTA,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_SYSMENU,
 };
 
-use super::{hotkeys, power, taskbar, win_key, win_tracker};
+use super::{anim_guard, hotkeys, power, taskbar, win_key, win_tracker};
 use crate::core::events::{AppEvent, KeyPress, Surface, TimerId};
 use crate::core::geometry::RectPx;
 
@@ -62,6 +62,8 @@ pub const WM_SYSTEM_CHANGED: u32 = WM_APP + 4;
 pub const WM_WAVE_MOVED: u32 = WM_APP + 5;
 /// The Windows key was pressed while the dock replaces it.
 pub const WM_WIN_KEY: u32 = WM_APP + 6;
+/// Alt+Tab was pressed, or what follows it. See `win_key`.
+pub const WM_SWITCH_KEY: u32 = WM_APP + 8;
 /// `PixelProbe` has seen something new.
 pub const WM_PIXELS_SEEN: u32 = WM_APP + 7;
 
@@ -70,6 +72,9 @@ pub const WIN_EVENT_FOREGROUND: u32 = 2;
 pub const WIN_EVENT_MOVED: u32 = 4;
 pub const WIN_EVENT_TASKBAR: u32 = 8;
 pub const WIN_EVENT_FLYOUT: u32 = 16;
+pub const WIN_EVENT_MINIMIZED: u32 = 32;
+pub const WIN_EVENT_PRESSED: u32 = 64;
+pub const WIN_EVENT_LET_GO: u32 = 128;
 
 const CLASS_NAME: PCWSTR = w!("RustDockOverlay");
 /// The shell looks for this property, see `ITaskbarList2::MarkFullscreenWindow`.
@@ -494,6 +499,31 @@ impl OverlayWindow {
         }
     }
 
+    /// Puts the window above all apps, but below everything that is always on top. `dock`
+    /// is one of those.
+    pub fn place_above_apps(&self, dock: HWND) {
+        /// The order may change meanwhile, and this must not go round and round.
+        const MOST: usize = 512;
+        let mut lowest = dock;
+        let mut next = dock;
+        for _ in 0..MOST {
+            // SAFETY: read-only queries on handles that may be stale.
+            let found = unsafe {
+                GetWindow(next, GW_HWNDNEXT)
+                    .ok()
+                    .map(|window| (window, GetWindowLongPtrW(window, GWL_EXSTYLE) as u32))
+            };
+            match found {
+                Some((window, style)) if style & WS_EX_TOPMOST.0 != 0 => next = window,
+                _ => break,
+            }
+            if next != self.hwnd {
+                lowest = next;
+            }
+        }
+        self.place_below(lowest);
+    }
+
     /// Follows a press to its end, also outside of the window. A press does that by
     /// itself, until the focus goes to another app.
     pub fn capture_pointer(&self) {
@@ -580,7 +610,7 @@ impl Drop for OverlayWindow {
     }
 }
 
-const TIMERS: [TimerId; 10] = [
+const TIMERS: [TimerId; 12] = [
     TimerId::PreviewIntent,
     TimerId::Leave,
     TimerId::Refresh,
@@ -591,6 +621,8 @@ const TIMERS: [TimerId; 10] = [
     TimerId::HideOsd,
     TimerId::Backdrop,
     TimerId::HandOff,
+    TimerId::Switcher,
+    TimerId::Genie,
 ];
 
 fn timer_code(timer: TimerId) -> usize {
@@ -889,6 +921,11 @@ unsafe extern "system" fn window_proc(
                 push(event);
             }
         }
+        WM_SWITCH_KEY => {
+            if let Some(event) = win_key::switch_event_of(wparam.0, lparam.0) {
+                push(event);
+            }
+        }
         WM_POWERBROADCAST => {
             if surface == Surface::Dock {
                 push(power::event_of(wparam, lparam));
@@ -898,6 +935,10 @@ unsafe extern "system" fn window_proc(
         WM_WIN_EVENTS => {
             let bits = win_tracker::take_pending_events();
             for (bit, event) in [
+                // First, and in the order of what has happened.
+                (WIN_EVENT_PRESSED, AppEvent::MinimizePressed),
+                (WIN_EVENT_LET_GO, AppEvent::MinimizeLetGo),
+                (WIN_EVENT_MINIMIZED, AppEvent::WindowsMinimized),
                 (WIN_EVENT_WINDOWS, AppEvent::WindowsChanged),
                 (WIN_EVENT_FOREGROUND, AppEvent::ForegroundChanged),
                 (WIN_EVENT_MOVED, AppEvent::ForegroundMoved),
@@ -916,14 +957,16 @@ unsafe extern "system" fn window_proc(
         WM_SETTINGCHANGE if surface == Surface::Dock => push(AppEvent::SettingsChanged),
         WM_TIMECHANGE if surface == Surface::Dock => push(AppEvent::TimeChanged),
         WM_CLOSE => push(AppEvent::Exit),
-        // The process may be terminated right after these return, so the taskbar
-        // is restored here rather than from the event queue.
+        // The process may be terminated right after these return, so Windows gets
+        // everything back here rather than from the event queue.
         WM_QUERYENDSESSION => {
             taskbar::restore_taskbar();
+            anim_guard::restore_animation();
             return LRESULT(1);
         }
         WM_ENDSESSION => {
             taskbar::restore_taskbar();
+            anim_guard::restore_animation();
             if wparam.0 != 0 {
                 push(AppEvent::SessionEnding);
             }
@@ -1115,6 +1158,7 @@ mod tests {
             (16, Some(AppEvent::Shortcut(Shortcut::PowerMenu))),
             (17, Some(AppEvent::Shortcut(Shortcut::Launcher))),
             (18, Some(AppEvent::Shortcut(Shortcut::Project))),
+            (20, Some(AppEvent::Shortcut(Shortcut::Overview))),
             (99, None),
         ] {
             // SAFETY: a plain message to our own window.

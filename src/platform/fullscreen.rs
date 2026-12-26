@@ -4,7 +4,6 @@
 //! so monitor coverage is always checked before window styles.
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
@@ -15,10 +14,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, WS_CAPTION,
 };
 
+use super::win_tracker::visible_frame;
 use super::window::{rect_px, MonitorInfo, TASKBAR_MIN_INSET};
 use super::{
-    file_name_lower, open_process_for_query, process_image_path, window_class, window_process_id,
-    NUSA_EXE,
+    file_name_lower, open_process_for_query, process_image_path, window_class, window_id,
+    window_process_id, NUSA_EXE,
 };
 use crate::core::geometry::RectPx;
 
@@ -150,15 +150,8 @@ pub fn probe_foreground(monitor: &MonitorInfo, dock: &RectPx) -> Option<Environm
 
         let mut window = RECT::default();
         GetWindowRect(foreground, &mut window).ok()?;
-        let mut frame = RECT::default();
-        let queried = DwmGetWindowAttribute(
-            foreground,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut frame).cast(),
-            size_of::<RECT>() as u32,
-        );
         let window = rect_px(&window);
-        let frame = queried.map_or(window, |()| rect_px(&frame));
+        let frame = visible_frame(window_id(foreground)).unwrap_or(window);
         let style = GetWindowLongPtrW(foreground, GWL_STYLE) as u32;
         let facts = WindowFacts {
             window,

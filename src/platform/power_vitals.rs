@@ -61,8 +61,9 @@ impl PowerVitals {
     pub fn start(window: Option<WindowId>, file: PathBuf) -> Self {
         let board = Arc::new(Board::new(Vitals::default(), window));
         let shared = board.clone();
+        let worker = Worker::start("power", move |requests| serve(&requests, &shared, &file));
         Self {
-            worker: Worker::start("power", move |requests| serve(&requests, &shared, &file)),
+            worker: worker.that_finishes(), // It gives back what it has changed in Windows.
             board,
             last_number: 0,
             is_watching: false,

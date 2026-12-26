@@ -7,8 +7,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_C, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F1, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    VK_F1, VK_LEFT, VK_LWIN, VK_MENU, VK_OEM_3, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    VK_TAB, VK_UP,
 };
 
 use crate::core::events::{AppEvent, Key, KeyPress, Shortcut};
@@ -149,7 +149,7 @@ pub struct Hotkey {
 
 impl Hotkey {
     /// Reads "Alt+X" or "Ctrl+Shift+F5": any modifiers, and a letter, a digit, a
-    /// function key or the space bar.
+    /// function key, the space bar or the key below Escape.
     pub fn parse(text: &str) -> Option<Self> {
         let (mut modifiers, mut key) = (HOT_KEY_MODIFIERS(0), None);
         for name in text.split('+') {
@@ -209,11 +209,15 @@ impl fmt::Display for Hotkey {
     }
 }
 
+/// What the key below Escape is called. Not every keyboard writes this character with it.
+const BELOW_ESCAPE: &str = "`";
+
 /// The opposite of `key_code`.
 fn key_name(key: VIRTUAL_KEY) -> Option<String> {
     let letter = u8::try_from(key.0).ok().map(char::from);
     match letter {
         _ if key == VK_SPACE => Some("Space".to_owned()),
+        _ if key == VK_OEM_3 => Some(BELOW_ESCAPE.to_owned()),
         Some(letter @ ('A'..='Z' | '0'..='9')) => Some(letter.to_string()),
         _ => {
             let number = key.0.checked_sub(VK_F1.0)? + 1;
@@ -223,8 +227,10 @@ fn key_name(key: VIRTUAL_KEY) -> Option<String> {
 }
 
 fn key_code(name: &str) -> Option<VIRTUAL_KEY> {
-    if name == "space" {
-        return Some(VK_SPACE);
+    match name {
+        "space" => return Some(VK_SPACE),
+        BELOW_ESCAPE => return Some(VK_OEM_3),
+        _ => {}
     }
     if let [letter @ (b'a'..=b'z' | b'0'..=b'9')] = name.as_bytes() {
         return Some(VIRTUAL_KEY(letter.to_ascii_uppercase().into()));
@@ -372,6 +378,7 @@ mod tests {
             ("Win+Alt+F5", hotkey(MOD_WIN | MOD_ALT, VK_F5)),
             ("Control+F13", hotkey(MOD_CONTROL, VK_F13)),
             ("Alt+Space", hotkey(MOD_ALT, VK_SPACE)),
+            ("Alt+`", hotkey(MOD_ALT, VK_OEM_3)),
         ] {
             assert_eq!(Hotkey::parse(text), expected, "{text}");
         }
@@ -411,6 +418,7 @@ mod tests {
             (press(0x74, true, true, false, false), "Ctrl+Shift+F5"),
             (press(0x87, false, false, false, true), "Win+F24"),
             (press(0x30, true, false, false, false), "Ctrl+0"),
+            (press(0xC0, false, false, true, false), "Alt+`"),
         ] {
             assert_eq!(text(press).as_deref(), Some(expected));
             // The settings read what was recorded.
@@ -508,9 +516,11 @@ mod tests {
         let window = OverlayWindow::new(Surface::Dock, Rc::default()).unwrap();
         let (first, second) = ("Ctrl+Alt+Shift+F20", "Ctrl+Alt+Shift+F21");
         let mut shortcuts = Shortcuts::default();
-        let mut sync = |wanted| {
-            shortcuts.sync(window.hwnd(), wanted);
-            Shortcut::ALL.map(|shortcut| shortcuts.problem(shortcut))
+        let mut sync = |[a, b, c, d]: [&str; 4]| {
+            shortcuts.sync(window.hwnd(), [a, b, c, "", d]);
+            let problems = Shortcut::ALL.map(|shortcut| shortcuts.problem(shortcut));
+            assert_eq!(problems[3], None);
+            [problems[0], problems[1], problems[2], problems[4]]
         };
         let (taken, wrong) = (Some(Problem::Taken), Some(Problem::NotAHotkey));
         assert_eq!(sync(["", " ", "", ""]), [None; 4], "all are switched off");
@@ -537,9 +547,9 @@ mod tests {
         assert_eq!(event_of(8), Some(AppEvent::Key(Key::Delete)));
         let keys: Vec<_> = (1..=13).filter_map(event_of).collect();
         assert_eq!(keys, KEYS.map(|(key, ..)| AppEvent::Key(key)));
-        let shortcuts: Vec<_> = (16..=19).filter_map(event_of).collect();
+        let shortcuts: Vec<_> = (16..=20).filter_map(event_of).collect();
         assert_eq!(shortcuts, Shortcut::ALL.map(AppEvent::Shortcut));
-        for unknown in [0, 14, 15, 20, 99] {
+        for unknown in [0, 14, 15, 21, 99] {
             assert_eq!(event_of(unknown), None);
         }
     }

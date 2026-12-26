@@ -216,7 +216,49 @@ Not tried on the real thing: `End task` on a web app inside the browser of the u
   - Persist **all Pinned clips** (texts, `+` notes, and pinned images via lossless WIC PNG in `%APPDATA%\rust-dock\clipboard_pins\` + atomic `clipboard_pins.json`) across restarts, deleting PNG files immediately on Unpin/Delete/Clear, while keeping all unpinned history **100% RAM-only** with all 4 privacy guards.
 ---
 
-### Phase 4 — Glass `Alt+Tab`, `Win+Tab` Mission Control & Liquid-Glass Minimize/Restore Physics *(Next Active Wave — branch `feat/phase4-switcher-overview-genie`)*
+### Phase 4 — Glass `Alt+Tab`, `Win+Tab` Mission Control & Liquid-Glass Minimize/Restore Physics *(Completed & Shipped on `main` — `1022/1022` tests, `1.90 MiB` binary)*
+
+**Phase 4 status (Tasks 27–30): Completed & Shipped on `main` (`1022/1022` tests, `1.90 MiB` binary).** Three new config keys (`replace_alt_tab = false`, `overview_hotkey = "Alt+\`"`, `minimize_animation = true`), no new crate. What was built differently from the text below, or decided on the way, and why:
+- **27, when it appears:** `0.07 s` after `Alt+Tab`. A quick press changes the window and shows nothing, as in Windows.
+- **27, other keys:** While the switcher is open, they reach nobody. The app behind it would take `Alt+F4` for itself.
+- **27, `Alt` that goes up unseen:** The hook sees nothing while the PC is locked or while Windows asks about an administrator. A timer asks every `70 ms` whether `Alt` is still down, and only while the switcher is there. If it is not, no window changes.
+- **27 and 28, ink:** One ink for a pane that is as wide as the screen was lost above every second window. Each name, symbol and field now has the ink of its own place (`ui/tones.rs`), and these two panes blur a little more (`14 DIP`), because the text of the windows behind them ran through the names.
+- **27 and 28, a pointer that rests on the dock:** After `Alt+Tab`, the dock took it for a new visit and opened a preview above the icon. It does not any more.
+- **28, `Desktops ↗`:** Opens Task View with `Win+Tab`. The dock presses it itself, and its own hook lets that through.
+- **28, height:** The pane keeps its size while somebody types, or the cards would jump below the pointer.
+- **29, order:** Windows tells of a minimized window only when it is no longer on the screen. In the first films from the real display, there was a gap of one to three frames after a click on `—`, and then the whole window once more. The dock now hears the press on that button (`EVENT_SYSTEM_CAPTURESTART`, no hook for the mouse) and puts the same picture above the window while the button is still down: no gap in `16` of `16` clicks of `80` and `110 ms`, and one frame in `2` of `8` very quick ones (`65 ms`). What goes without a warning, such as a tap on a touchpad (`8 ms`), joins the stream on its way about `0.1 s` later, and never shows the whole window again.
+- **29, copies of the screen are no proof:** `BitBlt` shows glass as it was, and neither the gap nor the trace below was in its pictures. The films of this phase come from Desktop Duplication.
+- **29, trace on the glass:** After a minimized window, a blue haze stayed on the dock behind the icon. Windows does not blur the glass again when the window below it is destroyed. A few empty frames before that are the cure.
+- **29, Energy Saver and full screen:** Windows animates by itself then, as the user has set it.
+- **29, one switch:** `iMinAnimate` also belongs to maximizing, so a maximized window is at its place at once while the dock animates.
+- **29, watchdog:** It has two duties now and starts with `minimize_animation`, also while the taskbar is visible.
+- **29, no picture:** A window that must not be copied, and one that began minimized, flow as a card of glass with icon and name.
+- **30, exit:** `IconWorker` was not the only one that could be slow. The list of packaged apps took its full `100 ms` when the dock was closed in its first seconds, and every thread had a patience of its own. All of them share `40 ms` now, and `120 ms` after everything is saved the process ends itself. The window of the dock went last, so it stayed on the screen for as long as Windows needed for the process. It goes first now.
+- **30, pictures:** They are encrypted as well, because a pinned screenshot is no less private than a text. Files of Phase 3D are encrypted at the first start.
+
+Measured with the release build beside Nusa and the dock of the user (`1920×1200`, `100%`). Zero child processes and zero WebView2 at all times, except for the watchdog:
+
+| | Working Set | Private | CPU | GPU memory |
+| :--- | :--- | :--- | :--- | :--- |
+| Idle | `2.5 MB` | `0.7 MB` | `0 ms` in 5 s | `32.0 MB` |
+| `Alt+Tab` open, 5 windows | `10–20 MB` | `5–9 MB` | `0–31 ms` in 5 s | `37.5 MB` |
+| 6 s after it | `0.3–3.6 MB` | `0.1–1.3 MB` | `0–16 ms` in 5 s | `34.3 MB` |
+| Window Overview open, 5 windows | `22.1 MB` | `8.6 MB` | `0 ms` in 5 s | `41.9 MB` (`52.0 MB` with 16) |
+| 6 s after it | `3.8–10.9 MB` | `1.5–4.0 MB` | `0–16 ms` in 5 s | `34.6 MB` |
+| A window that is minimized, at most | `38.3 MB` | | `78–188 ms` in `0.9 s` | `54.7 MB` |
+| A window that comes back, at most | `44.9 MB` | | `141–188 ms` in `0.9 s` | `56.2 MB` |
+| 6 s after both | `0.3–4.1 MB` | `0.1–2.0 MB` | `0 ms` in 5 s | `40.0 MB` |
+
+The memory of the GPU while idle is that of the dock itself. The `2–9 MB` that stay afterwards are a cache of the driver, as in Phase 3C and 3D: `40.0 MB` after 2 of these flows and `40.5 MB` after 14.
+
+Frames on the real display: one every `16–17 ms`, about `0.25 s` from the first frame that moves to the icon, whose width goes `35 → 38 → 36 → 34 → 35` pixels within `0.12 s`. Exit (20 of them, also right after the start and in the middle of a flow): out of sight after `14–48 ms`, and the process ended after `54–163 ms` in 19. `taskkill /T /F`: the taskbar after `40–48 ms` (4 of 4), `iMinAnimate` after `45–53 ms` (6 of 6).
+
+**The test PC stands still at times**, also without a test dock: the disk for `0.8–1.9 s` several times in five minutes, and now and then the processor and `dwm.exe` with it (`7.7 GB` of memory, `85 %` full).
+- *Exit:* 5 of about `70` took longer than `200 ms` (`402–1631 ms`). The disk stood still during 4 of them, and nobody watched the fifth. In the two whose threads were watched, the dock had ended itself after `123 ms`, and Windows waited for the disk. With the window going first, the dock is out of sight after `15 ms` in this case, too.
+- *Flows:* `dwm.exe` stood still in the middle of 4 of about `545` flows, for `1.2–2.5 s`. It did not in `440` more that were watched for this, nor in `56` clicks without the animation, which are too few to tell. The cause is not known.
+- *Keys:* 1 of `69` windows that were chosen in the overview by typing and `Enter` was not in front after `0.9 s`. Nobody watched the PC in that run. The dock also answered late to what came next, as it does in such a moment.
+
+Not tried on the real thing: a locked PC and the question about an administrator while `Alt+Tab` is open (only unit tests, because both would have been in the way of the user), Energy Saver (only unit tests), a film with real DRM and a window of an administrator (a test window that forbids copies became a card of glass), a game in full screen with an anti-cheat, `125%` and `150%`, and a second display.
 
 - **Task 27 — Glass `Alt+Tab` Live Switcher (`platform/win_key.rs`, `core/switcher_state.rs`, `ui/switcher_popover.rs`, `config.rs`, `ui/settings_window.rs`, `main.rs`):**
   - Opt-in config `replace_alt_tab = false` (Settings → Launcher & Hotkeys), sharing the dedicated non-blocking `WH_KEYBOARD_LL` thread (zero text logging, unhooked completely when `false` or during fullscreen apps / hidden dock).

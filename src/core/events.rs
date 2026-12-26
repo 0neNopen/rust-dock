@@ -21,6 +21,10 @@ pub enum Surface {
     Project,
     Launcher,
     Clipboard,
+    /// The windows that Alt+Tab goes through.
+    Switcher,
+    /// All open windows.
+    Overview,
     /// All of the screen, while a color is picked from it.
     Eyedropper,
     Settings,
@@ -71,18 +75,20 @@ pub enum Shortcut {
     Launcher,
     Project,
     Clipboard,
+    Overview,
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::PowerMenu,
         Self::Launcher,
         Self::Project,
         Self::Clipboard,
+        Self::Overview,
     ];
 }
 
-/// What the Windows key opens while the dock replaces it: alone, or with a letter.
+/// What the Windows key opens while the dock replaces it: alone, or with another key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinKey {
     /// Alone, or with S.
@@ -95,15 +101,46 @@ pub enum WinKey {
     ControlCenter,
     /// With V.
     Clipboard,
+    /// With Tab.
+    Overview,
 }
 
 impl WinKey {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Launcher,
         Self::PowerMenu,
         Self::Project,
         Self::ControlCenter,
         Self::Clipboard,
+        Self::Overview,
+    ];
+}
+
+/// What a key means between Alt+Tab and the moment when Alt goes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchKey {
+    Next,
+    Previous,
+    /// To the row above.
+    Up,
+    Down,
+    /// Closes the chosen window.
+    Close,
+    /// Everything stays as it was.
+    Cancel,
+    /// Alt went up: the chosen window comes to the front.
+    Commit,
+}
+
+impl SwitchKey {
+    pub const ALL: [Self; 7] = [
+        Self::Next,
+        Self::Previous,
+        Self::Up,
+        Self::Down,
+        Self::Close,
+        Self::Cancel,
+        Self::Commit,
     ];
 }
 
@@ -129,6 +166,10 @@ pub enum TimerId {
     Backdrop,
     /// The app in front may be ready for the keys that the dock has for it.
     HandOff,
+    /// Alt may have gone up unseen while the switcher is open.
+    Switcher,
+    /// Something was pressed, but no window has gone or come back.
+    Genie,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +200,13 @@ pub enum AppEvent {
     DropHover(Option<DropIntent>),
     DropLeave,
     Dropped(Vec<PathBuf>, Option<DropIntent>),
+    /// See `win_tracker::take_minimized`.
+    WindowsMinimized,
+    /// The button in the title bar that minimizes a window is held down. See
+    /// `win_tracker::take_pressed`.
+    MinimizePressed,
+    /// That button was let go, perhaps somewhere else.
+    MinimizeLetGo,
     WindowsChanged,
     ForegroundChanged,
     ForegroundMoved,
@@ -189,6 +237,12 @@ pub enum AppEvent {
     Shortcut(Shortcut),
     /// The Windows key, while the dock replaces it.
     WinKey(WinKey),
+    /// Alt+Tab and what follows it, while the dock replaces that.
+    Switch {
+        key: SwitchKey,
+        /// The key is held, and Windows repeats it.
+        is_repeated: bool,
+    },
     /// The next ones come only from windows that take the focus.
     Typed(Surface, char),
     KeyDown(Surface, KeyPress),

@@ -2,7 +2,8 @@
 //! one list, and each picture in a file of its own.
 //!
 //! Nothing else of the clipboard is ever written down, and what loses its pin leaves the
-//! disk at once.
+//! disk at once. All files are sealed: only the Windows account of the user can read them
+//! (see `sealed`). Those of an older version are sealed at the first start.
 //!
 //! A thread does the work in the order in which it was asked for, and finishes it before
 //! the dock ends. A picture that has lost its pin is deleted first of all, because whatever
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::clipboard_history::Room;
 use super::png;
+use super::sealed::{self, is_sealed};
 use super::worker::{Board, Requests, Worker};
 use crate::config::write_atomic;
 use crate::core::clipboard_state::{
@@ -165,26 +167,42 @@ impl Files {
         let dib = image.dib().and_then(Dib::parse);
         let png = dib.map(|dib| png::encode(&dib).map_err(io::Error::from));
         let missing = || Err(io::ErrorKind::NotFound.into());
-        let written = png.unwrap_or_else(missing).and_then(|png| {
-            let path = self.picture(id);
-            patiently(|| write_atomic(&path, &png))
-        });
+        let path = self.picture(id);
+        let written = png.unwrap_or_else(missing);
+        let written = written.and_then(|png| write_sealed(&path, png));
         written
             .map_err(|error| tracing::warn!(%error, "cannot keep a pinned picture"))
             .is_ok()
     }
 
     fn read_picture(&self, id: ClipId, room: Room) -> Option<ClipImage> {
-        let path = self.picture(id);
-        let png = patiently(|| fs::read(&path));
-        let dib = png.and_then(|png| png::decode(&png).map_err(io::Error::from));
+        let dib = read_sealed(&self.picture(id)).and_then(|mut png| {
+            let dib = png::decode(&png).map_err(io::Error::from);
+            wipe(&mut png);
+            dib
+        });
         let dib = dib.map_err(|error| tracing::warn!(%error, "cannot read a pinned picture"));
         ClipImage::read(dib.ok()?, room)
     }
 
+    /// Seals the picture of a version that did not do that.
+    fn seal_picture(&self, id: ClipId) {
+        let path = self.picture(id);
+        let sealed = patiently(|| fs::read(&path)).and_then(|bytes| {
+            if is_sealed(&bytes) {
+                Ok(())
+            } else {
+                write_sealed(&path, bytes)
+            }
+        });
+        if let Err(error) = sealed {
+            tracing::warn!(%error, "cannot seal a pinned picture");
+        }
+    }
+
     /// Replaces the list. One that nobody could read is copied first, and `is_broken` tells
     /// that.
-    fn write_list(&self, bytes: &[u8], is_broken: &mut bool) {
+    fn write_list(&self, bytes: Vec<u8>, is_broken: &mut bool) {
         let copy = || {
             let mut copy = self.list.as_os_str().to_owned();
             copy.push(".corrupt");
@@ -193,12 +211,25 @@ impl Files {
         let copied = if *is_broken { copy() } else { Ok(()) };
         let written = copied.and_then(|()| {
             *is_broken = false;
-            patiently(|| write_atomic(&self.list, bytes))
+            write_sealed(&self.list, bytes)
         });
         if let Err(error) = written {
             tracing::error!(%error, "cannot write down what is pinned");
         }
     }
+}
+
+/// Nobody finds the plain bytes later, neither on the disk nor in memory.
+fn write_sealed(path: &Path, mut plain: Vec<u8>) -> io::Result<()> {
+    let sealed = patiently(|| sealed::seal(&plain));
+    wipe(&mut plain);
+    let sealed = sealed?;
+    patiently(|| write_atomic(path, &sealed))
+}
+
+/// The plain bytes, which have to be wiped after their use.
+fn read_sealed(path: &Path) -> io::Result<Vec<u8>> {
+    patiently(|| fs::read(path)).and_then(sealed::open)
 }
 
 /// Tries it a few times, unless there is no such file.
@@ -229,6 +260,8 @@ enum Job {
     File(ClipId, ClipImage),
     /// Writes down which pins there are.
     List(Vec<u8>),
+    /// Seals the picture of an older version.
+    Seal(ClipId),
     Delete(ClipId),
     /// The same for a picture that is in memory no longer, but belongs there again.
     TakeBack(ClipId, Room),
@@ -256,9 +289,12 @@ fn serve(requests: &Requests<Job>, files: &Files, mut is_broken: bool, done: &Bo
             } else {
                 Done::NotFiled(id)
             }),
-            Job::List(mut bytes) => {
-                files.write_list(&bytes, &mut is_broken);
-                wipe(&mut bytes);
+            Job::List(bytes) => {
+                files.write_list(bytes, &mut is_broken);
+                None
+            }
+            Job::Seal(id) => {
+                files.seal_picture(id);
                 None
             }
             Job::Delete(id) => {
@@ -309,7 +345,12 @@ impl ClipboardStore {
             folder: list.with_extension(""),
             list,
         };
-        let pins = match fs::read(&files.list) {
+        let mut is_plain = false;
+        let list = fs::read(&files.list).and_then(|bytes| {
+            is_plain = !is_sealed(&bytes);
+            sealed::open(bytes)
+        });
+        let pins = match list {
             Ok(mut bytes) => {
                 let pins = read_list(&bytes);
                 wipe(&mut bytes);
@@ -344,16 +385,32 @@ impl ClipboardStore {
                 store.files.delete_picture(id);
             }
         }
+        if is_plain && !is_broken {
+            store.seal_all(&clips);
+        }
         (store, clips)
+    }
+
+    /// Nothing was sealed in Phase 3D. The list comes last: as long as it is plain, the next
+    /// start does it again.
+    fn seal_all(&mut self, clips: &ClipboardState) {
+        for id in self.filed.clone() {
+            self.send(Job::Seal(id));
+        }
+        match write_list(clips) {
+            Ok(list) => self.send(Job::List(list)),
+            Err(error) => tracing::error!(%error, "cannot list the pins"),
+        }
     }
 
     fn send(&mut self, job: Job) {
         let worker = self.worker.get_or_insert_with(|| {
             let (files, done) = (self.files.clone(), self.done.clone());
             let is_broken = self.is_broken;
-            Worker::start("clipboard-pins", move |requests| {
+            let worker = Worker::start("clipboard-pins", move |requests| {
                 serve(&requests, &files, is_broken, &done);
-            })
+            });
+            worker.that_finishes()
         });
         worker.send(job);
     }
@@ -619,12 +676,112 @@ mod tests {
         store.follow(&clips, ROOM);
         drop(store);
         assert_eq!(files(&dir), ["clipboard_pins.json"]);
-        let list = fs::read_to_string(dir.path().join("clipboard_pins.json")).unwrap();
+        let list = read_sealed(&dir.path().join("clipboard_pins.json")).unwrap();
+        let list = String::from_utf8(list).unwrap();
         assert!(
             list.contains("not a secret") && !list.contains("my secret"),
             "{list}"
         );
         assert!(!list.contains("image"));
+    }
+
+    /// What the files of a folder have in them, one after the other.
+    fn contents(dir: &TempDir) -> Vec<(String, Vec<u8>)> {
+        let read = |name: String| {
+            let path = dir.path().join(&name);
+            let bytes = fs::read(&path);
+            let bytes = bytes.or_else(|_| fs::read(dir.path().join("clipboard_pins").join(&name)));
+            (name, bytes.unwrap())
+        };
+        files(dir).into_iter().map(read).collect()
+    }
+
+    fn assert_all_sealed(dir: &TempDir) {
+        let contents = contents(dir);
+        assert!(!contents.is_empty());
+        for (name, bytes) in contents {
+            assert!(bytes.starts_with(b"RDCP1\0"), "{name} is plain");
+            let has = |part: &[u8]| bytes.windows(part.len()).any(|window| window == part);
+            assert!(!has(b"pins") && !has(b"milk") && !has(b"PNG"), "{name}");
+        }
+    }
+
+    #[test]
+    fn nobody_can_read_the_files_without_the_account_of_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut clips) = open(&dir);
+        pin(&mut clips, text("buy milk"));
+        pin(&mut clips, photo(1));
+        store.follow(&clips, ROOM);
+        drop(store);
+        assert_eq!(files(&dir), ["2.png", "clipboard_pins.json"]);
+        assert_all_sealed(&dir);
+        let (store, clips) = open(&dir);
+        assert_eq!(clips.clips().len(), 2);
+        assert!(store.is_idle(), "nothing has to be sealed again");
+    }
+
+    /// As it was written in Phase 3D.
+    #[test]
+    fn what_an_older_version_has_pinned_stays_and_is_sealed_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("clipboard_pins");
+        fs::create_dir(&folder).unwrap();
+        let ClipKind::Image(whole) = photo(7) else {
+            unreachable!()
+        };
+        let dib = Dib::parse(whole.dib().unwrap()).unwrap();
+        fs::write(folder.join("5.png"), png::encode(&dib).unwrap()).unwrap();
+        let (width, height) = whole.size;
+        let list = format!(
+            "{{\n  \"pins\": [\n    {{ \"id\": 9, \"copied\": 1790000000, \"text\": \"buy milk\" }},\n    \
+             {{ \"id\": 5, \"copied\": 1780000000, \"image\": {{ \"width\": {width}, \
+             \"height\": {height}, \"print\": {} }} }}\n  ]\n}}",
+            whole.print
+        );
+        fs::write(dir.path().join("clipboard_pins.json"), list).unwrap();
+
+        let check = |clips: &ClipboardState| {
+            let ids: Vec<_> = clips.clips().iter().map(|clip| clip.id).collect();
+            assert_eq!(ids, [9, 5]);
+            assert_eq!(clips.get(9).unwrap().content, text("buy milk"));
+        };
+        let (store, clips) = open(&dir);
+        check(&clips);
+        drop(store);
+        assert_eq!(files(&dir), ["5.png", "clipboard_pins.json"]);
+        assert_all_sealed(&dir);
+
+        let (mut store, mut clips) = open(&dir);
+        check(&clips);
+        assert!(store.is_idle());
+        store.fetch(5, ROOM);
+        let fetched = until(&mut store, &mut clips, |_, fetched| !fetched.is_empty());
+        assert_eq!(fetched[0].1.as_ref(), Some(&whole));
+    }
+
+    /// Such as after the folder was copied to another PC.
+    #[test]
+    fn a_list_of_somebody_else_is_kept_as_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, mut clips) = open(&dir);
+        pin(&mut clips, text("mine"));
+        store.follow(&clips, ROOM);
+        drop(store);
+        let path = dir.path().join("clipboard_pins.json");
+        let mut foreign = fs::read(&path).unwrap();
+        let last = foreign.len() - 1;
+        foreign[last] ^= 1;
+        fs::write(&path, &foreign).unwrap();
+        let (mut store, mut clips) = open(&dir);
+        assert!(clips.clips().is_empty() && store.is_idle());
+        assert!(fs::read(&path).unwrap() == foreign);
+        pin(&mut clips, text("new"));
+        store.follow(&clips, ROOM);
+        drop(store);
+        let copy = dir.path().join("clipboard_pins.json.corrupt");
+        assert!(fs::read(copy).unwrap() == foreign);
+        assert_eq!(open(&dir).1.clips().len(), 1);
     }
 
     #[test]
@@ -671,6 +828,7 @@ mod tests {
             let name = |job: &Job| match job {
                 Job::File(id, _) => format!("file {id}"),
                 Job::List(_) => "list".to_owned(),
+                Job::Seal(id) => format!("seal {id}"),
                 Job::Delete(id) => format!("delete {id}"),
                 Job::TakeBack(id, _) => format!("take back {id}"),
                 Job::Show(id, _) | Job::Fetch(id, _) => format!("read {id}"),

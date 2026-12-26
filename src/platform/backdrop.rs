@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::screen::Picture;
 use super::worker::{Board, Requests, Wake, Worker};
-use crate::core::contrast::{Film, Meter};
+use crate::core::contrast::{Film, LightMap, Meter};
 use crate::core::events::WindowId;
 use crate::core::geometry::RectPx;
 
@@ -31,13 +31,17 @@ pub struct Look {
     pub parts: Vec<RectPx>,
     /// The tint, which does not cover these parts.
     pub film: Film,
+    /// Whether the glass is so wide that each place on it matters. Then there is only one
+    /// part, and it is where the glass will be.
+    pub wants_map: bool,
 }
 
 /// How bright the glass of a window is, from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Seen {
     pub window: WindowId,
     pub luminance: f32,
+    pub map: Option<LightMap>,
 }
 
 /// The rows and columns of a part, in a copy of `area`. Without the cells that it only
@@ -51,7 +55,25 @@ fn cells(area: &RectPx, part: &RectPx) -> (Range<usize>, Range<usize>) {
     )
 }
 
-fn measure(look: &Look) -> Option<f32> {
+/// The average light of each place, from a copy of `area` with rows of this length.
+fn map(area: &RectPx, rows: &[&[[u8; 4]]], columns: usize, meter: &Meter) -> LightMap {
+    const SIDE: usize = (LightMap::CELL / CELL) as usize;
+    let mut cells = Vec::new();
+    for rows in rows.chunks(SIDE) {
+        for left in (0..columns).step_by(SIDE) {
+            let right = (left + SIDE).min(columns);
+            let pixels = rows.iter().filter_map(|row| row.get(left..right)).flatten();
+            cells.push(meter.average(pixels.map(rgb)).unwrap_or_default());
+        }
+    }
+    LightMap::new(*area, columns.div_ceil(SIDE), cells)
+}
+
+fn rgb(&[blue, green, red, _]: &[u8; 4]) -> [u8; 3] {
+    [red, green, blue]
+}
+
+fn measure(look: &Look) -> Option<Seen> {
     let around = look.parts.iter().copied().reduce(RectPx::union)?;
     let (columns, rows) = (around.width() / CELL, around.height() / CELL);
     let area = RectPx {
@@ -69,10 +91,13 @@ fn measure(look: &Look) -> Option<f32> {
         let rows = all.get(rows).unwrap_or_default().iter();
         rows.filter_map(move |row| row.get(columns.clone()))
     });
-    let colors = seen
-        .flatten()
-        .map(|&[blue, green, red, _]| [red, green, blue]);
-    Meter::below(&look.film).average(colors)
+    let meter = Meter::below(&look.film);
+    let columns = columns as usize;
+    Some(Seen {
+        window: look.window,
+        luminance: meter.average(seen.flatten().map(rgb))?,
+        map: look.wants_map.then(|| map(&area, &all, columns, &meter)),
+    })
 }
 
 /// Only the last question about each window matters.
@@ -88,14 +113,14 @@ fn newest(looks: Vec<Look>) -> Vec<Look> {
 fn serve(requests: &Requests<Look>, found: &Board<Vec<Seen>>) {
     while let Wake::Request(looks) = requests.batch_until(None) {
         for look in newest(looks) {
-            let Some(luminance) = measure(&look) else {
+            let Some(new) = measure(&look) else {
                 continue;
             };
-            let window = look.window;
+            let (window, luminance) = (new.window, new.luminance);
             tracing::debug!(window, luminance, "light behind the glass");
             found.write(|seen| {
                 seen.retain(|seen| seen.window != window);
-                seen.push(Seen { window, luminance });
+                seen.push(new);
             });
         }
     }
@@ -139,7 +164,22 @@ mod tests {
             window,
             parts: parts.to_vec(),
             film: Film::default(),
+            wants_map: false,
         }
+    }
+
+    #[test]
+    fn a_map_has_the_average_light_of_each_place() {
+        let (white, black) = ([255; 4], [0, 0, 0, 255]);
+        // 6 columns and 5 rows of a copy, which is 24 by 20 pixels on the screen.
+        let picture: Vec<[u8; 4]> = (0..30)
+            .map(|cell| if cell % 6 < 2 { white } else { black })
+            .collect();
+        let rows: Vec<&[[u8; 4]]> = picture.chunks_exact(6).collect();
+        let area = RectPx::new(200, 300, 224, 320);
+        let meter = Meter::below(&Film::default());
+        let expected = LightMap::new(area, 2, vec![0.5, 0.0, 0.5, 0.0]);
+        assert_eq!(map(&area, &rows, 6, &meter), expected);
     }
 
     #[test]

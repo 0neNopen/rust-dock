@@ -112,6 +112,10 @@ pub enum Switch {
     AutoPaste,
     /// The launcher instead of Start.
     WinKey,
+    /// The switcher of the dock instead of that of Windows.
+    AltTab,
+    /// A window flows into its icon on the dock.
+    Minimize,
     /// The wave that music makes on the dock.
     AudioWave,
     /// The pill that shows what the Fn keys change.
@@ -119,7 +123,7 @@ pub enum Switch {
 }
 
 impl Switch {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Autostart,
         Self::HideTaskbar,
         Self::DebugLog,
@@ -138,6 +142,8 @@ impl Switch {
         Self::Clipboard,
         Self::AutoPaste,
         Self::WinKey,
+        Self::AltTab,
+        Self::Minimize,
         Self::AudioWave,
         Self::HardwareOsd,
     ];
@@ -162,6 +168,8 @@ impl Switch {
             Self::Clipboard => &mut config.enable_clipboard_history,
             Self::AutoPaste => &mut config.clipboard_auto_paste,
             Self::WinKey => &mut config.intercept_win_key,
+            Self::AltTab => &mut config.replace_alt_tab,
+            Self::Minimize => &mut config.minimize_animation,
             Self::AudioWave => &mut config.dock_audio_wave,
             Self::HardwareOsd => &mut config.show_hardware_osd,
         })
@@ -198,6 +206,8 @@ impl Switch {
             Self::Clipboard => "Clipboard history",
             Self::AutoPaste => "Paste emoji and symbols at once",
             Self::WinKey => "Replace Windows key shortcuts",
+            Self::AltTab => "Replace Alt+Tab",
+            Self::Minimize => "Liquid minimize animation",
             Self::AudioWave => "Liquid music wave",
             Self::HardwareOsd => "Show what the Fn keys change",
         }
@@ -219,16 +229,23 @@ impl Switch {
             Self::Media => Some("Off by default, because Nusa has media controls."),
             Self::FileSearch => Some("On the desktop, in Downloads and in Documents."),
             Self::Clipboard => Some(
-                "Pinned texts, notes and pictures stay after restart; \
-                 unpinned history stays only in memory.",
+                "Pinned texts, notes and pictures stay after restart (encrypted for your \
+                 Windows account).\nUnpinned history stays only in memory.",
             ),
             Self::AutoPaste => {
                 Some("For emoji, kaomoji and symbols. The Clipboard tab only copies.")
             }
             Self::WinKey => Some(
-                "Replaces Win, Win+S, Win+X, Win+P, Win+A and Win+V.\n\
+                "Replaces Win, Win+S, Win+X, Win+P, Win+A, Win+V and Win+Tab.\n\
                  Uses a keyboard hook; turn off if a game anti-cheat objects.",
             ),
+            Self::AltTab => Some(
+                "Replaces Alt+Tab with Clear Liquid Glass previews.\n\
+                 Uses a keyboard hook; off in fullscreen games.",
+            ),
+            Self::Minimize => {
+                Some("Windows flow into their icon on the dock, and out of it again.")
+            }
             Self::AudioWave => Some("Rests in silence and while the battery is saved."),
             Self::HardwareOsd => {
                 Some("Volume, microphone, brightness and radios, instead of the Windows pop-up.")
@@ -443,6 +460,7 @@ pub fn hotkey(config: &Config, shortcut: Shortcut) -> &str {
         Shortcut::Launcher => &config.launcher_hotkey,
         Shortcut::Project => &config.project_hotkey,
         Shortcut::Clipboard => &config.clipboard_hotkey,
+        Shortcut::Overview => &config.overview_hotkey,
     }
 }
 
@@ -452,6 +470,7 @@ fn hotkey_mut(config: &mut Config, shortcut: Shortcut) -> &mut String {
         Shortcut::Launcher => &mut config.launcher_hotkey,
         Shortcut::Project => &mut config.project_hotkey,
         Shortcut::Clipboard => &mut config.clipboard_hotkey,
+        Shortcut::Overview => &mut config.overview_hotkey,
     }
 }
 
@@ -461,6 +480,7 @@ pub fn hotkey_title(shortcut: Shortcut) -> &'static str {
         Shortcut::Launcher => "Launcher",
         Shortcut::Project => "Project to a display",
         Shortcut::Clipboard => "Show clipboard, emoji and symbols",
+        Shortcut::Overview => "Window overview",
     }
 }
 
@@ -632,7 +652,7 @@ impl Tab {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::General => "Manage startup, the Windows taskbar, and the settings file.",
-            Self::Dock => "Set visibility, size, position, and magnification.",
+            Self::Dock => "Set visibility, size, position, and motion.",
             Self::Appearance => "Tune glass clarity, blur, tint, and contrast live.",
             Self::ControlCenter => "Choose what the island beside the dock shows.",
             Self::Launcher => "Choose what the launcher finds, and set the global hotkeys.",
@@ -659,7 +679,10 @@ impl Tab {
                     Row::Switch(Switch::Magnification),
                     Row::Slider(Slider::Peak),
                 ],
-                &[Row::Switch(Switch::AudioWave)],
+                &[
+                    Row::Switch(Switch::Minimize),
+                    Row::Switch(Switch::AudioWave),
+                ],
             ],
             Self::Appearance => &[
                 &[Row::Presets],
@@ -697,13 +720,14 @@ impl Tab {
                     Row::Hotkey(Shortcut::Launcher),
                     Row::Hotkey(Shortcut::PowerMenu),
                     Row::Hotkey(Shortcut::Project),
+                    Row::Hotkey(Shortcut::Overview),
                 ],
                 &[
                     Row::Switch(Switch::Clipboard),
                     Row::Hotkey(Shortcut::Clipboard),
                     Row::Switch(Switch::AutoPaste),
                 ],
-                &[Row::Switch(Switch::WinKey)],
+                &[Row::Switch(Switch::WinKey), Row::Switch(Switch::AltTab)],
             ],
         }
     }
@@ -973,6 +997,7 @@ mod tests {
             (Shortcut::Launcher, "Alt+Space"),
             // It was off from the beginning.
             (Shortcut::Project, "Alt+P"),
+            (Shortcut::Overview, "Alt+`"),
         ] {
             hotkeys.switch(&mut config, shortcut, false);
             assert_eq!(hotkey(&config, shortcut), "");

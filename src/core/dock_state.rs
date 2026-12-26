@@ -4,6 +4,7 @@ use crate::config::VisibilityMode;
 use crate::core::animation::Spring1D;
 use crate::core::drop_map::{gap_at, DropIntent};
 use crate::core::events::{UiAction, WindowId};
+use crate::core::genie::{self, BOUNCE};
 use crate::dock_store::{app_key, is_aumid_key, same_key, PinnedApp};
 
 /// Resting icon size in unscaled DIPs. Size springs work in this unit.
@@ -107,6 +108,10 @@ pub enum Popover {
     Project,
     /// The texts that were copied last.
     Clipboard,
+    /// The windows that Alt+Tab goes through.
+    Switcher,
+    /// All open windows, and a field to find one.
+    Overview,
 }
 
 impl Popover {
@@ -121,8 +126,22 @@ impl Popover {
             Self::ControlCenter | Self::Project => Some(DockTarget::Controls),
             Self::Calendar => Some(DockTarget::Clock),
             Self::Launcher | Self::PowerMenu => Some(DockTarget::Launcher),
-            Self::Preview(_) | Self::AppMenu(_) | Self::Clipboard => None,
+            Self::Preview(_)
+            | Self::AppMenu(_)
+            | Self::Clipboard
+            | Self::Switcher
+            | Self::Overview => None,
         }
+    }
+
+    /// Whether a dock that hides on its own comes back for it. Alt+Tab is over too soon.
+    fn holds_dock(&self) -> bool {
+        !matches!(self, Self::Switcher)
+    }
+
+    /// Whether it has the focus, and closes when it loses it.
+    fn takes_focus(&self) -> bool {
+        matches!(self, Self::Launcher | Self::Overview)
     }
 }
 
@@ -171,6 +190,9 @@ pub struct DockState {
     holds_files: bool,
     /// The key of the app that would open them, and what its label says for as long.
     opens_with: Option<(String, String)>,
+    /// The key of the app whose icon has just caught a window, and for how long it has
+    /// bounced since then, in seconds.
+    caught: Option<(String, f32)>,
     slide: Spring1D,
 }
 
@@ -195,6 +217,7 @@ impl DockState {
             drop_slot: None,
             holds_files: false,
             opens_with: None,
+            caught: None,
             slide: Spring1D::new(0.0, SLIDE_OMEGA, 0.002),
         }
     }
@@ -209,6 +232,26 @@ impl DockState {
 
     pub fn index_of(&self, key: &str) -> Option<usize> {
         self.items.iter().position(|item| same_key(item.key(), key))
+    }
+
+    /// Which icon a window belongs to.
+    pub fn owner_of(&self, window: WindowId) -> Option<usize> {
+        let owns = |item: &DockItem| item.windows.iter().any(|own| own.id == window);
+        self.items.iter().position(owns)
+    }
+
+    /// A window has arrived in its icon, which bounces.
+    pub fn catch(&mut self, window: WindowId) {
+        let index = self.owner_of(window);
+        self.caught = index.map(|index| (self.items[index].key().to_owned(), 0.0));
+    }
+
+    /// How large an icon is because of what it has caught, compared with its usual size.
+    pub fn bounce(&self, item: &DockItem) -> f32 {
+        match &self.caught {
+            Some((key, age)) if same_key(key, item.key()) => genie::bounce(age / BOUNCE),
+            _ => 1.0,
+        }
     }
 
     /// Rebuilds the row: pinned apps in their stored order, then running apps
@@ -599,7 +642,9 @@ impl DockState {
             | Popover::Launcher
             | Popover::PowerMenu
             | Popover::Project
-            | Popover::Clipboard => true,
+            | Popover::Clipboard
+            | Popover::Switcher
+            | Popover::Overview => true,
         }
     }
 
@@ -641,7 +686,12 @@ impl DockState {
             Some(Popover::Calendar) => target != Some(DockTarget::Clock),
             Some(Popover::Launcher) => target != Some(DockTarget::Launcher),
             Some(
-                Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project | Popover::Clipboard,
+                Popover::PowerMenu
+                | Popover::AppMenu(_)
+                | Popover::Project
+                | Popover::Clipboard
+                | Popover::Switcher
+                | Popover::Overview,
             ) => true,
         }
     }
@@ -659,10 +709,10 @@ impl DockState {
     }
 
     /// Raw input is registered only while something can be dismissed by an
-    /// outside click. The launcher has the focus, and closes when it loses it.
+    /// outside click. What has the focus closes when it loses it.
     pub fn raw_input_should_be_active(&self) -> bool {
         let popover = self.popover.as_ref();
-        popover.is_some_and(|open| *open != Popover::Launcher) || self.menu_open
+        popover.is_some_and(|open| !open.takes_focus()) || self.menu_open
     }
 
     pub fn mode(&self) -> VisibilityMode {
@@ -729,7 +779,7 @@ impl DockState {
     pub fn is_engaged(&self) -> bool {
         self.engaged
             || self.held
-            || self.popover.is_some()
+            || self.popover.as_ref().is_some_and(Popover::holds_dock)
             || self.menu_open
             || self.holds_files
             || self.dragging().is_some()
@@ -769,11 +819,17 @@ impl DockState {
     }
 
     pub fn needs_animation_tick(&self) -> bool {
-        !self.slide.is_settled() || self.items.iter().any(|item| !item.size.is_settled())
+        !self.slide.is_settled()
+            || self.items.iter().any(|item| !item.size.is_settled())
+            || self.caught.is_some()
     }
 
     pub fn tick(&mut self, dt: f32) {
         self.slide.tick(dt);
+        if let Some((_, age)) = &mut self.caught {
+            *age += dt;
+        }
+        self.caught.take_if(|(_, age)| *age >= BOUNCE);
         for item in &mut self.items {
             item.size.tick(dt);
         }
@@ -865,6 +921,36 @@ mod tests {
     }
 
     const CENTERS: [f32; 4] = [22.0, 74.0, 126.0, 178.0];
+
+    #[test]
+    fn an_icon_bounces_only_after_it_has_caught_a_window() {
+        let windows = [window(1, "a"), window(2, "a"), window(3, "c")];
+        let mut state = state(&["a", "b"], &windows, Some(1));
+        settle(&mut state);
+        assert_eq!(state.owner_of(2), Some(0));
+        assert_eq!(state.owner_of(3), Some(2));
+        assert_eq!(state.owner_of(9), None);
+
+        state.catch(2);
+        assert!(state.needs_animation_tick());
+        let mut largest = 1.0f32;
+        let mut time = 0.0;
+        while state.needs_animation_tick() {
+            state.tick(1.0 / 120.0);
+            time += 1.0 / 120.0;
+            largest = largest.max(state.bounce(&state.items()[0]));
+            assert_eq!(state.bounce(&state.items()[1]), 1.0);
+            assert_eq!(state.bounce(&state.items()[2]), 1.0);
+            assert!(time < 1.0, "it never rests");
+        }
+        assert!(largest > 1.05 && largest < 1.15, "{largest}");
+        assert!((0.11..=0.15).contains(&time), "{time}");
+        assert_eq!(state.bounce(&state.items()[0]), 1.0);
+
+        // The window was closed on its way.
+        state.catch(9);
+        assert!(!state.needs_animation_tick());
+    }
 
     #[test]
     fn pinned_come_first_and_running_apps_follow() {
@@ -1176,6 +1262,8 @@ mod tests {
             Popover::AppMenu("a".into()),
             Popover::Project,
             Popover::Clipboard,
+            Popover::Switcher,
+            Popover::Overview,
         ] {
             assert!(state.open(next.clone()));
             assert_eq!(state.popover(), Some(&next));
@@ -1195,6 +1283,7 @@ mod tests {
             (Popover::AppMenu("a".into()), App(0)),
             (Popover::Project, Controls),
             (Popover::Clipboard, App(0)), // It has no button at all.
+            (Popover::Overview, App(0)),
         ] {
             let mut state = state(&["a"], &[], None);
             state.set_environment(false, true);
@@ -1203,8 +1292,8 @@ mod tests {
             state.set_hovered(Some(button));
             assert!(state.open(popover.clone()));
             assert!(state.is_engaged());
-            // Windows tells the launcher when the user clicks somewhere else.
-            let takes_focus = popover == Popover::Launcher;
+            // Windows tells these two when the user clicks somewhere else.
+            let takes_focus = [Popover::Launcher, Popover::Overview].contains(&popover);
             assert_eq!(state.raw_input_should_be_active(), !takes_focus);
             assert_eq!(state.tooltip(), None);
             state.reconcile(&[pin("a")], &[], None);
@@ -1264,6 +1353,8 @@ mod tests {
             (Popover::AppMenu("a".into()), &[]),
             (Popover::Project, &[]),
             (Popover::Clipboard, &[]),
+            (Popover::Switcher, &[]),
+            (Popover::Overview, &[]),
         ] {
             let mut state = state(&["a"], &[window(1, "a")], None);
             assert!(state.open(popover));
@@ -1306,6 +1397,27 @@ mod tests {
         }
         state.set_user_hidden(false);
         assert_eq!(state.phase(), DockPhase::AutoHidden, "it hides again");
+    }
+
+    /// It is over before a hidden dock has come up.
+    #[test]
+    fn alt_and_tab_leave_a_hidden_dock_where_it_is() {
+        let mut state = state(&["a"], &[window(1, "a")], None);
+        state.set_mode(VisibilityMode::AutoHide);
+        settle(&mut state);
+        assert!(state.summon(Popover::Switcher));
+        assert_eq!(state.popover(), Some(&Popover::Switcher));
+        assert_eq!(state.phase(), DockPhase::AutoHidden);
+        assert!(!state.needs_animation_tick() && state.is_fully_hidden());
+        // A click beside it closes it.
+        assert!(state.raw_input_should_be_active());
+        state.reconcile(&[pin("a")], &[], None);
+        assert_eq!(state.popover(), Some(&Popover::Switcher));
+        assert!(state.close_popover());
+        assert!(state.summon(Popover::Overview));
+        assert_eq!(state.phase(), DockPhase::Visible);
+        state.set_environment(true, false);
+        assert!(!state.summon(Popover::Switcher), "Windows has its own");
     }
 
     #[test]

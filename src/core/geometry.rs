@@ -150,3 +150,46 @@ impl RectPx {
         self.bottom - self.top
     }
 }
+
+/// The largest centered rectangle with the source's shape. Never enlarges.
+pub fn aspect_fit(source_w: f32, source_h: f32, area: &RectF) -> RectF {
+    let scale = if source_w > 0.0 && source_h > 0.0 {
+        (area.w / source_w).min(area.h / source_h).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (w, h) = (source_w * scale, source_h * scale);
+    RectF::new(area.center_x() - w / 2.0, area.y + (area.h - h) / 2.0, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: RectF = RectF::new(10.0, 20.0, 184.0, 98.0);
+
+    #[test]
+    fn pictures_keep_their_shape_and_stay_centered() {
+        for (w, h) in [(1920.0, 1080.0), (600.0, 1200.0), (3000.0, 100.0)] {
+            let fit = aspect_fit(w, h, &AREA);
+            assert!((fit.w / fit.h - w / h).abs() / (w / h) < 0.001);
+            assert!(fit.w <= AREA.w + 0.001 && fit.h <= AREA.h + 0.001);
+            assert!(
+                fit.w > AREA.w - 0.001 || fit.h > AREA.h - 0.001,
+                "fills one axis"
+            );
+            assert!((fit.center_x() - AREA.center_x()).abs() < 0.001);
+            assert!((fit.y - AREA.y - (AREA.bottom() - fit.bottom())).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn small_or_empty_pictures_are_not_enlarged() {
+        let fit = aspect_fit(50.0, 20.0, &AREA);
+        assert_eq!((fit.w, fit.h), (50.0, 20.0));
+        for (w, h) in [(0.0, 100.0), (100.0, 0.0), (-5.0, 5.0)] {
+            let fit = aspect_fit(w, h, &AREA);
+            assert_eq!((fit.w, fit.h), (0.0, 0.0));
+        }
+    }
+}

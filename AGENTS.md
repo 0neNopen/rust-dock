@@ -8,7 +8,7 @@ Use this file as the primary briefing when handing `D:\rust-dock` to any AI codi
 
 You are building **`rust-dock`**, a pure-native **Windows 11 Clear Liquid Glass Dockbar & Unified Center-Axis Shell Replacement** in **Rust** (`windows-rs` + Win32 + `Windows.UI.Composition` `CreateBackdropBrush` + Direct2D/DirectWrite + `taffy`).
 
-**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), Phase 3B (`ce651d4`), Phase 3C (`6cc9c63`), and Phase 3D (`22ea045`, `931/931` tests, `1.80 MiB` binary) are complete and shipped on `main`.** Current focus is **Phase 4 (Tasks 27–30)**: Glass `Alt+Tab` Live Switcher, Glass `Win+Tab` Window Overview / Mission Control, Liquid-Glass Minimize & Restore ("Genie / Suck-In") Animation with crash-safe `SPI_SETANIMATION` watchdog guard, instant `IconWorker` shutdown, and native Windows DPAPI encryption for `clipboard_pins.json` — **zero Windhawk, zero WebView2, 100% offline**. Future optional work is **Task 31**.
+**Phase 1 (`f82382f`), Phase 2A (`b51c555`), Phase 2B (`46d4b7b`), Phase 3A (`3fd333f`), Phase 3A+ (`3ae1a66`), Phase 3B (`ce651d4`), Phase 3C (`6cc9c63`), Phase 3D (`22ea045`), and Phase 4 (Tasks 27–30, `1022/1022` tests, `1.90 MiB` binary) are complete and shipped on `main`**: Glass `Alt+Tab` Live Switcher, Glass `Win+Tab` Window Overview / Mission Control, Liquid-Glass Minimize & Restore ("Genie / Suck-In") Animation with crash-safe `SPI_SETANIMATION` watchdog guard, instant shutdown, and native Windows DPAPI encryption for pinned clipboard texts, notes, and pictures — **zero Windhawk, zero WebView2, 100% offline**. Future optional work is **Task 31**.
 
 Read these project specs **before writing any code**:
 1. `PRD.md` — Product scope, Center-Axis Nusa coexistence contract, Phase 2 requirements, acceptance criteria.
@@ -35,18 +35,21 @@ Read these project specs **before writing any code**:
 
 1. **Coexist with Nusa (`nusa.exe`) — No Top Notch, No Top Menu Bar:**
    - NEVER build a top-center notch, File Shelf, or Top Menu Bar.
-   - Top-center (`y = 0..240 DIP`) belongs exclusively to `nusa.exe`. Every popover (Previews, Control Center, Calendar, Project, Clipboard, App Launcher) MUST clamp strictly to `y >= 240 DIP` (only the temporary click-through Eyedropper loupe follows the cursor freely while picking a color).
+   - Top-center (`y = 0..240 DIP`) belongs exclusively to `nusa.exe`. Every popover (Previews, Control Center, Calendar, Project, Clipboard, App Launcher, `Alt+Tab`, Window Overview) MUST clamp strictly to `y >= 240 DIP` (only the temporary click-through Eyedropper loupe follows the cursor freely while picking a color, and a window that flows into its icon begins where it was, but always below the windows of Nusa).
    - Exclude `nusa.exe` from dock running-window lists and fullscreen detection.
 2. **Zero WebView2 / Chromium / Electron / Windhawk:**
    - Pure native Rust + Windows SDK only — **including the Phase 2C Visual Settings GUI**.
    - Idle Working Set MUST stay `< 30 MB` (use throttled `SetProcessWorkingSetSize(-1, -1)` after idle settle and after closing popovers/Settings), idle CPU `0.0%`, zero child browser processes.
-   - Popovers (`Preview`, `ControlCenter`, `Calendar`, `Project`, `Clipboard`, `Launcher`, `HudOsd`) and `Eyedropper` MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
+   - Popovers (`Preview`, `ControlCenter`, `Calendar`, `Project`, `Clipboard`, `Launcher`, `Switcher`, `Overview`, `HudOsd`), `Eyedropper` and `GenieWindow` MUST drop GPU surfaces on close (`0 MB` idle GPU). Settings GUI MUST call `DestroyWindow` and drop all state on close (`0 MB` idle RAM).
 3. **Never Repeat Known Win32 Bugs (See `ARCHITECTURE.md` Section 2):**
    - Never rely on `WM_NCHITTEST` `HTTRANSPARENT` for cross-process click-through — use tight `SetWindowRgn` (`CreateRectRgn`, freeing `HRGN` ONLY on `0` return, never passing null/invalid `HRGN`).
-   - Never install `WH_MOUSE_LL` or global keyboard Raw Input. Never install `WH_KEYBOARD_LL` by default — ONLY when the user explicitly opts into `intercept_win_key = true`, running on a dedicated non-blocking hook thread that inspects strictly `Win` chords (`Win`, `Win+S/X/P/A/V`), never records typed text, and unhooks immediately on disable/exit/fullscreen. Otherwise use bottom edge-peek region + popover-only mouse `RIDEV_INPUTSINK` + `RegisterHotKey` (`Alt+Space`, `Alt+X`, `Alt+P`, `Alt+V`).
+   - Never install `WH_MOUSE_LL` or global keyboard Raw Input. Never install `WH_KEYBOARD_LL` by default — ONLY when the user explicitly opts into `intercept_win_key = true` or `replace_alt_tab = true`, running on one dedicated non-blocking hook thread for both (`platform/win_key.rs`, the only file that may set a hook) that inspects strictly `Win` chords (`Win`, `Win+S/X/P/A/V/Tab`) and `Alt+Tab` (with the keys of the switcher while that is open), never records typed text, and unhooks immediately on disable/exit/fullscreen. Otherwise use bottom edge-peek region + popover-only mouse `RIDEV_INPUTSINK` + `RegisterHotKey` (`Alt+Space`, `Alt+X`, `Alt+P`, `Alt+V`, ``Alt+` ``).
    - Never block the UI thread on WinRT `IAsyncOperation` or WMI brightness calls — run on a worker thread with bounded timeouts and cancellation on stop.
    - Never reject Chromium/Brave `F11` fullscreen via early `IsZoomed && WS_CAPTION` return — always check `DWMWA_EXTENDED_FRAME_BOUNDS` against `rcMonitor` and `rcWork` first.
-   - Never hide `Shell_TrayWnd` without spawning the detached `--taskbar-watchdog` trampoline process first.
+   - Never hide `Shell_TrayWnd` or change `iMinAnimate` without spawning the detached `--taskbar-watchdog` trampoline process first (`platform/watchdog.rs`). Both belong to the user: after every live test, look whether they are as before.
+   - Never let the user see a window go before its picture is on the screen (`ui/genie_window.rs`). `EVENT_SYSTEM_MINIMIZESTART` arrives when the window is gone already, so a picture that comes after it must not show the whole window again.
+   - Never destroy a window that the glass of the dock has just blurred. Let it draw some empty frames first, or its last picture stays on the glass.
+   - Never judge glass or an animation by a copy with `BitBlt`. It shows our glass as it was. Film the display with Desktop Duplication.
    - Never hold `&mut [u8]` slices across Win32 `DrawIconEx` GDI calls (`noalias` UB).
    - Always use `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE` on transparent composition surfaces.
    - Always intercept `WM_CLOSE` on overlay windows (return `LRESULT(0)`, emit `Exit`) and guard `GWLP_USERDATA` with `try_state()` + `IsWindow` so `Drop` is the sole owner of `DestroyWindow`.
@@ -58,7 +61,7 @@ Read these project specs **before writing any code**:
    - Never draw a page of color emoji with `DrawText` on the UI thread (`8–25 ms` for each new one). Use the pictures of `ui/emoji.rs`.
    - Never take the program of a window for its app. TikTok is a window of `msedge.exe`, and only the AppUserModelID of the window says so. Ask `core/app_identity.rs`, and never let the pin of a browser take the window of a web app.
    - Never end a process in any other way than through `core/end_task.rs`, which is asked again right before each one (`is_wanted`). Never end `explorer.exe`, `ApplicationFrameHost.exe` or the browser behind a web app, and never try `End task` on the apps of the user: start a test program of your own.
-   - Never write anything of the clipboard to the disk or into the log unless the user has pinned it, and delete it at once when the pin is gone, before anything else is written (`platform/clipboard_store.rs`). Tests use a folder of their own, never `%APPDATA%\rust-dock`.
+   - Never write anything of the clipboard to the disk or into the log unless the user has pinned it, and then only sealed (`platform/sealed.rs`), and delete it at once when the pin is gone, before anything else is written (`platform/clipboard_store.rs`). Tests use a folder of their own, never `%APPDATA%\rust-dock`.
    - Always serialize live D3D11/Composition tests via `live_test_lock()` so parallel `cargo test` never flakes.
 4. **Strict Anti-AI-Slop Visual Craft:**
    - Follow `DESIGN_SYSTEM.md` verbatim. Default theme MUST remain neutral Clear Liquid Glass (no default neon gradients, no colored outer drop shadows, no Unicode emoji in UI chrome — use `src/ui/icons_vec.rs`).

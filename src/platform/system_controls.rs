@@ -53,7 +53,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_B, VK_CONTROL, VK_D, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_LWIN, VK_N, VK_OEM_PERIOD, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN,
-    VK_V,
+    VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, IsWindowVisible, PostMessageW, SetWindowPos, SC_MONITORPOWER,
@@ -1032,6 +1032,12 @@ pub fn open_notifications() {
 /// Shows the desktop, or brings all windows back.
 pub fn show_desktop() {
     press_for_shell(VK_D);
+}
+
+/// Opens the overview of Windows, which also has its desktops. The hook of the dock lets
+/// this key pass, because the dock has pressed it.
+pub fn show_desktops() {
+    press_for_shell(VK_TAB);
 }
 
 /// Presses a key that no keyboard has and that means nothing to any app.

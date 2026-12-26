@@ -14,22 +14,24 @@ use windows::Win32::Foundation::{
     D2DERR_RECREATE_TARGET, DXGI_STATUS_OCCLUDED, E_INVALIDARG, E_UNEXPECTED, HMODULE, HWND,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2U, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1DeviceContext3,
+    ID2D1Factory, ID2D1Factory1, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
-    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_ROUNDED_RECT, D2D1_SPRITE_OPTIONS_NONE, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -502,6 +504,8 @@ pub struct GlassSurface {
     frost: Option<FrostBrush>,
     /// The blur of `frost`, in pixels.
     blur: f32,
+    /// The glass blurs at least this much, in DIPs.
+    least_blur: f32,
     /// The frost of the first pane of a dialog.
     dense_frost: Option<FrostBrush>,
     root: ContainerVisual,
@@ -511,6 +515,11 @@ pub struct GlassSurface {
 impl GlassSurface {
     pub fn set_opacity(&self, opacity: f32) {
         let _ = self.root.SetOpacity(opacity);
+    }
+
+    /// Lets the text of the windows behind the glass dissolve, whatever the settings say.
+    pub fn set_least_blur(&mut self, blur: f32) {
+        self.least_blur = blur;
     }
 
     /// Detaches the content while the window is hidden, so that DWM has no
@@ -773,9 +782,72 @@ impl Fonts {
 
 /// A small picture on the GPU, for as long as this exists.
 pub struct Photo {
+    bitmap: ID2D1Bitmap1,
     brush: ID2D1BitmapBrush1,
     /// In pixels.
     pub size: (u32, u32),
+}
+
+/// Some rows of a picture, and where they are drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Strip {
+    /// The first row, and the one after the last.
+    pub rows: (u32, u32),
+    pub place: RectF,
+    pub opacity: f32,
+}
+
+impl Strip {
+    fn part(&self, photo: &Photo) -> D2D_RECT_U {
+        let (top, bottom) = self.rows;
+        D2D_RECT_U {
+            left: 0,
+            top,
+            right: photo.size.0,
+            bottom: bottom.min(photo.size.1),
+        }
+    }
+
+    /// What its pixels are multiplied with.
+    fn shade(&self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: self.opacity,
+        }
+    }
+}
+
+/// `None` if the pixels are no picture of this size, or the GPU has no room.
+fn upload(context: &ID2D1DeviceContext, size: (u32, u32), bgra: &[u8]) -> Option<Photo> {
+    let row = size.0.checked_mul(4)?;
+    if size.1 == 0 || bgra.len() != row as usize * size.1 as usize {
+        return None;
+    }
+    let properties = bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_NONE);
+    let (width, height) = size;
+    // SAFETY: the pixels cover `height` rows of `row` bytes.
+    let bitmap = unsafe {
+        let size = D2D_SIZE_U { width, height };
+        context.CreateBitmap(size, Some(bgra.as_ptr().cast()), row, &properties)
+    };
+    photo_of(context, bitmap.ok()?, size).ok()
+}
+
+fn photo_of(context: &ID2D1DeviceContext, bitmap: ID2D1Bitmap1, size: (u32, u32)) -> Result<Photo> {
+    let look = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+    };
+    // SAFETY: the bitmap belongs to the device of the context.
+    let brush = unsafe { context.CreateBitmapBrush(&bitmap, Some(&look), None)? };
+    Ok(Photo {
+        bitmap,
+        brush,
+        size,
+    })
 }
 
 /// Many small pictures of the same size, side by side in one bitmap. A bitmap for each of
@@ -900,6 +972,12 @@ impl Renderer {
         self.style.ink(self.is_clear(), self.dark)
     }
 
+    /// The light and the dark ink, for a pane that has both. They are the same if the
+    /// settings want only one.
+    pub fn inks(&self) -> [Ink; 2] {
+        [0.0, 1.0].map(|dark| self.style.ink(self.is_clear(), dark))
+    }
+
     /// Whether glass shows the desktop at all.
     fn is_clear(&self) -> bool {
         self.transparency && self.frost.is_some()
@@ -951,6 +1029,7 @@ impl Renderer {
             picture: None,
             frost: self.frost_brush(),
             blur: 0.0,
+            least_blur: 0.0,
             dense_frost: None,
             root,
             _target: target,
@@ -1176,7 +1255,7 @@ impl Renderer {
         self.place_glass(surface, glass)?;
         let ink = self.style.ink(self.is_blurred(surface), self.dark);
         let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
-        self.paint(swap, surface.dpi, ink, scale, paint)?;
+        self.paint(&swap.target, surface.dpi, ink, scale, paint)?;
         swap.present(self.waits)
     }
 
@@ -1190,7 +1269,7 @@ impl Renderer {
         self.place_glass(surface, dialog.glass)?;
         self.place_picture(surface, dialog.picture.as_ref())?;
         let swap = surface.swap.as_ref().ok_or(E_UNEXPECTED)?;
-        self.paint(swap, surface.dpi, dialog.ink, 1.0, paint)?;
+        self.paint(&swap.target, surface.dpi, dialog.ink, 1.0, paint)?;
         swap.present(self.waits)
     }
 
@@ -1224,7 +1303,7 @@ impl Renderer {
             visual.SetClip(&clip)?;
             let swap = self.create_swap_chain(&visual, size, surface.dpi)?;
             let area = (size.0 as f32 / dpi, size.1 as f32 / dpi);
-            self.paint(&swap, surface.dpi, Ink::LIGHT, 1.0, |canvas| {
+            self.paint(&swap.target, surface.dpi, Ink::LIGHT, 1.0, |canvas| {
                 (picture.paint)(canvas, area);
             })?;
             swap.present(false)?;
@@ -1261,7 +1340,7 @@ impl Renderer {
     fn place_glass(&self, surface: &mut GlassSurface, glass: &[Glass]) -> Result<()> {
         let (dpi, blurred) = (surface.dpi_scale(), self.is_blurred(surface));
         // Text on the desktop grows with the DPI, so the blur does as well.
-        let blur = self.style.blur * dpi;
+        let blur = self.style.blur.max(surface.least_blur) * dpi;
         if let Some(frost) = surface.frost.as_ref().filter(|_| surface.blur != blur) {
             frost.set_blur(blur)?;
             if let Some(dense) = &surface.dense_frost {
@@ -1290,9 +1369,33 @@ impl Renderer {
         unused.iter_mut().try_for_each(GlassPane::hide)
     }
 
+    /// Brings a picture to the GPU, see `Canvas::upload`.
+    pub fn upload(&self, size: (u32, u32), bgra: &[u8]) -> Option<Photo> {
+        upload(&self.gpu.context, size, bgra)
+    }
+
+    /// Draws something that is not on the screen, but can be drawn there as a picture.
+    /// Its canvas is in pixels.
+    pub fn paint_photo(
+        &mut self,
+        size: (u32, u32),
+        scale: f32,
+        paint: impl FnOnce(&mut Canvas),
+    ) -> Result<Photo> {
+        let (width, height) = size;
+        let properties = bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_TARGET);
+        // SAFETY: the properties are complete, and there are no pixels to read yet.
+        let bitmap = unsafe {
+            let size = D2D_SIZE_U { width, height };
+            self.gpu.context.CreateBitmap(size, None, 0, &properties)?
+        };
+        self.paint(&bitmap, 96, self.ink(), scale, paint)?;
+        photo_of(&self.gpu.context, bitmap, size)
+    }
+
     fn paint(
         &mut self,
-        swap: &SwapChain,
+        target: &ID2D1Bitmap1,
         dpi: u32,
         ink: Ink,
         scale: f32,
@@ -1302,7 +1405,7 @@ impl Renderer {
         // SAFETY: draw calls are enclosed by `BeginDraw` and `EndDraw`, and the
         // target belongs to the same device.
         unsafe {
-            context.SetTarget(&swap.target);
+            context.SetTarget(target);
             context.SetDpi(dpi as f32, dpi as f32);
             context.BeginDraw();
             context.Clear(Some(&D2D1_COLOR_F::default()));
@@ -1424,12 +1527,10 @@ impl Renderer {
             for (index, item) in state.items().iter().enumerate() {
                 let being_dragged = layout.drag_icon.is_some_and(|(i, _)| i == index);
                 let opacity = if being_dragged { 0.3 } else { 1.0 };
-                canvas.icon(
-                    item.key(),
-                    item.name(),
-                    &place_icon(&layout.icons[index]),
-                    opacity,
-                );
+                let icon = &layout.icons[index];
+                let grows = icon.w * (state.bounce(item) - 1.0) / 2.0;
+                let icon = place_icon(&icon.inset(-grows, -grows));
+                canvas.icon(item.key(), item.name(), &icon, opacity);
                 if let Some(dots) = &layout.dots[index] {
                     let color = if dots.focused {
                         ink.dot_active
@@ -1834,29 +1935,65 @@ impl Canvas<'_> {
     /// Brings a picture to the GPU, with four bytes for each pixel: blue, green, red and
     /// alpha, multiplied with alpha. `None` if that fails.
     pub fn upload(&self, size: (u32, u32), bgra: &[u8]) -> Option<Photo> {
-        let row = size.0.checked_mul(4)?;
-        if size.1 == 0 || bgra.len() != row as usize * size.1 as usize {
-            return None;
+        upload(&self.gpu.context, size, bgra)
+    }
+
+    /// Draws many parts of a picture in one go. Their edges are not smoothed, so a picture
+    /// needs an empty margin for that.
+    pub fn strips(&self, photo: &Photo, strips: &[Strip]) {
+        let count = strips.len() as u32;
+        if count == 0 {
+            return;
         }
-        let context = &self.gpu.context;
-        let properties = bitmap_properties(96.0, D2D1_BITMAP_OPTIONS_NONE);
-        let look = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        let places: Vec<_> = strips.iter().map(|strip| d2d_rect(&strip.place)).collect();
+        let parts: Vec<_> = strips.iter().map(|strip| strip.part(photo)).collect();
+        let shades: Vec<_> = strips.iter().map(Strip::shade).collect();
+        let draw = || unsafe {
+            let context: ID2D1DeviceContext3 = self.gpu.context.cast()?;
+            let batch = context.CreateSpriteBatch()?;
+            batch.AddSprites(
+                count,
+                places.as_ptr(),
+                Some(parts.as_ptr()),
+                Some(shades.as_ptr()),
+                None,
+                size_of::<D2D_RECT_F>() as u32,
+                size_of::<D2D_RECT_U>() as u32,
+                size_of::<D2D1_COLOR_F>() as u32,
+                0,
+            )?;
+            // The only mode that it works with.
+            context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            let mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+            let bitmap = &photo.bitmap;
+            context.DrawSpriteBatch(&batch, 0, count, bitmap, mode, D2D1_SPRITE_OPTIONS_NONE);
+            context.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            Ok::<_, windows::core::Error>(())
         };
-        let (width, height) = size;
-        let brush = unsafe {
-            context
-                .CreateBitmap(
-                    D2D_SIZE_U { width, height },
-                    Some(bgra.as_ptr().cast()),
-                    row,
-                    &properties,
-                )
-                .and_then(|bitmap| context.CreateBitmapBrush(&bitmap, Some(&look), None))
+        if let Err(error) = draw() {
+            tracing::warn!(%error, "cannot draw the parts of a picture");
+        }
+    }
+
+    /// A line around a shape with these corners.
+    pub fn trace(&self, corners: &[(f32, f32)], width: f32, color: ColorRgba) {
+        let point = |&(x, y): &(f32, f32)| Vector2 { X: x, Y: y };
+        let [first, rest @ ..] = corners else {
+            return;
         };
-        brush.ok().map(|brush| Photo { brush, size })
+        let rest: Vec<_> = rest.iter().map(point).collect();
+        let draw = || unsafe {
+            let context = &self.gpu.context;
+            let path = context.GetFactory()?.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.BeginFigure(point(first), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            context.DrawGeometry(&path, self.solid(color), width, None);
+            Ok::<_, windows::core::Error>(())
+        };
+        let _ = draw(); // Without it, there is only a line less.
     }
 
     /// One of the pictures of a sheet, in the middle of `cell` and on whole pixels.
@@ -2384,7 +2521,7 @@ pub(crate) mod tests {
         ) -> Result<()> {
             let ink = self.style.ink(self.is_blurred(surface), self.dark);
             let swap = surface.swap.as_ref().unwrap();
-            self.paint(swap, surface.dpi, ink, scale, paint)
+            self.paint(&swap.target, surface.dpi, ink, scale, paint)
         }
 
         /// The pixels of something that is drawn with this ink.
@@ -2395,7 +2532,8 @@ pub(crate) mod tests {
             paint: impl FnOnce(&mut Canvas),
         ) -> Frame {
             let swap = surface.swap.as_ref().unwrap();
-            self.paint(swap, surface.dpi, ink, 1.0, paint).unwrap();
+            let target = &swap.target;
+            self.paint(target, surface.dpi, ink, 1.0, paint).unwrap();
             self.read_back(surface)
         }
 

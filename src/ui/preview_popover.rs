@@ -6,17 +6,12 @@
 use std::rc::Rc;
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
-};
+use windows::Win32::Foundation::HWND;
 
 use crate::core::dock_state::ItemWindow;
 use crate::core::events::{Surface, WindowId};
-use crate::core::geometry::{RectF, RectPx};
-use crate::platform::hwnd;
+use crate::core::geometry::{aspect_fit, RectF};
+use crate::platform::thumbnail::Thumbnail;
 use crate::platform::window::EventQueue;
 use crate::ui::compositor::{Glass, Renderer, Rim, TextAlign, TextStyle};
 use crate::ui::popover::{Placement, PopoverWindow};
@@ -53,17 +48,6 @@ pub struct PopoverLayout {
 pub enum PopoverHit {
     Card(usize),
     Close(usize),
-}
-
-/// The largest centered rectangle with the source's shape. Never enlarges.
-pub fn aspect_fit(source_w: f32, source_h: f32, area: &RectF) -> RectF {
-    let scale = if source_w > 0.0 && source_h > 0.0 {
-        (area.w / source_w).min(area.h / source_h).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (w, h) = (source_w * scale, source_h * scale);
-    RectF::new(area.center_x() - w / 2.0, area.y + (area.h - h) / 2.0, w, h)
 }
 
 /// Arranges as many cards as fit, in rows of equal length.
@@ -134,65 +118,6 @@ impl PopoverLayout {
         } else {
             PopoverHit::Card(index)
         })
-    }
-}
-
-/// A registered DWM thumbnail.
-struct Thumbnail(isize);
-
-impl Thumbnail {
-    fn register(target: HWND, source: WindowId) -> Option<Self> {
-        // SAFETY: DWM validates both windows. The target outlives the thumbnail
-        // because it is declared after it in `PreviewPopover`.
-        unsafe { DwmRegisterThumbnail(target, hwnd(source)) }
-            .ok()
-            .map(Self)
-    }
-
-    fn source_size(&self) -> (f32, f32) {
-        // SAFETY: the thumbnail is registered while `self` lives.
-        let size = unsafe { DwmQueryThumbnailSourceSize(self.0) }.unwrap_or_default();
-        (size.cx as f32, size.cy as f32)
-    }
-
-    fn show(&self, rect: &RectPx, opacity: f32) {
-        let properties = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: RECT {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            },
-            opacity: (opacity * 255.0).round() as u8,
-            fVisible: true.into(),
-            ..Default::default()
-        };
-        // SAFETY: as above. It fails harmlessly once the source is gone.
-        unsafe {
-            let _ = DwmUpdateThumbnailProperties(self.0, &properties);
-        }
-    }
-
-    fn hide(&self) {
-        let properties = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_VISIBLE,
-            fVisible: false.into(),
-            ..Default::default()
-        };
-        // SAFETY: as in `show`.
-        unsafe {
-            let _ = DwmUpdateThumbnailProperties(self.0, &properties);
-        }
-    }
-}
-
-impl Drop for Thumbnail {
-    fn drop(&mut self) {
-        // SAFETY: registered in `register` and unregistered only here.
-        unsafe {
-            let _ = DwmUnregisterThumbnail(self.0);
-        }
     }
 }
 
@@ -331,9 +256,7 @@ impl PreviewPopover {
         let (entries, layout, hover) = (&self.entries, &self.layout, self.hover);
         // Asked once per frame, so that image and placeholder never disagree.
         let images: Vec<_> = entries.iter().map(Entry::live_image).collect();
-        // DWM applies thumbnail changes a frame before composition commits, so
-        // the images fade in slightly after the glass behind them.
-        let image_opacity = ((self.window.opacity() - 0.4) / 0.6).clamp(0.0, 1.0);
+        let image_opacity = self.window.picture_opacity();
         for ((entry, image), card) in entries.iter().zip(&images).zip(&layout.cards) {
             match image {
                 Some((thumbnail, w, h)) => {
@@ -391,33 +314,6 @@ mod tests {
     use crate::core::dock_state::Process;
     use crate::platform::{live_test_lock, OleGuard};
     use crate::ui::popover::tests::place;
-
-    const AREA: RectF = RectF::new(10.0, 20.0, 184.0, 98.0);
-
-    #[test]
-    fn thumbnails_keep_their_shape_and_stay_centered() {
-        for (w, h) in [(1920.0, 1080.0), (600.0, 1200.0), (3000.0, 100.0)] {
-            let fit = aspect_fit(w, h, &AREA);
-            assert!((fit.w / fit.h - w / h).abs() / (w / h) < 0.001);
-            assert!(fit.w <= AREA.w + 0.001 && fit.h <= AREA.h + 0.001);
-            assert!(
-                fit.w > AREA.w - 0.001 || fit.h > AREA.h - 0.001,
-                "fills one axis"
-            );
-            assert!((fit.center_x() - AREA.center_x()).abs() < 0.001);
-            assert!((fit.y - AREA.y - (AREA.bottom() - fit.bottom())).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn small_or_empty_sources_are_not_enlarged() {
-        let fit = aspect_fit(50.0, 20.0, &AREA);
-        assert_eq!((fit.w, fit.h), (50.0, 20.0));
-        for (w, h) in [(0.0, 100.0), (100.0, 0.0), (-5.0, 5.0)] {
-            let fit = aspect_fit(w, h, &AREA);
-            assert_eq!((fit.w, fit.h), (0.0, 0.0));
-        }
-    }
 
     #[test]
     fn cards_have_the_design_size_and_disjoint_parts() {

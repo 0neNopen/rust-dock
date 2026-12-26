@@ -1,5 +1,6 @@
 //! Win32 and COM integration.
 
+pub mod anim_guard;
 pub mod audio_events;
 pub mod audio_mixer;
 pub mod audio_wave;
@@ -26,9 +27,13 @@ pub mod png;
 pub mod power;
 pub mod power_vitals;
 pub mod screen;
+pub mod sealed;
+pub mod snapshot;
 pub mod system_controls;
 pub mod taskbar;
+pub mod thumbnail;
 pub mod tray;
+pub mod watchdog;
 pub mod wifi_scan;
 pub mod win_key;
 pub mod win_tracker;

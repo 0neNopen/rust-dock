@@ -8,11 +8,14 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::core::animation::Spring1D;
+use crate::core::contrast::LightMap;
 use crate::core::events::Surface;
 use crate::core::geometry::{RectF, RectPx};
 use crate::platform::window::{cursor_position, EventQueue, MonitorInfo, OverlayWindow};
 use crate::ui::compositor::{Canvas, Glass, GlassSurface, Renderer};
 use crate::ui::shadow::{Depth, PaneShadow, Shade};
+use crate::ui::theme;
+use crate::ui::tones::Tones;
 
 const SCREEN_MARGIN: f32 = 8.0;
 /// The top of the monitor belongs to Nusa and its file shelf.
@@ -60,6 +63,16 @@ impl Placement {
             .min(rightmost)
             .max(SCREEN_MARGIN);
         RectF::new(x, self.bottom - height, width, height)
+    }
+
+    /// The same in the middle of the monitor, or below that as far as Nusa's zone needs it.
+    pub fn in_the_middle(&self, width: f32, height: f32) -> RectF {
+        let screen = self.monitor.bounds.height() as f32 / self.monitor.dpi_scale();
+        let y = ((screen - height) / 2.0)
+            .min(self.bottom - height)
+            .max(NUSA_ZONE_HEIGHT);
+        let x = (self.viewport_w() - width) / 2.0;
+        RectF::new(x.max(SCREEN_MARGIN), y, width, height)
     }
 
     /// The same beside a point: below it and on its right, or on the other side where the
@@ -249,6 +262,9 @@ pub struct PopoverWindow {
     shadow: Option<PaneShadow>,
     /// `None` for the usual one, see `depth_of`.
     depth: Option<Depth>,
+    /// See `wide`.
+    is_wide: bool,
+    light: Option<Rc<LightMap>>,
     reveal: Spring1D,
     frame: RectPx,
     /// The part of it that is there. See `limit_to`.
@@ -260,6 +276,10 @@ pub struct PopoverWindow {
     /// The window that had the focus before this one.
     before: HWND,
     queue: Rc<EventQueue>,
+}
+
+fn picture_opacity(glass: f32) -> f32 {
+    ((glass - 0.4) / 0.6).clamp(0.0, 1.0)
 }
 
 impl PopoverWindow {
@@ -291,6 +311,8 @@ impl PopoverWindow {
             surface: None,
             shadow: None,
             depth: None,
+            is_wide: false,
+            light: None,
             reveal: Spring1D::new(0.0, REVEAL_OMEGA, 0.004),
             frame: RectPx::default(),
             bounds: RectPx::default(),
@@ -300,6 +322,31 @@ impl PopoverWindow {
             window,
             before: HWND::default(),
             queue,
+        }
+    }
+
+    /// One with several windows behind it. Its glass blurs their text away, and what is
+    /// drawn on it has the ink that fits its place. See `Tones`.
+    pub fn wide(mut self) -> Self {
+        self.is_wide = true;
+        self
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.is_wide
+    }
+
+    /// Takes how bright the screen was where a wide pane has opened.
+    pub fn set_light(&mut self, light: LightMap) {
+        self.light = Some(Rc::new(light));
+    }
+
+    pub fn tones(&self, renderer: &Renderer) -> Tones {
+        Tones {
+            light: self.light.clone(),
+            inks: renderer.inks(),
+            origin: (self.frame.left, self.frame.top),
+            dpi_scale: self.dpi_scale,
         }
     }
 
@@ -335,6 +382,11 @@ impl PopoverWindow {
         Some((x - self.frame.left, y - self.frame.top))
     }
 
+    /// Where a point in client pixels is on the screen.
+    pub fn on_screen(&self, x: i32, y: i32) -> (i32, i32) {
+        (x + self.frame.left, y + self.frame.top)
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -346,6 +398,12 @@ impl PopoverWindow {
     /// From 0 to 1, while the popover appears.
     pub fn opacity(&self) -> f32 {
         self.reveal.value()
+    }
+
+    /// How much can be seen of the pictures that DWM draws on it. DWM applies a change a
+    /// frame before composition commits, so they come slightly after the glass.
+    pub fn picture_opacity(&self) -> f32 {
+        picture_opacity(self.opacity())
     }
 
     /// Its top left corner, in monitor DIPs.
@@ -386,7 +444,11 @@ impl PopoverWindow {
         self.window.set_bounds(&self.frame);
 
         if self.surface.is_none() {
-            self.surface = Some(renderer.create_surface(self.window.hwnd())?);
+            let mut surface = renderer.create_surface(self.window.hwnd())?;
+            if self.is_wide {
+                surface.set_least_blur(theme::DIALOG_BLUR);
+            }
+            self.surface = Some(surface);
             // A popover without a shadow is still a popover.
             self.shadow = renderer
                 .create_shadow(self.queue.clone())
@@ -452,6 +514,7 @@ impl PopoverWindow {
         self.window.set_visible(false);
         self.shadow = None;
         self.surface = None;
+        self.light = None;
         self.frame = RectPx::default();
         self.bounds = self.frame;
         self.reveal.snap_to(0.0);
@@ -533,6 +596,13 @@ pub(crate) mod tests {
             scale,
             dock: HWND::default(),
         }
+    }
+
+    #[test]
+    fn a_picture_comes_after_its_glass() {
+        assert_eq!((picture_opacity(0.0), picture_opacity(0.4)), (0.0, 0.0));
+        assert!(picture_opacity(0.7) > 0.4 && picture_opacity(0.7) < 0.6);
+        assert_eq!(picture_opacity(1.0), 1.0);
     }
 
     #[test]

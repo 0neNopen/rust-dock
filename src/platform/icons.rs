@@ -3,9 +3,10 @@
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_INVALIDARG, LPARAM, PROPERTYKEY, SIZE, WPARAM};
@@ -40,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::hwnd;
 use super::win_tracker::{shell_path, take_shell_string};
 use super::window::WM_ICONS_READY;
+use super::worker;
 use crate::core::events::WindowId;
 use crate::dock_store::{is_aumid_key, PinnedApp};
 
@@ -626,7 +628,13 @@ pub struct IconWorker {
     results: Receiver<Dated<IconResult>>,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
+    /// Never gets anything. It is closed as soon as the thread has ended.
+    ended: Receiver<()>,
 }
+
+/// The shell can take seconds for one icon, and nobody can interrupt it. The exit of
+/// the dock does not wait for that.
+const PATIENCE: Duration = Duration::from_millis(150);
 
 impl IconWorker {
     /// `notify` receives `WM_ICONS_READY` for every result.
@@ -635,9 +643,11 @@ impl IconWorker {
         let (result_tx, results) = channel();
         let control = Arc::new(Control::default());
         let worker_control = control.clone();
+        let (ending, ended) = channel();
         let thread = std::thread::Builder::new()
             .name("icon-worker".into())
             .spawn(move || {
+                let _ending: Sender<()> = ending;
                 // SAFETY: COM is balanced on this thread, and every shell object
                 // is released before the thread ends.
                 unsafe {
@@ -663,6 +673,7 @@ impl IconWorker {
             results,
             control,
             thread,
+            ended,
         }
     }
 
@@ -689,7 +700,13 @@ impl Drop for IconWorker {
         self.control.stop.store(true, Ordering::Release);
         // Closing the queue wakes a worker that is waiting for work.
         self.requests = None;
-        if let Some(thread) = self.thread.take() {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let patience = worker::patience(PATIENCE);
+        if self.ended.recv_timeout(patience) == Err(RecvTimeoutError::Timeout) {
+            tracing::warn!("the shell still reads an icon, its thread is left behind");
+        } else {
             let _ = thread.join();
         }
     }
@@ -701,7 +718,7 @@ mod tests {
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::channel;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn request(key: &str) -> IconRequest {
         IconRequest {
@@ -1101,6 +1118,31 @@ mod tests {
         };
         run_worker(&rx, &result_tx, &control, extract, || {});
         assert!(result_rx.try_iter().count() <= 1);
+    }
+
+    #[test]
+    fn an_icon_that_takes_long_does_not_hold_up_the_exit() {
+        let (requests, _request_rx) = channel();
+        let (_result_tx, results) = channel();
+        let (release, released) = channel::<()>();
+        let (ending, ended) = channel();
+        let thread = std::thread::spawn(move || {
+            let _ending: Sender<()> = ending;
+            let _ = released.recv(); // The shell does not answer.
+        });
+        let worker = IconWorker {
+            requests: Some(requests),
+            results,
+            control: Arc::default(),
+            thread: Some(thread),
+            ended,
+        };
+        let started = Instant::now();
+        drop(worker);
+        let waited = started.elapsed();
+        assert!(waited >= PATIENCE, "it gets a chance: {waited:?}");
+        assert!(waited < PATIENCE + Duration::from_millis(250), "{waited:?}");
+        drop(release);
     }
 
     #[test]

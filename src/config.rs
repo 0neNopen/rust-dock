@@ -29,6 +29,11 @@ visibility_mode = "dodge_active"
 magnification_enabled = true
 magnification_scale = 1.32
 
+# A window that is minimized flows into its icon on the dock, and out of it again. Windows
+# does not play its own animation for as long, and a watchdog brings that back if the dock
+# ever stops. Without it while an app fills the screen, and while Windows saves the battery.
+minimize_animation = true
+
 # Glass: density of the tint, 0.0 (clear, only blurred) to 0.85 (dense), blur
 # behind it, 2.0 (crisp) to 8.0 (soft), and color of the tint.
 glass_opacity = 0.06
@@ -50,17 +55,19 @@ dock_audio_wave = false
 enable_launcher = true
 
 # Hotkeys that work in every app, "" for none: the launcher, the power menu, like
-# a right click on the launcher symbol, and the projection to another display.
-# Windows keeps Win+X and Win+P for itself.
+# a right click on the launcher symbol, the projection to another display, and all open
+# windows at once. Windows keeps Win+X, Win+P and Win+Tab for itself.
 launcher_hotkey = "Alt+Space"
 power_menu_hotkey = "Alt+X"
 project_hotkey = "Alt+P"
+overview_hotkey = "Alt+`"
 
 # The last 25 texts and 5 pictures that were copied, to use one of them again, with emoji,
 # kaomoji and symbols beside them, and the hotkey for all that. The history is only in
 # memory, until the dock ends. Only what you pin stays, with the notes that you write
-# there: in clipboard_pins.json beside this file, and the pictures in clipboard_pins.
-# What an app marks as private, as password managers do, is never read.
+# there: in clipboard_pins.json beside this file, and the pictures in clipboard_pins, both
+# encrypted by Windows for your account. What an app marks as private, as password managers
+# do, is never read.
 enable_clipboard_history = true
 clipboard_hotkey = "Alt+V"
 # A click on an emoji, a kaomoji or a symbol pastes it at once into the app in front.
@@ -68,11 +75,16 @@ clipboard_hotkey = "Alt+V"
 clipboard_auto_paste = true
 
 # Lets the Windows key alone and Win+S open the launcher of the dock instead of Start and
-# Search, Win+X the power menu, Win+P the projection, Win+A the Control Center and Win+V
-# the clipboard. Every other shortcut stays with Windows. This needs a keyboard hook,
-# which looks at nothing else, stores nothing and rests while an app fills the screen.
-# Turn it off if the anti-cheat of a game objects.
+# Search, Win+X the power menu, Win+P the projection, Win+A the Control Center, Win+V the
+# clipboard and Win+Tab all open windows. Every other shortcut stays with Windows. This
+# needs a keyboard hook, which looks at nothing else, stores nothing and rests while an app
+# fills the screen. Turn it off if the anti-cheat of a game objects.
 intercept_win_key = false
+
+# Alt+Tab goes through live previews of the windows on the glass of the dock. This needs the
+# same hook, which then looks at Alt with Tab. The switcher of Windows is back while an app
+# fills the screen.
+replace_alt_tab = false
 
 # Where the launcher can search the web for what is typed: "google", "bing",
 # "duckduckgo" or "off". Nothing is sent before that is chosen.
@@ -271,6 +283,7 @@ pub struct Config {
     pub visibility_mode: VisibilityMode,
     pub magnification_enabled: bool,
     pub magnification_scale: f32,
+    pub minimize_animation: bool,
     pub glass_opacity: f32,
     pub glass_blur_dip: f32,
     /// `0xRRGGBB`.
@@ -285,10 +298,12 @@ pub struct Config {
     pub launcher_search_files: bool,
     pub power_menu_hotkey: String,
     pub project_hotkey: String,
+    pub overview_hotkey: String,
     pub enable_clipboard_history: bool,
     pub clipboard_hotkey: String,
     pub clipboard_auto_paste: bool,
     pub intercept_win_key: bool,
+    pub replace_alt_tab: bool,
     pub control_pill_style: ControlPillStyle,
     pub show_tray_button: bool,
     pub enable_control_center: bool,
@@ -312,6 +327,7 @@ impl Default for Config {
             visibility_mode: VisibilityMode::default(),
             magnification_enabled: true,
             magnification_scale: 1.32,
+            minimize_animation: true,
             glass_opacity: theme::GLASS_TINT_DARK.a,
             glass_blur_dip: theme::BACKDROP_BLUR,
             glass_tint_rgb: theme::GLASS_TINT_RGB,
@@ -324,10 +340,12 @@ impl Default for Config {
             launcher_search_files: true,
             power_menu_hotkey: "Alt+X".into(),
             project_hotkey: "Alt+P".into(),
+            overview_hotkey: "Alt+`".into(),
             enable_clipboard_history: true,
             clipboard_hotkey: "Alt+V".into(),
             clipboard_auto_paste: true,
             intercept_win_key: false,
+            replace_alt_tab: false,
             control_pill_style: ControlPillStyle::default(),
             show_tray_button: true,
             enable_control_center: true,
@@ -385,6 +403,7 @@ impl Config {
                 1.0,
                 1.6,
             ),
+            minimize_animation: flag("minimize_animation", defaults.minimize_animation),
             glass_opacity: number("glass_opacity", defaults.glass_opacity, 0.0, 0.85),
             glass_blur_dip: number("glass_blur_dip", defaults.glass_blur_dip, 2.0, 8.0),
             glass_tint_rgb: string("glass_tint_rgb")
@@ -402,6 +421,7 @@ impl Config {
             launcher_search_files: flag("launcher_search_files", defaults.launcher_search_files),
             power_menu_hotkey: text("power_menu_hotkey", defaults.power_menu_hotkey),
             project_hotkey: text("project_hotkey", defaults.project_hotkey),
+            overview_hotkey: text("overview_hotkey", defaults.overview_hotkey),
             enable_clipboard_history: flag(
                 "enable_clipboard_history",
                 defaults.enable_clipboard_history,
@@ -409,6 +429,7 @@ impl Config {
             clipboard_hotkey: text("clipboard_hotkey", defaults.clipboard_hotkey),
             clipboard_auto_paste: flag("clipboard_auto_paste", defaults.clipboard_auto_paste),
             intercept_win_key: flag("intercept_win_key", defaults.intercept_win_key),
+            replace_alt_tab: flag("replace_alt_tab", defaults.replace_alt_tab),
             control_pill_style: choice(string("control_pill_style"), defaults.control_pill_style),
             show_tray_button: flag("show_tray_button", defaults.show_tray_button),
             enable_control_center: flag("enable_control_center", defaults.enable_control_center),
@@ -444,6 +465,7 @@ impl Config {
             ("visibility_mode", text(self.visibility_mode.as_str())),
             ("magnification_enabled", flag(self.magnification_enabled)),
             ("magnification_scale", number(self.magnification_scale)),
+            ("minimize_animation", flag(self.minimize_animation)),
             ("glass_opacity", number(self.glass_opacity)),
             ("glass_blur_dip", number(self.glass_blur_dip)),
             ("glass_tint_rgb", text(&format_rgb(self.glass_tint_rgb))),
@@ -459,6 +481,7 @@ impl Config {
             ("launcher_search_files", flag(self.launcher_search_files)),
             ("power_menu_hotkey", text(&self.power_menu_hotkey)),
             ("project_hotkey", text(&self.project_hotkey)),
+            ("overview_hotkey", text(&self.overview_hotkey)),
             (
                 "enable_clipboard_history",
                 flag(self.enable_clipboard_history),
@@ -466,6 +489,7 @@ impl Config {
             ("clipboard_hotkey", text(&self.clipboard_hotkey)),
             ("clipboard_auto_paste", flag(self.clipboard_auto_paste)),
             ("intercept_win_key", flag(self.intercept_win_key)),
+            ("replace_alt_tab", flag(self.replace_alt_tab)),
             ("control_pill_style", text(self.control_pill_style.as_str())),
             ("show_tray_button", flag(self.show_tray_button)),
             ("enable_control_center", flag(self.enable_control_center)),
@@ -657,7 +681,10 @@ project_hotkey = ""
 enable_clipboard_history = false
 clipboard_hotkey = "Ctrl+Alt+V"
 clipboard_auto_paste = false
+overview_hotkey = "Ctrl+Alt+Space"
 intercept_win_key = true
+replace_alt_tab = true
+minimize_animation = false
 control_pill_style = "detached"
 show_tray_button = false
 enable_control_center = false
@@ -695,7 +722,10 @@ debug_log = true
             enable_clipboard_history: false,
             clipboard_hotkey: "Ctrl+Alt+V".into(),
             clipboard_auto_paste: false,
+            overview_hotkey: "Ctrl+Alt+Space".into(),
             intercept_win_key: true,
+            replace_alt_tab: true,
+            minimize_animation: false,
             control_pill_style: ControlPillStyle::Detached,
             show_tray_button: false,
             enable_control_center: false,
@@ -755,6 +785,9 @@ debug_log = true
         assert_eq!(config.launcher_web_search, WebSearch::Google);
         assert!(config.launcher_search_files);
         assert!(!config.intercept_win_key, "nobody asked for a hook");
+        assert!(!config.replace_alt_tab, "nor for this one");
+        assert_eq!(config.overview_hotkey, "Alt+`");
+        assert!(config.minimize_animation);
         assert_eq!(config.power_menu_hotkey, "Alt+X");
         assert_eq!(config.project_hotkey, "Alt+P");
         assert!(config.enable_clipboard_history);

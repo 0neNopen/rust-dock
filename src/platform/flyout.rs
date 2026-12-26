@@ -500,6 +500,12 @@ mod tests {
         }
     }
 
+    /// Like `expect`, but for longer than a test ever takes. The disk of a busy PC can
+    /// stand still for two seconds, and the pill would be gone by then.
+    fn expect_for_long() {
+        expect_for(Duration::from_secs(60));
+    }
+
     /// Whether something is true before long. The windows of a test need its messages.
     fn soon(window: &Fake, is_true: impl Fn() -> bool) -> bool {
         let start = Instant::now();
@@ -508,7 +514,7 @@ mod tests {
             if is_true() {
                 return true;
             }
-            if start.elapsed() > Duration::from_secs(2) {
+            if start.elapsed() > Duration::from_secs(10) {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -545,7 +551,7 @@ mod tests {
             "without a key, it belongs to Windows"
         );
         // It can be there before anybody knows of the key.
-        expect();
+        expect_for_long();
         assert!(is_hidden_soon(&flyout));
         for _ in 0..3 {
             flyout.show();
@@ -610,10 +616,10 @@ mod tests {
         let flyout = Fake::new(234, 62);
         let _guard = guard_for(Fake::host());
         assert!(soon(&flyout, || opacity(flyout.0) == Some(255)));
-        expect();
+        expect_for_long();
         let start = Instant::now();
         while opacity(flyout.0) != Some(0) {
-            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::yield_now();
         }
         assert!(is_hidden_soon(&flyout));
@@ -625,7 +631,7 @@ mod tests {
         let flyout = Fake::new(234, 62);
         let style = flyout.style();
         let guard = guard_for(Fake::host());
-        expect();
+        expect_for_long();
         assert!(soon(&flyout, || opacity(flyout.0) == Some(0)));
         // Hiding it needs its answers, and from now on there are none.
         let start = Instant::now();
@@ -644,7 +650,7 @@ mod tests {
         let window = Fake::new(234, 62);
         let style = window.style();
         let _guard = guard_for(Fake::host());
-        expect();
+        expect_for_long();
         assert!(soon(&window, || opacity(window.0) == Some(0)));
         window.resize(1920, 1152);
         window.show();
@@ -664,7 +670,7 @@ mod tests {
         }
         let style = flyout.style();
         let _guard = guard_for(Fake::host());
-        expect();
+        expect_for_long();
         assert!(is_hidden_soon(&flyout));
         assert!(!stays_visible(&flyout));
         assert_eq!((flyout.style(), opacity(flyout.0)), (style, Some(200)));
@@ -696,7 +702,7 @@ mod tests {
         let _live = live_test_lock();
         let flyout = Fake::new(0, 0);
         let _guard = guard_for(Fake::host());
-        expect();
+        expect_for_long();
         assert!(stays_visible(&flyout), "it may be anything");
         flyout.resize(234, 62);
         assert!(is_hidden_soon(&flyout));

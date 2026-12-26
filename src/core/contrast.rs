@@ -4,12 +4,18 @@
 //! dark text above a black one, so the ink follows the light. It does that with some
 //! patience: something in between keeps the ink that is there.
 
+use std::cmp::Ordering;
+
 use crate::core::animation::Spring1D;
 use crate::core::geometry::RectPx;
 
 /// The ink turns dark above the first luminance, and light again below the second one.
 const TURNS_DARK: f32 = 0.60;
 const TURNS_LIGHT: f32 = 0.46;
+/// Without an ink before it, this decides.
+const IS_BRIGHT: f32 = 0.53;
+/// Above something as dark as this or darker, nobody can read dark ink.
+const HIDES_DARK_INK: f32 = 0.15;
 /// How fast one ink fades into the other. It takes about a fifth of a second.
 const FADE_OMEGA: f32 = 28.0;
 
@@ -65,6 +71,71 @@ impl Meter {
         };
         let (sum, count) = pixels.fold((0.0, 0), add);
         (count > 0).then(|| (sum / f64::from(count)) as f32)
+    }
+}
+
+fn average(cells: &[f32]) -> f32 {
+    cells.iter().sum::<f32>() / cells.len() as f32
+}
+
+/// How bright the glass of a wide pane is at each place.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LightMap {
+    /// What it shows, in screen pixels.
+    area: RectPx,
+    columns: usize,
+    /// Row by row.
+    cells: Vec<f32>,
+}
+
+impl LightMap {
+    /// The side of a cell, in pixels.
+    pub const CELL: i32 = 16;
+
+    pub fn new(area: RectPx, columns: usize, cells: Vec<f32>) -> Self {
+        Self {
+            area,
+            columns,
+            cells,
+        }
+    }
+
+    /// All cells that a place touches.
+    fn cells_at(&self, place: &RectPx) -> Vec<f32> {
+        let place = place.intersection(&self.area);
+        if place.is_empty() || self.columns == 0 {
+            return Vec::new();
+        }
+        let first = |from: i32, start: i32| ((from - start) / Self::CELL) as usize;
+        let last = |to: i32, start: i32| ((to - 1 - start) / Self::CELL) as usize;
+        let rows = first(place.top, self.area.top)..=last(place.bottom, self.area.top);
+        let columns = first(place.left, self.area.left)..=last(place.right, self.area.left);
+        let cells = rows.flat_map(|row| {
+            let columns = columns.clone().filter(|column| *column < self.columns);
+            columns.filter_map(move |column| self.cells.get(row * self.columns + column))
+        });
+        cells.copied().collect()
+    }
+
+    /// Whether what is drawn there has to be dark. `None` where nothing was seen.
+    ///
+    /// A name may be above two windows at once. Then the average says little, and the ink
+    /// counts that is lost above less of the place.
+    pub fn wants_dark_ink(&self, place: &RectPx) -> Option<bool> {
+        let cells = self.cells_at(place);
+        if cells.is_empty() {
+            return None;
+        }
+        let hides_light_ink = cells.iter().filter(|light| **light > TURNS_DARK).count();
+        let hides_dark_ink = cells
+            .iter()
+            .filter(|light| **light < HIDES_DARK_INK)
+            .count();
+        Some(match hides_light_ink.cmp(&hides_dark_ink) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => average(&cells) > IS_BRIGHT,
+        })
     }
 }
 
@@ -192,6 +263,49 @@ mod tests {
 
     const WHITE: [u8; 3] = [255; 3];
     const BLACK: [u8; 3] = [0; 3];
+
+    #[test]
+    fn a_map_knows_how_bright_each_place_is() {
+        let area = RectPx::new(1000, 500, 1064, 532);
+        let cells = vec![0.0, 0.2, 0.8, 1.0, 0.4, 0.6, 0.8, 1.0];
+        let map = LightMap::new(area, 4, cells);
+        let at = |x: i32, y: i32, w: i32, h: i32| {
+            let place = RectPx::new(1000 + x, 500 + y, 1000 + x + w, 500 + y + h);
+            map.cells_at(&place)
+        };
+        assert_eq!((at(0, 0, 16, 16), at(16, 0, 1, 1)), (vec![0.0], vec![0.2]));
+        assert_eq!(at(0, 0, 17, 16), [0.0, 0.2], "it is enough to touch a cell");
+        assert_eq!(at(0, 0, 32, 32), [0.0, 0.2, 0.4, 0.6]);
+        assert_eq!(at(32, 0, 32, 32), [0.8, 1.0, 0.8, 1.0]);
+        assert_eq!(at(-500, -500, 9000, 9000).len(), 8, "only what is there");
+        assert!(at(64, 0, 10, 10).is_empty() && at(0, 0, 0, 10).is_empty());
+        let place = |x: i32| RectPx::new(1000 + x, 500, 1016 + x, 516);
+        assert_eq!(map.wants_dark_ink(&place(16)), Some(false));
+        assert_eq!(map.wants_dark_ink(&place(32)), Some(true));
+        assert_eq!(LightMap::default().wants_dark_ink(&place(0)), None);
+        // The copy of the screen was a little smaller than the pane.
+        let short = LightMap::new(area, 3, vec![0.5; 3]);
+        assert_eq!(short.cells_at(&area), [0.5; 3]);
+    }
+
+    /// The end of a name can be above another window than its beginning.
+    #[test]
+    fn the_ink_that_is_lost_above_less_of_a_name_is_better() {
+        let ink = |cells: &[f32]| {
+            let area = RectPx::new(0, 0, 16 * cells.len() as i32, 16);
+            let map = LightMap::new(area, cells.len(), cells.to_vec());
+            map.wants_dark_ink(&area).unwrap()
+        };
+        // Light ink is lost above the light gray, and dark ink can be read above the red.
+        assert!(ink(&[0.7, 0.7, 0.7, 0.19, 0.19]));
+        assert!(ink(&[0.7, 0.19, 0.19, 0.19, 0.19]));
+        // One of them is lost in any case.
+        assert!(!ink(&[0.02, 0.02, 0.02, 0.7, 0.7]));
+        assert!(ink(&[0.02, 0.02, 0.7, 0.7, 0.7]));
+        // Both can be read everywhere, so it is as above any other glass.
+        assert!(!ink(&[0.5, 0.2, 0.5]) && ink(&[0.55, 0.55, 0.5]));
+        assert!(!ink(&[0.0; 4]) && ink(&[1.0; 4]));
+    }
 
     fn plain() -> Meter {
         Meter::below(&Film::default())

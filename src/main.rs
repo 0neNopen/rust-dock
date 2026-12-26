@@ -32,17 +32,23 @@ use rust_dock::core::dock_state::{
 use rust_dock::core::drop_map::{DropIntent, DropMap};
 use rust_dock::core::end_task::plan as end_plan;
 use rust_dock::core::events::{
-    AppEvent, Key, KeyPress, Shortcut, Surface, TimerId, TrayCommand, UiAction, WinKey, WindowId,
+    AppEvent, Key, KeyPress, Shortcut, Surface, SwitchKey, TimerId, TrayCommand, UiAction, WinKey,
+    WindowId,
 };
+use rust_dock::core::genie::{can_flow, Cue, Direction, Places};
 use rust_dock::core::geometry::{RectF, RectPx};
 use rust_dock::core::input_catalog::{self, Catalog};
 use rust_dock::core::mixer_state::{MixerChange, MixerState};
+use rust_dock::core::open_windows::{self, OpenWindow, Recent};
 use rust_dock::core::osd::{Notice, Notices, Outcome};
+use rust_dock::core::overview_state::OverviewState;
 use rust_dock::core::power_state::{Battery, PowerState};
 use rust_dock::core::settings_state::Tab;
 use rust_dock::core::spectrum::{Ripple, Stage};
+use rust_dock::core::switcher_state::{Moment, SwitcherState};
 use rust_dock::core::system_catalog::{Action, SystemEntry, RUN_DIALOG};
 use rust_dock::dock_store::{app_key, DockStore, PinnedApp};
+use rust_dock::platform::anim_guard::{self, AnimationGuard};
 use rust_dock::platform::audio_mixer::AudioMixer;
 use rust_dock::platform::audio_wave::AudioWave;
 use rust_dock::platform::backdrop::{Backdrop, Look, Seen};
@@ -71,14 +77,14 @@ use rust_dock::platform::system_controls::{
 use rust_dock::platform::taskbar::{self, TaskbarGuard};
 use rust_dock::platform::tray::{self, TrayIcon, TrayMenuState};
 use rust_dock::platform::wifi_scan::{self, Networks, Ssid, WifiScan};
-use rust_dock::platform::win_key::{Offer, WinKeyHook};
+use rust_dock::platform::win_key::{is_alt_held, KeyHook, Offer};
 use rust_dock::platform::win_tracker::{self, WinEventHooks, WindowTracker};
 use rust_dock::platform::window::{
     cursor_position, dock_canvas_rect, primary_monitor, EventQueue, MonitorInfo, OutsideClickWatch,
     OverlayWindow,
 };
 use rust_dock::platform::{
-    trim_delay, trim_working_set, window_id, OleGuard, OwnedHandle, TRIM_SETTLE,
+    trim_delay, trim_working_set, watchdog, window_id, worker, OleGuard, OwnedHandle, TRIM_SETTLE,
 };
 use rust_dock::ui::calendar_popover::{Button, CalendarPopover, ClockLook};
 use rust_dock::ui::clipboard_popover::{self, ClipboardPopover};
@@ -92,14 +98,17 @@ use rust_dock::ui::dock_layout::{
     DockFrame, DockLayoutSnapshot, IslandRoom,
 };
 use rust_dock::ui::eyedropper::Eyedropper;
+use rust_dock::ui::genie_window::{GenieWindow, Journey};
 use rust_dock::ui::glass_menu::{self, app_menu, power_menu, GlassMenu};
 use rust_dock::ui::hud_osd::HudOsd;
 use rust_dock::ui::launcher_popover::{self, LauncherPopover, Reaction, Subject};
+use rust_dock::ui::overview_window::{self, OverviewWindow};
 use rust_dock::ui::popover::{readable_scale, Placement, PopoverWindow, NUSA_ZONE_HEIGHT};
 use rust_dock::ui::preview_popover::{PopoverHit, PreviewPopover};
 use rust_dock::ui::project_popover::{self, ProjectPopover};
 use rust_dock::ui::settings_window::{self, Sample, SettingsWindow};
 use rust_dock::ui::shadow::{Depth, PaneShadow, Shade};
+use rust_dock::ui::switcher_popover::{SwitcherPopover, Wish};
 use rust_dock::ui::theme::{self, GlassStyle};
 use rust_dock::ui::wave::{self, Room, Scene};
 use rust_dock::ui::wave_window::WaveWindow;
@@ -109,6 +118,9 @@ const PREVIEW_INTENT_MS: u32 = 250;
 const LEAVE_GRACE_MS: u32 = 350;
 const REFRESH_DELAY_MS: u32 = 50;
 const GEOMETRY_DELAY_MS: u32 = 80;
+/// How long Alt is held before Alt+Tab shows its cards, and how often the dock looks whether
+/// it still is.
+const SWITCHER_MS: u32 = 70;
 /// The settings are written when they have not changed for this long.
 const SAVE_DELAY_MS: u32 = 300;
 /// When to look at the light behind the glass after something has changed there: as soon
@@ -155,8 +167,8 @@ fn init_logging(config: &Config) {
 
 fn main() {
     // The watchdog must stay tiny, so it branches off before any GUI setup.
-    if let Some(command) = taskbar::parse_watchdog_args(std::env::args().skip(1)) {
-        std::process::exit(taskbar::run_watchdog(command));
+    if let Some(command) = watchdog::parse_watchdog_args(std::env::args().skip(1)) {
+        std::process::exit(watchdog::run_watchdog(command));
     }
     // SAFETY: called before any window exists.
     unsafe {
@@ -176,6 +188,7 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         taskbar::restore_taskbar();
+        anim_guard::restore_animation();
         flyout::repair();
         tracing::error!("{info}");
         default_hook(info);
@@ -250,7 +263,7 @@ struct App {
     keys: KeyWatch,
     shortcuts: Shortcuts,
     /// There is one only while the settings ask for it and nothing covers the screen.
-    win_key: Option<WinKeyHook>,
+    key_hook: Option<KeyHook>,
     /// The user wants the display to stay on.
     keep_awake: Option<KeepAwake>,
     /// `None` while they are closed: then nothing of them exists.
@@ -269,8 +282,15 @@ struct App {
     project: ProjectPopover,
     clipboard: ClipboardPopover,
     launcher: LauncherPopover,
+    switcher: SwitcherPopover,
+    overview: OverviewWindow,
     osd: HudOsd,
+    /// A window flows into its icon, or out of it. Otherwise, there is nothing of that.
+    genie: Option<GenieWindow>,
+    /// The one before that, which was cut short and is empty now.
+    past_genie: Option<GenieWindow>,
     window: OverlayWindow,
+    animation_guard: AnimationGuard,
     taskbar_guard: Option<TaskbarGuard>,
     /// The taskbar came back while the user was using it.
     taskbar_in_use: bool,
@@ -284,6 +304,12 @@ struct App {
     tracker: WindowTracker,
     windows: Vec<RunningWindow>,
     foreground: Option<WindowId>,
+    /// In which order they had the focus.
+    recent: Recent,
+    /// Where each of them was seen last.
+    places: Places,
+    /// When one of them was minimized last.
+    last_minimized: Option<Instant>,
     /// The window that was in front when the open popover was asked for.
     behind_popover: Option<WindowId>,
     /// What is pressed for the user in that window, as soon as it can take it.
@@ -375,6 +401,8 @@ impl App {
         let project = ProjectPopover::new(queue.clone())?;
         let clipboard = ClipboardPopover::new(queue.clone())?;
         let launcher = LauncherPopover::new(queue.clone())?;
+        let switcher = SwitcherPopover::new(queue.clone())?;
+        let overview = OverviewWindow::new(queue.clone())?;
         let osd = HudOsd::new(queue.clone())?;
         let mut surface = renderer.create_surface(window.hwnd())?;
         renderer.resize_surface(
@@ -424,7 +452,7 @@ impl App {
             outside_clicks: OutsideClickWatch::default(),
             keys: KeyWatch::default(),
             shortcuts: Shortcuts::default(),
-            win_key: None,
+            key_hook: None,
             keep_awake: None,
             settings: None,
             surface,
@@ -439,8 +467,13 @@ impl App {
             project,
             clipboard,
             launcher,
+            switcher,
+            overview,
             osd,
             window,
+            genie: None,
+            past_genie: None,
+            animation_guard: AnimationGuard::default(),
             taskbar_guard,
             taskbar_in_use: false,
             queue,
@@ -481,6 +514,9 @@ impl App {
             tracker: WindowTracker::default(),
             windows: Vec::new(),
             foreground: None,
+            recent: Recent::default(),
+            places: Places::default(),
+            last_minimized: None,
             behind_popover: None,
             hand_off: None,
             layout: DockLayoutSnapshot::default(),
@@ -512,6 +548,7 @@ impl App {
         app.settle_saver();
         app.refresh_windows(true);
         app.update_environment();
+        app.sync_animation();
         app.raise();
         Ok(app)
     }
@@ -562,7 +599,7 @@ impl App {
         }
     }
 
-    fn popovers(&self) -> [&PopoverWindow; 7] {
+    fn popovers(&self) -> [&PopoverWindow; 9] {
         [
             self.preview.window(),
             self.control_center.window(),
@@ -570,6 +607,8 @@ impl App {
             self.project.window(),
             self.clipboard.window(),
             self.launcher.window(),
+            self.switcher.window(),
+            self.overview.window(),
             // Last, because it may open above the launcher.
             self.menu.window(),
         ]
@@ -598,6 +637,12 @@ impl App {
             || self.settings_are_moving()
             || self.osd.needs_animation_tick()
             || self.loupe_is_moving()
+            || self.genie_is_moving()
+    }
+
+    fn genie_is_moving(&self) -> bool {
+        let genie = self.genie.as_ref();
+        self.past_genie.is_some() || genie.is_some_and(GenieWindow::needs_animation_tick)
     }
 
     fn loupe_is_moving(&self) -> bool {
@@ -608,21 +653,25 @@ impl App {
     /// Brings windows, raw input and pixels in line with the state.
     fn after_events(&mut self) {
         let window = self.window.hwnd();
-        // Windows may refuse the focus. The launcher then works like the others.
-        let is_unfocused = self.launcher.window().is_open() && !self.launcher.window().has_focus();
+        // Windows may refuse the focus. These two then work like the others.
+        let typed = [self.launcher.window(), self.overview.window()];
+        let is_unfocused = typed.iter().any(|open| open.is_open() && !open.has_focus());
         let watch = self.state.raw_input_should_be_active() || is_unfocused;
         self.outside_clicks.sync(window, watch);
         let keys = match self.state.popover() {
             _ if self.eyedropper.is_some() => Watched::Escape,
             // The key that has closed the popover is still down, and belongs to it.
             None if self.hand_off.is_some() => Watched::Hub,
-            None | Some(Popover::Preview(_)) => Watched::Nothing,
-            Some(Popover::Launcher) if !is_unfocused => Watched::Nothing,
+            // The hook has the keys for Alt+Tab.
+            None | Some(Popover::Preview(_) | Popover::Switcher) => Watched::Nothing,
+            Some(Popover::Launcher | Popover::Overview) if !is_unfocused => Watched::Nothing,
             Some(Popover::ControlCenter) if self.control_center.needs_keys() => Watched::Nothing,
             Some(Popover::ControlCenter) if self.control_center.view() != ControlView::Main => {
                 Watched::Page
             }
-            Some(Popover::ControlCenter | Popover::Calendar | Popover::Launcher) => Watched::Escape,
+            Some(
+                Popover::ControlCenter | Popover::Calendar | Popover::Launcher | Popover::Overview,
+            ) => Watched::Escape,
             Some(Popover::PowerMenu | Popover::AppMenu(_) | Popover::Project) => Watched::Menu,
             Some(Popover::Clipboard) if self.clipboard.window().has_focus() => Watched::Nothing,
             Some(Popover::Clipboard) if self.clipboard.shows_clips() => Watched::Clips,
@@ -678,6 +727,8 @@ impl App {
             self.project.tick(dt);
             self.clipboard.tick(dt);
             self.launcher.tick(dt);
+            self.switcher.tick(dt);
+            self.overview.tick(dt);
             self.popover_ink.tick(dt);
             self.request_icons(); // For what has scrolled into view.
             self.render_popover();
@@ -702,6 +753,7 @@ impl App {
             }
             self.loupe_dirty = true;
         }
+        self.flow_on(dt);
         self.draw_popover_and_settings();
         // The last tick settles the springs. `after_events` then draws the
         // resting frame on whole pixels.
@@ -890,6 +942,8 @@ impl App {
             Some(Popover::PowerMenu | Popover::AppMenu(_)) => self.menu.render(&mut self.renderer),
             Some(Popover::Project) => self.project.render(&mut self.renderer),
             Some(Popover::Clipboard) => self.clipboard.render(&mut self.renderer, &self.copies),
+            Some(Popover::Switcher) => self.switcher.render(&mut self.renderer),
+            Some(Popover::Overview) => self.overview.render(&mut self.renderer),
         };
         self.last_draw = Instant::now();
         if let Err(error) = rendered {
@@ -906,6 +960,8 @@ impl App {
         self.close_popover();
         self.close_settings();
         self.osd.hide();
+        self.end_flow();
+        self.past_genie = None;
         self.wave_window = None;
         self.surface.invalidate();
         let recovered = self.renderer.recover().and_then(|()| self.resize_surface());
@@ -952,7 +1008,16 @@ impl App {
 
     fn refresh_windows(&mut self, force: bool) {
         let windows = self.tracker.enumerate();
-        let typed = [self.launcher.window(), self.control_center.window()];
+        self.places
+            .retain(|id| windows.iter().any(|window| window.id == id));
+        for window in windows.iter().filter(|window| !window.minimized) {
+            self.note_place(window.id);
+        }
+        let typed = [
+            self.launcher.window(),
+            self.control_center.window(),
+            self.overview.window(),
+        ];
         let foreground = if typed.into_iter().any(PopoverWindow::has_focus) {
             self.foreground // It only stands in front of that app.
         } else {
@@ -972,6 +1037,7 @@ impl App {
         self.request_icons();
         self.update_layout();
         self.retarget_icons();
+        self.refresh_open_windows();
         self.sync_popover();
     }
 
@@ -1048,7 +1114,8 @@ impl App {
         let before = self.state.phase();
         self.state
             .set_environment(environment.fullscreen, environment.overlapped);
-        self.sync_win_key();
+        self.sync_key_hook();
+        self.sync_animation();
         if self.state.phase() != before {
             tracing::debug!(?environment, phase = ?self.state.phase(), "dock phase changed");
             if self.state.phase() != DockPhase::Visible {
@@ -1066,6 +1133,7 @@ impl App {
         self.sync_backdrop();
         self.monitor = primary_monitor();
         self.stop_eyedropper(); // Its net has the size of the old screen.
+        self.end_flow();
         self.hide_osd();
         self.place_dock();
         self.tray.refresh(self.monitor.dpi);
@@ -1109,6 +1177,7 @@ impl App {
         self.calendar
             .set_now(&clock::now(), clock_look(&self.config));
         self.sync_shortcuts();
+        self.sync_animation();
         self.state.set_mode(self.config.visibility_mode);
         self.renderer.set_style(GlassStyle::of(&self.config));
         self.sync_backdrop();
@@ -1211,7 +1280,7 @@ impl App {
 
     /// Asks for the light at some places on the screen, which is also behind the glass of
     /// this window.
-    fn look(&self, window: WindowId, parts: Vec<RectPx>) {
+    fn look(&self, window: WindowId, parts: Vec<RectPx>, wants_map: bool) {
         let Some(backdrop) = &self.backdrop else {
             return;
         };
@@ -1224,6 +1293,7 @@ impl App {
             window,
             parts,
             film,
+            wants_map,
         });
     }
 
@@ -1247,7 +1317,8 @@ impl App {
         let ask = |window: WindowId, pane: &RectPx, rise: i32| {
             let MonitorInfo { bounds, .. } = self.monitor;
             let (covers, dpi) = (others(window), self.monitor.dpi_scale());
-            self.look(window, surroundings(pane, rise, &bounds, dpi, &covers));
+            let parts = surroundings(pane, rise, &bounds, dpi, &covers);
+            self.look(window, parts, false);
         };
         if is_up {
             let is_bent = self.wave_window.as_ref().is_some_and(WaveWindow::is_up);
@@ -1275,7 +1346,8 @@ impl App {
         if self.window.is_visible() && self.state.slide() < 0.9 {
             return self.light_changed(); // It would see itself there.
         }
-        self.look(window_id(self.window.hwnd()), vec![self.dock_place()]);
+        let dock = window_id(self.window.hwnd());
+        self.look(dock, vec![self.dock_place()], false);
     }
 
     /// The same for something above the dock. Until the answer is there, it has the ink of
@@ -1286,10 +1358,10 @@ impl App {
             return;
         };
         let (window, bounds) = (window_id(popover.hwnd()), popover.bounds());
-        let is_new = !popover.is_open();
+        let (is_new, is_wide) = (!popover.is_open(), popover.is_wide());
         if is_new {
             self.popover_ink.start(self.ink.is_dark());
-            self.look(window, vec![bounds]);
+            self.look(window, vec![bounds], is_wide);
             if self.osd.window().bounds().intersects(&bounds) {
                 self.hide_osd(); // It would shine through the glass.
             }
@@ -1317,12 +1389,22 @@ impl App {
             return;
         }
         let popover = self.popovers().into_iter().find(|popover| is_it(popover));
-        if let Some(popover) = popover {
-            // Nor while it is only about to appear.
-            let at_once = popover.opacity() < 0.5;
-            if self.popover_ink.see(luminance, at_once) {
-                self.render_popover();
+        let Some(popover) = popover else {
+            return;
+        };
+        // Nor while it is only about to appear.
+        let at_once = popover.opacity() < 0.5;
+        let mut is_new = self.popover_ink.see(luminance, at_once);
+        if let Some(map) = seen.map {
+            if self.switcher.window().is_open() {
+                self.switcher.set_light(map);
+            } else {
+                self.overview.set_light(map);
             }
+            is_new = true;
+        }
+        if is_new {
+            self.render_popover();
         }
     }
 
@@ -1461,7 +1543,7 @@ impl App {
         }
         let pill = self.osd.window();
         if !pill.is_open() {
-            self.look(window_id(pill.hwnd()), vec![pill.bounds()]);
+            self.look(window_id(pill.hwnd()), vec![pill.bounds()], false);
             self.osd_ink.start(self.ink.is_dark());
         }
         self.window
@@ -1517,27 +1599,35 @@ impl App {
             Shortcut::Project => config.project_hotkey.as_str(),
             Shortcut::Clipboard if !config.enable_clipboard_history => "",
             Shortcut::Clipboard => config.clipboard_hotkey.as_str(),
+            Shortcut::Overview => config.overview_hotkey.as_str(),
         });
         self.shortcuts.sync(self.window.hwnd(), wanted);
-        self.sync_win_key();
+        self.sync_key_hook();
     }
 
-    /// Replaces the Windows key if the settings ask for that, but only while there is
-    /// something to open. A game never sees the hook.
-    fn sync_win_key(&mut self) {
+    /// Replaces the Windows key and Alt+Tab if the settings ask for that, but only while
+    /// there is something to open. A game never sees the hook.
+    fn sync_key_hook(&mut self) {
         let settings = self.settings.as_ref();
         let is_recording = settings.is_some_and(SettingsWindow::is_recording);
-        let is_wanted = self.config.intercept_win_key && self.state.can_summon() && !is_recording;
-        let wanted = is_wanted.then_some(Offer {
+        let offer = Offer {
+            win_key: self.config.intercept_win_key,
             control_center: self.config.enable_control_center,
             clipboard: self.config.enable_clipboard_history,
-        });
-        if wanted != self.win_key.as_ref().map(WinKeyHook::offer) {
-            // Never two at a time.
-            self.win_key = None;
-            let window = window_id(self.window.hwnd());
-            self.win_key = wanted.map(|offer| WinKeyHook::start(window, offer));
+            switcher: self.config.replace_alt_tab,
+        };
+        let is_wanted = offer.is_anything() && self.state.can_summon() && !is_recording;
+        let wanted = is_wanted.then_some(offer);
+        if wanted == self.key_hook.as_ref().map(KeyHook::offer) {
+            return;
         }
+        // Never two at a time.
+        self.key_hook = None;
+        if self.switcher.is_on() {
+            self.close_popover(); // Nobody would tell it when Alt goes up.
+        }
+        let window = window_id(self.window.hwnd());
+        self.key_hook = wanted.map(|offer| KeyHook::start(window, offer));
     }
 
     fn schedule_trim(&mut self) {
@@ -1618,6 +1708,16 @@ impl App {
                     self.render_popover();
                 }
             }
+            AppEvent::PointerMove(Surface::Switcher, x, y) => {
+                if self.switcher.moved(x, y) {
+                    self.render_popover();
+                }
+            }
+            AppEvent::PointerMove(Surface::Overview, x, y) => {
+                if self.overview.moved(x, y) {
+                    self.render_popover();
+                }
+            }
             // What the menu is about stays marked.
             AppEvent::PointerMove(Surface::Launcher, ..) if self.item_menu.is_some() => {}
             AppEvent::PointerMove(Surface::Launcher, x, y) => {
@@ -1652,6 +1752,16 @@ impl App {
             }
             AppEvent::PointerLeave(Surface::Clipboard) => {
                 if self.clipboard.left() {
+                    self.render_popover();
+                }
+            }
+            AppEvent::PointerLeave(Surface::Switcher) => {
+                if self.switcher.left() {
+                    self.render_popover();
+                }
+            }
+            AppEvent::PointerLeave(Surface::Overview) => {
+                if self.overview.left() {
                     self.render_popover();
                 }
             }
@@ -1698,6 +1808,9 @@ impl App {
                 if let Some(target) = target {
                     self.state.press(target, x);
                 }
+                if let Some(DockTarget::App(index)) = target {
+                    self.expect_click(index);
+                }
             }
             AppEvent::PointerDown(Surface::ControlCenter, x, y) => {
                 let command = self.control_center.press(x, y);
@@ -1717,6 +1830,14 @@ impl App {
             }
             AppEvent::PointerDown(Surface::Clipboard, x, y) => {
                 self.clipboard.press(x, y);
+                self.render_popover();
+            }
+            AppEvent::PointerDown(Surface::Switcher, x, y) => {
+                self.switcher.press(x, y);
+                self.render_popover();
+            }
+            AppEvent::PointerDown(Surface::Overview, x, y) => {
+                self.overview.press(x, y);
                 self.render_popover();
             }
             // As with every menu, the first click beside it only closes it.
@@ -1772,6 +1893,22 @@ impl App {
                     None => Reaction::Changed,
                 });
             }
+            AppEvent::PointerUp(Surface::Switcher, x, y) => {
+                let wish = self.switcher.release(x, y);
+                self.switcher_used(wish);
+            }
+            AppEvent::PointerUp(Surface::Overview, x, y) => {
+                let reaction = self.overview.release(x, y);
+                self.overview_used(reaction);
+            }
+            AppEvent::MiddleClick(Surface::Switcher, x, y) => {
+                let wish = self.switcher.middle_click(x, y);
+                self.switcher_used(wish);
+            }
+            AppEvent::MiddleClick(Surface::Overview, x, y) => {
+                let reaction = self.overview.middle_click(x, y);
+                self.overview_used(reaction);
+            }
             AppEvent::ContextMenu(Surface::Dock, x, y) => {
                 let (x, y) = self.to_dips(x, y);
                 let target = self.layout.hit_test(x, y);
@@ -1804,6 +1941,8 @@ impl App {
                 self.project.cancel();
                 self.clipboard.cancel();
                 self.launcher.cancel();
+                self.switcher.cancel();
+                self.overview.cancel();
                 if let Some(settings) = &mut self.settings {
                     settings.cancel();
                     self.settings_dirty = true;
@@ -1837,6 +1976,23 @@ impl App {
                     None => {}
                 }
             }
+            AppEvent::MinimizePressed => {
+                if let Some(window) = win_tracker::take_pressed() {
+                    self.get_ready(window, Direction::In);
+                    let genie = self.genie.as_mut();
+                    if let Some(genie) = genie.filter(|genie| !genie.is_started()) {
+                        genie.cover();
+                    }
+                }
+            }
+            AppEvent::MinimizeLetGo => {
+                /// An app that minimizes its window does so by then.
+                const DECIDED_MS: u32 = 250;
+                if self.genie.as_ref().is_some_and(|genie| !genie.is_started()) {
+                    self.window.start_timer(TimerId::Genie, DECIDED_MS);
+                }
+            }
+            AppEvent::WindowsMinimized => self.windows_minimized(),
             AppEvent::WindowsChanged => {
                 if !std::mem::replace(&mut self.refresh_pending, true) {
                     self.window.start_timer(TimerId::Refresh, REFRESH_DELAY_MS);
@@ -1844,6 +2000,10 @@ impl App {
             }
             AppEvent::ForegroundChanged => {
                 self.hooks.follow_foreground();
+                if let Some(window) = win_tracker::foreground_window() {
+                    self.recent.used(window);
+                    self.note_place(window);
+                }
                 // The user went on in another app, which must get its keys. The
                 // taskbar only gets the focus when one of its flyouts closes.
                 let with_keys = [
@@ -1851,6 +2011,7 @@ impl App {
                     self.project.window(),
                     self.clipboard.window(),
                     self.launcher.window(),
+                    self.overview.window(),
                 ];
                 let takes_keys = with_keys.iter().any(|popover| popover.is_open());
                 let is_same = win_tracker::foreground_window() == self.behind_popover
@@ -1869,6 +2030,9 @@ impl App {
                 self.raise();
             }
             AppEvent::ForegroundMoved => {
+                if let Some(window) = win_tracker::foreground_window() {
+                    self.note_place(window);
+                }
                 self.check_geometry_soon();
                 self.light_changed();
             }
@@ -1885,6 +2049,8 @@ impl App {
                 self.renderer.refresh_settings();
                 self.sync_backdrop(); // Also for another wallpaper.
                 self.sync_clock();
+                self.sync_animation();
+                self.animation_guard.check();
                 if primary_monitor() == self.monitor {
                     self.tray.refresh(self.monitor.dpi);
                     self.dirty = true;
@@ -1924,6 +2090,7 @@ impl App {
             }
             AppEvent::PowerChanged => {
                 self.look_at_power();
+                self.sync_animation();
                 self.settle_saver();
                 // The PC may have slept through a few minutes.
                 self.sync_clock();
@@ -1947,6 +2114,7 @@ impl App {
                     Shortcut::Launcher => self.toggle(Popover::Launcher),
                     Shortcut::Project => self.toggle(Popover::Project),
                     Shortcut::Clipboard => self.toggle(Popover::Clipboard),
+                    Shortcut::Overview => self.toggle(Popover::Overview),
                 }
                 // Not before that: Windows lets only the app take the focus that
                 // got the last key, and this one goes to the app in front.
@@ -1962,8 +2130,10 @@ impl App {
                     WinKey::Project => Popover::Project,
                     WinKey::ControlCenter => Popover::ControlCenter,
                     WinKey::Clipboard => Popover::Clipboard,
+                    WinKey::Overview => Popover::Overview,
                 });
             }
+            AppEvent::Switch { key, is_repeated } => self.switch(key, is_repeated),
             AppEvent::Typed(Surface::Settings, c) => {
                 self.use_settings(|settings| settings.typed(c));
             }
@@ -2023,6 +2193,14 @@ impl App {
                     None => self.render_popover(),
                 }
             }
+            AppEvent::Typed(Surface::Overview, c) => {
+                let reaction = self.overview.typed(c);
+                self.overview_used(reaction);
+            }
+            AppEvent::KeyDown(Surface::Overview, press) => {
+                let reaction = self.overview.key(press);
+                self.overview_used(reaction);
+            }
             AppEvent::Typed(_, c) => {
                 let is_new = self.launcher.typed(c);
                 self.launcher_used(Reaction::of(is_new));
@@ -2057,6 +2235,7 @@ impl App {
                 let is_open = match self.state.popover() {
                     Some(Popover::Launcher) => surface == Surface::Launcher,
                     Some(Popover::Clipboard) => surface == Surface::Clipboard,
+                    Some(Popover::Overview) => surface == Surface::Overview,
                     _ => false,
                 };
                 if is_open {
@@ -2092,6 +2271,13 @@ impl App {
             TimerId::SaveConfig => self.save_config(),
             TimerId::HideOsd => self.osd.fade_out(),
             TimerId::HandOff => self.go_on_with_hand_off(),
+            TimerId::Switcher => self.look_at_alt(),
+            TimerId::Genie => {
+                self.window.stop_timer(TimerId::Genie);
+                if self.genie.as_ref().is_some_and(|genie| !genie.is_started()) {
+                    self.end_flow();
+                }
+            }
             TimerId::Backdrop => {
                 let is_seen = self.look_around();
                 self.looks += 1;
@@ -2266,6 +2452,12 @@ impl App {
         self.hand_off = None;
         // The dock never takes the focus, so Windows would leave them open.
         system_controls::close_tray();
+        if popover == Popover::Overview && self.state.can_summon() {
+            self.refresh_windows(false);
+            let windows = self.open_windows();
+            self.overview
+                .begin(OverviewState::new(windows, self.foreground));
+        }
         if self.state.summon(popover) {
             self.sync_popover();
             self.behind_popover = win_tracker::foreground_window();
@@ -2321,6 +2513,13 @@ impl App {
         if popover != Some(Popover::Launcher) && self.launcher.window().has_gpu_resources() {
             self.hide_launcher();
         }
+        if popover != Some(Popover::Switcher) && self.switcher.is_on() {
+            self.hide_switcher();
+        }
+        if popover != Some(Popover::Overview) && self.overview.window().has_gpu_resources() {
+            self.overview.hide();
+            self.popover_was_closed();
+        }
         let shown = match popover {
             None => return,
             Some(Popover::Preview(key)) => self.show_preview(&key),
@@ -2367,7 +2566,12 @@ impl App {
                 let renderer = &mut self.renderer;
                 self.clipboard.show(renderer, &place, &self.copies)
             }
-            Some(menu) => self.show_menu(&menu),
+            Some(popover @ Popover::Switcher) => {
+                let place = self.popover_place(&popover, self.viewport().0 / 2.0);
+                self.switcher.show(&self.renderer, &place)
+            }
+            Some(Popover::Overview) => return self.show_overview(),
+            Some(menu @ (Popover::PowerMenu | Popover::AppMenu(_))) => self.show_menu(&menu),
         };
         self.popover_shown(shown);
     }
@@ -2421,9 +2625,7 @@ impl App {
         match self.preview.hit_test(x, y) {
             Some(PopoverHit::Card(index)) => {
                 if let Some(id) = self.preview.window_at(index) {
-                    self.close_popover();
-                    self.state.leave_grace_elapsed();
-                    win_tracker::activate_window(id);
+                    self.show_window(id);
                 }
             }
             // The window event that follows updates the preview.
@@ -2433,6 +2635,354 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    // ----- open windows ---------------------------------------------------
+
+    /// All of them, the one that was used last first.
+    fn open_windows(&self) -> Vec<OpenWindow> {
+        let mut windows = open_windows::collect(&self.windows, self.state.items());
+        self.recent.sort(&mut windows);
+        windows
+    }
+
+    /// A window was opened, closed or renamed while something shows all of them.
+    fn refresh_open_windows(&mut self) {
+        let windows = self.open_windows();
+        if let Some(state) = self.switcher.state() {
+            if !state.refresh(windows) {
+                self.state.close_popover();
+            }
+        } else if let Some(state) = self.overview.state() {
+            state.refresh(windows);
+        }
+    }
+
+    /// Closes what is open above the dock and brings a window to the front.
+    fn show_window(&mut self, id: WindowId) {
+        self.close_popover();
+        // After Alt+Tab, the pointer may still rest on an icon. That is no new visit, which
+        // would open a preview.
+        if self.pointer_x.is_none() {
+            self.state.leave_grace_elapsed();
+        }
+        self.bring_back(id);
+    }
+
+    /// Alt+Tab, or a key that was pressed while Alt is still held.
+    fn switch(&mut self, key: SwitchKey, is_repeated: bool) {
+        // As for the Windows key, or the chosen window could not take the focus.
+        system_controls::press_unassigned_key();
+        let Some(state) = self.switcher.state() else {
+            if matches!(key, SwitchKey::Next | SwitchKey::Previous) {
+                self.open_switcher(key == SwitchKey::Previous);
+            }
+            return;
+        };
+        match key {
+            SwitchKey::Next => state.step(true, is_repeated),
+            SwitchKey::Previous => state.step(false, is_repeated),
+            SwitchKey::Up => self.switcher.step_row(Key::Up),
+            SwitchKey::Down => self.switcher.step_row(Key::Down),
+            // The window event that follows takes its card away.
+            SwitchKey::Close => {
+                if let Some(id) = self.switcher.chosen() {
+                    win_tracker::close_window(id);
+                }
+            }
+            SwitchKey::Cancel => return self.close_popover(),
+            SwitchKey::Commit => return self.switcher_used(self.switcher.chosen().map(Wish::Open)),
+        }
+        self.render_popover();
+    }
+
+    fn open_switcher(&mut self, is_backwards: bool) {
+        self.refresh_windows(false);
+        let windows = self.open_windows();
+        let Some(state) = SwitcherState::new(windows, self.foreground, is_backwards) else {
+            return;
+        };
+        self.toggle(Popover::Switcher);
+        if self.state.popover() == Some(&Popover::Switcher) {
+            self.switcher.begin(state);
+            self.window.start_timer(TimerId::Switcher, SWITCHER_MS);
+        }
+    }
+
+    /// Alt is still held, or it went up where the hook sees nothing.
+    fn look_at_alt(&mut self) {
+        match self.switcher.state().map(|state| state.look(is_alt_held())) {
+            Some(Moment::Appear) => self.sync_popover(),
+            Some(Moment::Cancel) => self.close_popover(),
+            Some(Moment::Nothing) => {}
+            None => self.window.stop_timer(TimerId::Switcher),
+        }
+    }
+
+    fn hide_switcher(&mut self) {
+        let was_seen = self.switcher.window().has_gpu_resources();
+        self.switcher.hide();
+        self.window.stop_timer(TimerId::Switcher);
+        if was_seen {
+            self.popover_was_closed();
+        }
+    }
+
+    fn switcher_used(&mut self, wish: Option<Wish>) {
+        match wish {
+            Some(Wish::Open(id)) => self.show_window(id),
+            // The window event that follows takes its card away.
+            Some(Wish::Close(id)) => win_tracker::close_window(id),
+            None => {}
+        }
+        self.render_popover();
+    }
+
+    fn show_overview(&mut self) {
+        let is_open = self.overview.window().is_open();
+        let place = self.popover_place(&Popover::Overview, self.viewport().0 / 2.0);
+        let shown = self.overview.show(&self.renderer, &place);
+        self.popover_shown(shown);
+        if !is_open && self.overview.window().is_open() {
+            self.overview.take_focus();
+        }
+    }
+
+    fn overview_used(&mut self, reaction: overview_window::Reaction) {
+        use overview_window::Reaction;
+        match reaction {
+            Reaction::Nothing => {}
+            Reaction::Changed => self.render_popover(),
+            Reaction::Open(id) => self.show_window(id),
+            // The window event that follows takes its card away.
+            Reaction::Close(id) => win_tracker::close_window(id),
+            Reaction::Desktops => {
+                self.close_popover();
+                system_controls::show_desktops();
+            }
+            Reaction::Leave => self.close_popover(),
+        }
+    }
+
+    // ----- minimized windows ----------------------------------------------
+
+    /// Windows says nothing of where a minimized window was, so the dock remembers it.
+    fn note_place(&mut self, id: WindowId) {
+        if let Some(place) = win_tracker::visible_frame(id) {
+            self.places.seen(id, place);
+        }
+    }
+
+    /// Windows animates windows that are minimized whenever the dock does not.
+    fn sync_animation(&mut self) {
+        let is_wanted = self.config.minimize_animation;
+        let can_play =
+            self.state.can_summon() && !self.power.is_saving() && anim_guard::has_animations();
+        self.animation_guard.sync(is_wanted, can_play);
+        self.hooks.watch_presses(self.animation_guard.is_held());
+        if !(is_wanted && can_play) {
+            self.end_flow();
+        }
+    }
+
+    /// The picture of the window comes first, so that nobody sees the window go.
+    fn minimize(&mut self, id: WindowId) {
+        if !self.flow(id, Direction::In, false) {
+            win_tracker::minimize_window(id);
+        }
+    }
+
+    /// Brings a window to the front. A minimized one flows out of its icon before that.
+    fn bring_back(&mut self, id: WindowId) {
+        let is_away = win_tracker::is_minimized(id) || self.flows(id).is_some();
+        if !(is_away && self.flow(id, Direction::Out, false)) {
+            win_tracker::activate_window(id);
+        }
+    }
+
+    /// Whether this window is on its way, and where to.
+    fn flows(&self, id: WindowId) -> Option<Direction> {
+        let genie = self.genie.as_ref();
+        let genie = genie.filter(|genie| genie.is_started() && genie.window_id() == id);
+        genie.map(GenieWindow::direction)
+    }
+
+    /// What a click on the icon of a window does with it: the one in front goes, and one
+    /// that is minimized comes back. Any other one is only brought to the front.
+    fn way_of(&self, id: WindowId) -> Option<Direction> {
+        let is_in_front = win_tracker::foreground_window() == Some(id);
+        match self.flows(id) {
+            Some(Direction::In) => Some(Direction::Out),
+            Some(Direction::Out) => Some(Direction::In),
+            None if win_tracker::is_minimized(id) => Some(Direction::Out),
+            None => is_in_front.then_some(Direction::In),
+        }
+    }
+
+    /// An icon is held down. What a click does to its window can get ready now.
+    fn expect_click(&mut self, index: usize) {
+        if let Some(UiAction::ToggleWindow(id)) = self.state.click_action(index) {
+            if let Some(direction) = self.way_of(id) {
+                self.get_ready(id, direction);
+            }
+        }
+    }
+
+    /// Gets the picture of a window that will probably go, or come back, in a moment.
+    /// Nobody sees that, and it is forgotten soon if nothing happens.
+    fn get_ready(&mut self, id: WindowId, direction: Direction) {
+        /// Longer than anybody holds a button down before a click.
+        const FORGOTTEN_MS: u32 = 1000;
+        if self.genie.as_ref().is_some_and(GenieWindow::is_started) {
+            return; // It can only turn around.
+        }
+        self.end_flow();
+        self.note_place(id);
+        let Some(journey) = self.journey(id, direction) else {
+            return;
+        };
+        if !self.animation_guard.check() {
+            return;
+        }
+        let dock = self.window.hwnd();
+        match GenieWindow::prepare(&self.renderer, self.queue.clone(), journey, dock) {
+            Ok(genie) => {
+                self.genie = Some(genie);
+                self.window.start_timer(TimerId::Genie, FORGOTTEN_MS);
+            }
+            Err(error) => self.recover_from(&error),
+        }
+    }
+
+    /// Windows were minimized, perhaps by the button in their title bar. The dock hears
+    /// of its own ones as well.
+    fn windows_minimized(&mut self) {
+        /// Nobody clicks that fast. Windows can minimize all of them at once, and that
+        /// has to stay quick.
+        const ALL_AT_ONCE: Duration = Duration::from_millis(150);
+        let minimized = win_tracker::take_minimized();
+        let last = self.last_minimized.replace(Instant::now());
+        let is_alone = last.is_none_or(|last| last.elapsed() > ALL_AT_ONCE);
+        match minimized[..] {
+            [id] if is_alone || self.flows(id).is_some() => {
+                self.flow(id, Direction::In, true);
+            }
+            _ => self.end_flow(),
+        }
+    }
+
+    /// Lets a window flow into its icon, or out of it. Returns whether it does. `is_asked`
+    /// is whether the window goes already. Otherwise, `follow` tells it what it has to do.
+    fn flow(&mut self, id: WindowId, direction: Direction, is_asked: bool) -> bool {
+        let genie = self.genie.as_mut();
+        match genie.filter(|genie| genie.window_id() == id) {
+            Some(genie) if genie.is_started() => {
+                let cue = genie.turn(direction);
+                self.follow(id, cue);
+                return true;
+            }
+            Some(genie) if genie.direction() == direction => {}
+            _ => {
+                self.end_flow(); // Of another window. There is never more than one.
+                self.get_ready(id, direction);
+            }
+        }
+        let genie = self.genie.as_mut();
+        genie.map(|genie| genie.start(is_asked)).is_some()
+    }
+
+    /// `None` for a window without an icon, or without a place on this screen.
+    fn journey(&self, window: WindowId, direction: Direction) -> Option<Journey> {
+        let index = self.state.owner_of(window)?;
+        let item = &self.state.items()[index];
+        let title = item.windows.iter().find(|own| own.id == window);
+        let place = self.places.of(window);
+        let place = place.or_else(|| win_tracker::resting_place(window, &self.monitor))?;
+        let monitor = self.monitor.bounds;
+        let icon = self.icon_on_screen(index)?;
+        let dock = resting_bounds(&self.state, &self.frame, self.viewport());
+        can_flow(&place, &monitor).then(|| Journey {
+            window,
+            direction,
+            place,
+            icon,
+            room: RectPx {
+                left: icon.left - icon.width(),
+                top: self.on_screen(&dock).top.min(icon.top),
+                right: icon.right + icon.width(),
+                bottom: monitor.bottom,
+            },
+            monitor,
+            dpi_scale: self.monitor.dpi_scale(),
+            app: (item.key().to_owned(), item.name().to_owned()),
+            title: title.map(|own| own.title.clone()).unwrap_or_default(),
+        })
+    }
+
+    /// Where an icon is now, also while the dock slides or is below the edge.
+    fn icon_on_screen(&self, index: usize) -> Option<RectPx> {
+        self.layout
+            .icons
+            .get(index)
+            .map(|icon| self.on_screen(icon))
+    }
+
+    /// The next frame of the window that is on its way.
+    fn flow_on(&mut self, dt: f32) {
+        if let Some(mut past) = self.past_genie.take() {
+            past.tick(&mut self.renderer, dt, None);
+            // One of them has to, or Windows would see only the last of the empty frames.
+            let waits = self.genie.is_none() && !self.has_something_to_draw();
+            self.renderer.set_waiting(waits);
+            let is_drawn = past.render(&mut self.renderer).is_ok();
+            self.past_genie = Some(past).filter(|past| is_drawn && !past.is_over());
+        }
+        let Some(mut genie) = self.genie.take() else {
+            return;
+        };
+        let id = genie.window_id();
+        let index = self.state.owner_of(id);
+        let icon = index.and_then(|index| self.icon_on_screen(index));
+        let mut cue = genie.tick(&mut self.renderer, dt, icon);
+        self.renderer.set_waiting(!self.has_something_to_draw());
+        let drawn = genie.render(&mut self.renderer);
+        if genie.is_over() {
+            cue = cue.or(genie.owed());
+            drop(genie);
+            self.trim_soon();
+        } else {
+            self.genie = Some(genie);
+        }
+        self.last_draw = Instant::now();
+        self.follow(id, cue);
+        if let Err(error) = drawn {
+            self.recover_from(&error);
+        }
+    }
+
+    /// Something has to happen at this moment of the flow.
+    fn follow(&mut self, id: WindowId, cue: Option<Cue>) {
+        match cue {
+            Some(Cue::Leave) => win_tracker::minimize_window(id),
+            Some(Cue::Catch) => self.state.catch(id),
+            Some(Cue::Return) => {
+                // The click that asked for it was a moment ago. Only who got the last
+                // input can give the focus to another window.
+                system_controls::press_unassigned_key();
+                win_tracker::activate_window(id);
+            }
+            None => {}
+        }
+    }
+
+    /// The picture of a window goes at once. The window itself comes back if it has to.
+    fn end_flow(&mut self) {
+        if let Some(mut genie) = self.genie.take() {
+            self.follow(genie.window_id(), genie.owed());
+            genie.clear();
+            self.past_genie = Some(genie).filter(|genie| !genie.is_over());
+            self.trim_soon();
         }
     }
 
@@ -3611,7 +4161,10 @@ impl App {
             UiAction::Launch(app) => win_tracker::launch_app(&app),
             UiAction::ToggleWindow(id) => {
                 self.close_popover();
-                win_tracker::activate_or_toggle_window(id);
+                match self.way_of(id) {
+                    Some(Direction::In) => self.minimize(id),
+                    Some(Direction::Out) | None => self.bring_back(id),
+                }
             }
             UiAction::OpenPreview(key) => self.open_preview(&key),
             UiAction::Reorder { from, to } => {
@@ -3737,7 +4290,8 @@ impl App {
         match command {
             TrayCommand::ToggleDock => {
                 self.state.set_user_hidden(!self.state.user_hidden());
-                self.sync_win_key();
+                self.sync_key_hook();
+                self.sync_animation();
                 self.sync_popover();
             }
             TrayCommand::SetMode(mode) => self.change_config(Config {
@@ -3833,12 +4387,28 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        /// Everything that can be seen is gone much sooner. This is for a shell or a driver
+        /// that does not answer.
+        const AT_THE_LATEST: Duration = Duration::from_millis(120);
         // At once, not after the icon worker has finished a slow request. The
         // guard and its watchdog stay until the end.
         taskbar::restore_taskbar();
-        self.win_key = None;
+        anim_guard::restore_animation();
+        worker::hurry();
+        // Whoever closes the dock sees it go now. Windows may need longer for the process,
+        // which cannot end while one of its threads waits for a page from a busy disk.
+        self.window.set_visible(false);
+        self.wave_window = None;
+        self.key_hook = None;
+        self.end_flow();
+        self.past_genie = None;
         self.launcher_index.stop();
         self.save_config();
+        // These three save something, or give something back to Windows.
+        self.pins = None;
+        self.vitals = None;
+        self.flyout_guard = None;
+        worker::end_at_the_latest(AT_THE_LATEST);
         // Their GPU surfaces must go before the renderer does.
         self.eyedropper = None;
         self.settings = None;
@@ -3849,6 +4419,8 @@ impl Drop for App {
         self.project.hide();
         self.clipboard.hide();
         self.launcher.hide();
+        self.switcher.hide();
+        self.overview.hide();
     }
 }
 

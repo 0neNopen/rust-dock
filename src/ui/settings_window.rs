@@ -492,6 +492,7 @@ impl Page {
                         Shortcut::Clipboard => {
                             "Copies something again, keeps notes, picks a color."
                         }
+                        Shortcut::Overview => "Shows all open windows at once, and finds one.",
                     },
                 }
             }
@@ -1863,14 +1864,15 @@ mod tests {
         }
     }
 
-    /// With the usual size, nobody has to scroll. On a low monitor, everything can
-    /// still be reached.
+    /// With the usual size, only the page with all hotkeys is longer than the window. On a
+    /// low monitor, everything can still be reached.
     #[test]
     fn a_page_scrolls_only_if_it_has_to() {
         for tab in Tab::ALL {
             let mut page = page_of(tab, SIZE.1);
-            assert_eq!(page.max_scroll(), 0.0, "{tab:?}");
-            assert_eq!(page.wheel(-1.0), Reaction::Nothing);
+            let is_long = tab == Tab::Launcher;
+            assert_eq!(page.max_scroll() > 0.0, is_long, "{tab:?}");
+            assert_eq!(page.wheel(-1.0) != Reaction::Nothing, is_long);
 
             let mut page = page_of(tab, 300.0);
             for part in page.layout.controls.clone() {
@@ -1965,6 +1967,8 @@ mod tests {
         for tab in Tab::ALL {
             for part in page_of(tab, SIZE.1).layout.controls.clone() {
                 let mut page = page_of(tab, SIZE.1);
+                page.reveal(part.control);
+                settle(&mut page);
                 let before = page.config.clone();
                 let reaction = click(&mut page, part.control);
                 let changed = page.config.changes_since(&before).len();
@@ -2267,7 +2271,7 @@ mod tests {
         let (note, _) = page.note(Row::Switch(Switch::HideTaskbar)).unwrap();
         assert!(note.starts_with("Hidden"), "{note}");
         let taken = Status {
-            problems: [None, Some(Problem::Taken), None, None],
+            problems: [None, Some(Problem::Taken), None, None, None],
             ..Status::default()
         };
         page.update(&other, taken);
@@ -2353,9 +2357,9 @@ mod tests {
                 }
                 if let Row::Hotkey(_) = row {
                     let mut page = page_of(tab, SIZE.1);
-                    page.status.problems = [Some(Problem::Taken); 4];
+                    page.status.problems = [Some(Problem::Taken); Shortcut::ALL.len()];
                     notes.push(page.note(*row));
-                    page.status.problems = [Some(Problem::NotAHotkey); 4];
+                    page.status.problems = [Some(Problem::NotAHotkey); Shortcut::ALL.len()];
                     notes.push(page.note(*row));
                 }
                 for (text, is_warning) in notes.into_iter().flatten() {
